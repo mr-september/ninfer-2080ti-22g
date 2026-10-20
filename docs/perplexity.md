@@ -12,24 +12,24 @@ English reference text, English long-form text, Chinese reference text, and NInf
 `full` selects all streams; `--quick` selects one stream from each domain.
 
 ```bash
-./build/rtx5090-release/apps/ninfer-perplexity models/qwen3_8_27b_nvfp4.ninfer \
+./build/turing-release/apps/ninfer-perplexity models/qwen3_8_27b.ninfer \
   --corpus eval/corpora/perplexity-1m/manifest.json \
   --quick \
-  --kv-dtype fp8
+  --kv-dtype int8
 ```
 
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. The available Main
-KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, and `k8v4`.
+KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, and `k8v4`; `fp8`, `nvfp4` and `k8v4` are not available on Turing builds.
 
 ```bash
-./build/rtx5090-release/apps/ninfer-perplexity models/qwen3_8_27b.ninfer \
+./build/turing-release/apps/ninfer-perplexity models/qwen3_8_27b.ninfer \
   --text notes.txt \
   --context 16384 --stride 8192 \
   --kv-dtype int8
 ```
 
-Run `./build/rtx5090-release/apps/ninfer-perplexity --help` for the complete command surface. The evaluator loads
+Run `./build/turing-release/apps/ninfer-perplexity --help` for the complete command surface. The evaluator loads
 the model once, reads and tokenizes every selected stream before scoring, and writes readable
 startup, corpus, scoring, and per-stream summaries to stderr. Interactive weight loading and
 scoring use one transient progress line; redirected scoring emits persistent progress every ten
@@ -39,6 +39,28 @@ report is `report.json` under `profiles/perplexity/` unless `--output` supplies 
 
 For KV-format comparisons, the recommended long-context profile is the full corpus with
 `--context 65536 --stride 32768` and without `--quick`.
+
+## Compare two builds token by token
+
+`ninfer-logit-compare` scores fixed token sequences through the same `CausalScoring` Engine path, so
+two builds can be compared at the log-probability level where greedy text only shows the first flip.
+It renders one user message (optionally after one system message) from a `--messages` file with the
+default chat template and thinking enabled, checks the rendered token count against
+`Engine::count_tokens`, and prints one JSON object: the log-probability of each `--candidates` first
+token (comma-separated texts, each one token) after the prompt, and the log-probabilities of the
+`--ids` continuation given the prompt.
+
+```bash
+./build/turing-release/apps/ninfer-logit-compare models/qwen3_8_27b.ninfer \
+  --messages examples/cli/messages/long_decode_aime26_30.json \
+  --candidates We,Let --ids "1596 1144 310" --context 8192 --kv-dtype bf16
+```
+
+Take the ids from `ninfer --greedy --print-token-ids` of one build, score them with both builds'
+binaries, and compare the two `continuation_logprobs` arrays. `--kv-dtype` accepts `bf16` and `int8`.
+The final logits are BF16, so a logit moves in whole steps (0.125 at magnitude 16 to
+32) and a top-2 gap is best judged in steps, not in nats. The rule used to accept the Turing port is in
+"Port onto upstream dev" in [turing-port.md](turing-port.md).
 
 ## Metric
 
@@ -59,6 +81,17 @@ perplexity = exp(mean_nll)
 
 The first window scores `[1,min(context,N))`. Each later window advances by `stride` targets while
 retaining up to `context-stride` preceding tokens as local context. Streams never share history.
+
+## Reference values
+
+Two perplexity protocols have been used on this fork. A value from one is never comparable with a value from the other, so quote the protocol with the number.
+
+| Protocol | Setup | Result |
+|---|---|---|
+| B (the standard check) | `--corpus eval/corpora/perplexity-1m/manifest.json --quick --kv-dtype int8`, context 4096, stride 2048, 261,223 scored tokens | overall **4.796799** (chinese_reference 6.767452, english_long_form 7.178341, english_reference 6.454913, ninfer_code 1.673458); 4.794641 on the build before the port onto upstream `dev` |
+| A (retired) | a one-off text of 20,237 tokens of this repository's docs, BF16 KV, context 2048, stride 1024; the text was not kept, so the run cannot be repeated | 5.169092 on the port; 5.171412 before it |
+
+Both were measured on one RTX 2080 Ti 22 GB with Qwen3.8-27B `groupwise-int`. Protocol B was taken on `master` on 2026-10-19 and is identical, to the last digit, on the release and the development build; on Turing `ninfer-perplexity` defaults to INT8 KV.
 
 ## Comparing runs
 

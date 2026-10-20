@@ -1,309 +1,226 @@
-# NInfer
+# NInfer for Turing (RTX 2080 Ti 22 GB)
 
-> Selected checkpoints. Maximum single-GPU inference performance.
+Fast single-GPU inference of Qwen3.8-27B on the 22 GB modified GeForce RTX 2080 Ti (Turing, `sm_75`). It runs natively on Windows or on Linux/WSL2/Docker and serves OpenAI- and Anthropic-compatible HTTP APIs or a local CLI.
 
-NInfer is a from-scratch C++/CUDA inference engine for a single NVIDIA GeForce RTX 5090 or DGX Spark GPU.
-Qwen3.5 Dense/MoE and Qwen4Exp (Qwen3.8-Flash-Next) support text, image/video prompts and native MTP.
-They use the local CLI or OpenAI-/Anthropic-compatible HTTP APIs. The runtime uses one GPU, one
-resident model, and one to eight execution lanes fixed at startup.
+NInfer is a from-scratch C++/CUDA inference engine: Qwen3.5-family text, image and video prompts with native MTP speculative decoding, one resident model, one to eight execution lanes. This repository is a fork of [Neroued/ninfer](https://github.com/Neroued/ninfer) at its `dev` branch, commit `438ae67c`. The Engine, runtime, frontend, scheduling, CLI and serving are upstream's; this fork adds the `turing` build target (CUDA kernels and tile tuning for `sm_75`), a native Windows build, one-command Windows setup and a release package. See [docs/turing-port.md](docs/turing-port.md) for what differs and how it was measured.
 
-Five official artifacts are available. The quick-start commands use Qwen3.8-27B NVFP4.
+## Download a release
 
-| Model | Weights | Artifact | Download and model card |
-|---|---|---|---|
-| Qwen3.6-27B | `groupwise-int` | `qwen3_6_27b.ninfer` | [Qwen3.6-27B](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) |
-| Qwen3.6-27B | `nvfp4` | `qwen3_6_27b_nvfp4.ninfer` | [Qwen3.6-27B NVFP4](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) |
-| Qwen3.8-27B | `groupwise-int` | `qwen3_8_27b.ninfer` | [Qwen3.8-27B](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) |
-| Qwen3.8-27B | `nvfp4` | `qwen3_8_27b_nvfp4.ninfer` | [Qwen3.8-27B NVFP4](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer) |
-| Qwen3.6-35B-A3B | `groupwise-int` | `qwen3_6_35b_a3b.ninfer` | [Qwen3.6-35B-A3B](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) |
+Prebuilt Windows binaries are on the [Releases page](https://github.com/mr-september/ninfer-2080ti-22g/releases): `ninfer-windows.zip` (`ninfer.exe`, `ninfer-serve.exe`, `ninfer-perplexity.exe`, their DLLs including `cudart64_12.dll`, and `serve.ps1`) with its SHA-256 in the release notes. Extract it, then:
 
-Each v3 `.ninfer` artifact carries model configuration, encoded weights, logical bindings and
-frontend resources. Runtime execution uses those facts with the implemented model and Op
-capabilities. You can also [convert your own weights](docs/weight-conversion.md), reuse an official
-recipe or choose another supported mixture of formats.
-
-The current engine requires v3 artifacts. Existing official v2 downloads can be
-[upgraded locally](docs/weight-conversion.md#upgrade-an-existing-v2-artifact) without downloading
-the weights again.
-
-## Quick start
-
-The Engine builds natively on Linux: x86-64/`sm_120a` for RTX 5090, or AArch64/`sm_121a`
-for DGX Spark. Both require a CUDA toolkit supporting the selected architecture,
-CMake 3.28 or newer, a C++20 host compiler, Ninja, `pkg-config`, FFmpeg development libraries
-(`libavformat`, `libavcodec`, `libavutil`, and `libswscale`), `hwloc >= 2.5`, `liburing >= 2.5`,
-and `libcurl >= 7.85`.
-CUDA 13.4 is the validated development toolkit; CMake does not impose a CUDA version floor.
-RTX 5090 supports resident and CPU expert offload execution. DGX Spark uses resident GPU
-weights and Device context storage; Flash Next Text/Vision/MTP shares the same model implementation.
-
-Build the product binaries:
-
-```bash
-git clone https://github.com/Neroued/ninfer.git
-cd ninfer
-
-cmake --preset rtx5090-release
-cmake --build build/rtx5090-release -j
+```powershell
+.\serve.ps1                       # serves http://127.0.0.1:8080/v1
+.\serve.ps1 -Model D:\models\qwen3_8_27b.ninfer -Port 9000
 ```
 
-On DGX Spark, use `dgx-spark-release` and `build/dgx-spark-release` in these commands.
-
-Tests and benchmarks are excluded from the product presets. `cmake --preset rtx5090-dev`
-or `cmake --preset dgx-spark-dev` enables both and finds a Python 3 interpreter. The `rtx5090-ops`
-and `dgx-spark-ops` presets build Core, Artifact and Ops with their tests and benchmarks.
-Each preset uses its own `build/<preset-name>/` directory.
-Machine-specific compiler and Python paths belong in the ignored `CMakeUserPresets.json`.
-See [build organization and configuration](docs/maintainer/build-system.md) for details.
-
-There is no install target or packaged binary distribution; run NInfer from its source build tree.
-Executables use shared libraries in the same build's `lib/` directory through relative RPATH;
-keep that directory alongside `apps/`, `tests/` and `bench/` when moving build outputs.
-Python tools run independently of CMake; the standalone HBM probe has its own
-[build command](tools/README.md#standalone-hbm-probe).
-
-Download the artifact used by this example with the Hugging Face CLI:
+The machine needs only an NVIDIA driver (no CUDA Toolkit and no Visual Studio). `serve.ps1` uses `models\qwen3_8_27b.ninfer` beside the script; if that file is missing and Python 3 is on `PATH`, it downloads the artifact from Hugging Face (about 18 GB). Without Python, download it yourself:
 
 ```bash
-hf download neroued/Qwen3.8-27B-nvfp4-NInfer \
-  qwen3_8_27b_nvfp4.ninfer \
-  --local-dir models
+hf download neroued/Qwen3.8-27B-NInfer qwen3_8_27b.ninfer --local-dir models
 ```
 
-Start a long-running text/agent server with two execution lanes and prefix caching:
+## Requirements
+
+| | |
+|---|---|
+| GPU | GeForce RTX 2080 Ti with 22 GB (`sm_75`). The weights alone take 15.4 GiB on the device (14.7 GiB without MTP), so 11 GB cards cannot run this model |
+| Driver | the binaries use the CUDA 12.9 runtime, so use a driver that supports it (576.02 or newer on Windows); only 610.88 was tested |
+| Host RAM | the defaults pin about 1.3 GiB for the embedding table and 0.8 to 3.2 GiB of host context (the server halves its default host context when free RAM is short, as it did here); tested with 32 GB. Page-locked memory has to be free RAM |
+| Disk | 18.2 GB for the model; the release zip is 1.6 GB |
+| Windows | Windows 10/11 x64 |
+| Linux | 64-bit Linux, WSL2 or Docker with the NVIDIA container toolkit |
+
+The card is usually also the display adapter: programs that hold VRAM (browsers, other models) reduce what is free. When the default 64k context does not fit in the free VRAM, startup retries at 32768 and then 16384 tokens and logs `max-context reduced to N to fit free VRAM`. An explicit `--max-context` is never lowered.
+
+## Quick start from source (Windows)
+
+Install the NVIDIA driver, CUDA 12.8+ (12.9 was tested) and Visual Studio 2022 or Build Tools with "Desktop development with C++", then from a PowerShell prompt in the clone:
+
+```powershell
+scripts\build.ps1    # configures with vcpkg.json and builds; the first run also builds FFmpeg
+scripts\serve.ps1    # serves http://127.0.0.1:8080/v1 (downloads the model if needed)
+```
+
+`scripts\package.ps1` packs the build into `dist\ninfer-windows.zip`, the same file as the release. Then:
+
+```bat
+rem one request: answer on stdout, diagnostics on stderr
+build\turing-windows\apps\ninfer.exe models\qwen3_8_27b.ninfer --prompt "Explain prefill and decode in two sentences."
+
+rem the server (scripts\serve.ps1) answers on port 8080
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\": \"qwen3.8-27b\", \"messages\": [{\"role\": \"user\", \"content\": \"Hi\"}], \"max_tokens\": 64}"
+```
+
+On Linux the binaries are `build/turing-release/apps/ninfer` and `ninfer-serve` (see [Build](#build)); the commands are the same. Add `--vision` for image and video input and `--messages FILE` for structured input; see the [CLI guide](docs/cli.md), [HTTP serving](docs/serving.md) and the [committed examples](examples/cli/).
+
+With Docker and the NVIDIA container toolkit, the [Dockerfile](Dockerfile) builds the server for Turing and serves `qwen3_8_27b.ninfer` from a mounted folder:
 
 ```bash
-./build/rtx5090-release/apps/ninfer-serve models/qwen3_8_27b_nvfp4.ninfer \
-  --max-context 240000 \
-  --kv-capacity 240000 \
-  --max-concurrency 2 \
-  --kv-dtype fp8 \
-  --device-state-slots 2 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft \
-  --preserve-thinking
+docker build -t ninfer .
+docker run --gpus all -v /path/to/models:/models -p 8080:8080 ninfer
 ```
 
-Each request has a 240,000-token logical ceiling. A shared 240,000-token Device KV pool serves
-resident requests and retained prefixes. Requests acquire KV pages as execution advances; under
-pressure, the scheduler can pause a request and resume it later. The profile provides two extra
-Device StateImages and the default shared pinned Host budget: 8 GiB plus eight model StateImages,
-used for retained state, KV and pause snapshots.
+## Defaults
 
-Send an OpenAI-style request:
+The commands above already use the best-tested configuration. Written out in full, the CLI default is
 
 ```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "qwen3.8-27b",
-    "messages": [{"role": "user", "content": "Reply with one short sentence."}],
-    "max_tokens": 64
-  }'
+ninfer models/qwen3_8_27b.ninfer --prompt "..." \
+  --max-context 65536 --kv-capacity 65536 --kv-dtype int8 \
+  --spec mtp --draft-tokens 3 --lm-head-draft \
+  --max-new 128 --prefill-chunk 1024 --device 0
 ```
 
-Run a one-shot CLI request with a 32,768-token allocation:
+with the vendored Sharp v22.5.0 chat template built into the executable (`--chat-template FILE` or `--artifact-chat-template` replace it), and the server default is
 
 ```bash
-./build/rtx5090-release/apps/ninfer models/qwen3_8_27b_nvfp4.ninfer \
-  --prompt "Explain prefill and decode, then give a concise conclusion." \
-  --max-context 32768 \
-  --max-new 8192 \
-  --kv-dtype fp8 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft
+ninfer-serve models/qwen3_8_27b.ninfer --host 127.0.0.1 --port 8080 \
+  --max-context 65536 --kv-capacity 65536 --kv-dtype int8 \
+  --spec mtp --draft-tokens 3 --lm-head-draft \
+  --max-concurrency 1 --prefill-chunk 1024
 ```
 
-Answer content is written to stdout. Human-readable startup/runtime diagnostics and the CLI-owned
-reasoning, timing, throughput, memory, and speculative-decoding report are written to stderr;
-reasoning and the result report remain unprefixed product output. On a terminal, weight
-materialization uses one transient progress line followed by a compact Engine-ready summary.
-Redirected stderr receives persistent readable progress without terminal control sequences. Use
-`--log-level debug` for complete startup detail. Option and local input errors remain direct command
-diagnostics. Use `--messages FILE` and `--vision` for structured image/video input; see the
-[CLI guide](docs/cli.md) and [committed examples](examples/cli/).
+(`--lm-head-draft` is applied automatically when the artifact carries a proposal head, as the official one does.) Each default is an ordinary flag, so an ablation changes exactly one of them:
 
-## Resource-aware long-context reuse
+| To get | Pass |
+|---|---|
+| BF16 KV cache (twice the KV memory) | `--kv-dtype bf16` |
+| no speculative decoding | `--spec none` |
+| MTP with the full output head for proposals | `--no-lm-head-draft` |
+| a different draft window | `--draft-tokens 1..5` (in earlier measurements 3 was fastest on code and 1 to 2 on prose; see [turing-port.md](docs/turing-port.md)) |
+| a shorter or longer context | `--max-context N` (the KV pool follows it) |
+| the largest KV pool that fits | `--kv-capacity auto` |
+| image and video input | `--vision` |
+| more retained-prefix memory in RAM | `--host-context-mib N` (the server default is 2 GiB plus eight state images) |
+| the artifact's own chat template | `--artifact-chat-template` |
+| no CUDA Graph decode | `--no-cuda-graph` |
+| another GPU | `--device N` ([multi-GPU notes](docs/multi-gpu.md)) |
 
-A reusable checkpoint combines KV with the complete continuation state at an exact token frontier.
-The engine retains completed conversation endpoints and stable input boundaries for multi-turn and
-agent reuse. Inactive checkpoints share Device and pinned Host capacity; pressure reclaims retained
-resources before pausing resident requests. Paused requests resume from a snapshot or rebuild their
-state by replaying already committed tokens.
+The default is a 64k-token context with MTP, which needs most of the 22 GB; the embedding table lives in host memory to make room.
 
-See [Resource scheduling and context cache](docs/maintainer/resource-scheduling-and-context-cache.md)
-for the algorithm and [Serve TTFT benchmark](tools/bench/ttft/) for public-HTTP coverage of hot
-reuse, Host resume, eviction, shared prefixes, scheduling boundaries, and multimodal load.
+## Performance (one RTX 2080 Ti 22 GB)
 
-## Performance
+Measured 2026-10-19 on `master`: native Windows 11, driver 610.88, CUDA 12.9, Qwen3.8-27B `groupwise-int`, INT8 KV, CUDA Graph decode, single request, desktop idle (2.3 GiB of VRAM held by other programs). Absolute figures move by several percent between sessions, so only same-session comparisons are meaningful.
 
-Published measurements use an RTX 5090. The [performance index](docs/performance.md) links to
-per-model run records and the [measurement rules](docs/performance/methodology.md). The tables
-below are excerpts from those detailed results. Qwen3.8 uses FP8 E4M3 row-256 KV;
-Qwen3.6 uses INT8 group-64 KV.
+| Metric | Result | How |
+|---|---|---|
+| prefill, 512-token prompt | 616 tok/s | `ninfer_bench -p 512 -n 256 -r 3 --warmup 1 --kv-dtype int8 --max-ctx 16384` |
+| prefill, 8k-token prompt | 569 tok/s | `ninfer_bench -p 8192,65536 -n 32 -r 2 --warmup 2 --kv-dtype int8 --max-ctx 70000` |
+| prefill, 64k-token prompt | 458 tok/s | same run |
+| decode, MTP off | 27.0 tok/s (25.9 with the 70,000-token KV allocation of the long run) | the two runs above |
+| decode, MTP3 with the proposal head, benchmark corpus | 29.6 tok/s | bench-short plus `--spec mtp --draft-tokens 3 --lm-head-draft` |
+| decode, MTP3, real code prompt | 47.5 tok/s (26.3 with `--spec none`) | `ninfer --messages examples/cli/messages/scenario_code_python.json --greedy --max-new 256 --no-thinking` |
+| decode, MTP3, real prose prompt | 28.8 tok/s (26.0 with `--spec none`) | the same with `scenario_story_en_mystery.json` |
 
-### Concurrent MTP3 decode
+The benchmark corpus is random token ids, so its MTP acceptance (0.377) is far below real text; the two CLI rows show the range on real prompts. The full table, methods and per-change measurements are in [docs/turing-port.md](docs/turing-port.md#current-performance). The RTX 5090 tables in [docs/performance.md](docs/performance.md) are upstream's and do not apply here.
 
-Saturated decode used CUDA Graphs, MTP3, and one 8,192-token generation per active
-request. Throughput uses aggregate committed decode tokens from complete intervals whose actual
-decode batch equaled the configured concurrency. Acceptance covers the complete request wave;
-these rates are steady decode (tok/s).
+## What runs here
 
-| Model profile | C=1 tok/s / accept | C=2 tok/s / accept | C=4 tok/s / accept | C=8 tok/s / accept |
-|---|---:|---:|---:|---:|
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#decode-saturation) `groupwise-int` | 185.8 / 68.2% | 247.0 / 69.0% | 309.5 / 68.4% | 535.0 / 68.3% |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#decode-saturation) `nvfp4` | 202.4 / 69.3% | 399.7 / 71.4% | 699.7 / 69.3% | 1,146.9 / 68.6% |
-| [Qwen3.6-35B-A3B](docs/performance/qwen3.6-35b-a3b.md#decode-saturation) `groupwise-int` | 642.5 / 68.6% | 907.2 / 66.3% | 1,213.5 / 69.6% | 1,380.7 / 68.0% |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#decode-saturation) `groupwise-int` | 136.5 / 44.4% | 253.3 / 45.2% | 398.1 / 46.1% | 582.4 / 46.4% |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#decode-saturation) `nvfp4` | 147.7 / 46.2% | 291.0 / 48.7% | 522.2 / 45.8% | 922.4 / 46.1% |
+| Area | Status on `sm_75` |
+|---|---|
+| Artifacts | v3 `groupwise-int` (Q4/Q5/Q6/Q8 + BF16): Qwen3.8-27B (tested) |
+| NVFP4 / FP8 weights | not available (they need Blackwell); the NVFP4 artifacts do not load |
+| KV cache | `int8` (default), `bf16`; `fp8`, `nvfp4`, `k8v4` unavailable |
+| Text, thinking, prefix reuse, CUDA Graph decode | yes |
+| Image / video input | yes (`--vision`) |
+| MTP speculation with the optimized proposal head | yes, on by default |
+| OpenAI Chat/Responses, Anthropic Messages, streaming | yes |
+| Qwen3.6-27B, Qwen3.6-35B-A3B, DFlash | untested; the kernels build and pass op tests, nothing is guaranteed. The 35B-A3B artifact (21.2 GiB) cannot fit a 22 GB card |
+| Kimi delta attention, Qwen4Exp (Flash Next), CPU expert offload, QSA sparse attention, block-scaled MoE and other Blackwell-only Ops | not available: the Ops are stubs that throw on `turing` |
 
-### Single-request serving
+Checked on one 2080 Ti 22 GB with Qwen3.8-27B `groupwise-int` on native Windows (2026-10-19): the full CTest suite (138 tests: 0 failed, 25 skipped, the skips being FP8/NVFP4/K8V4 cases and real-model tests that need `NINFER_TEST_ARTIFACT`), protocol-B perplexity, the release zip started from an empty directory with a stripped `PATH`, and a chat request through `ninfer-serve`. Earlier checks on the same kernels covered CLI text, image and image+video prompts, a 64k-token needle retrieval, and `ninfer-serve` with OpenAI chat, SSE streaming, Responses, Anthropic messages, tool calls and two concurrent requests. On Linux/WSL2 the same commit built and passed its CTest suite (145 tests, 28 skipped) and answered a real prompt, and the Docker image built, started with the model bind-mounted and answered a chat request ([details](docs/turing-port.md#verification-of-master-2026-10-19-and-2026-10-20)). See [Tests](tests/README.md).
 
-The serial serving corpus used CUDA Graphs, a 1,024-token prefill chunk, and five
-fixed seeds after warm-up. The table keeps one short-prefill, one extreme-prefill, and one
-structured-output MTP3 point for each published profile; the full context and scenario matrices are
-linked from each model below.
+## Known limitations
 
-| Model profile | 7,680-token prefill | 260,096-token prefill | Structured MTP3 decode |
-|---|---:|---:|---:|
-| [Qwen3.6-35B-A3B](docs/performance/qwen3.6-35b-a3b.md#single-request-speculative-decode) `groupwise-int` | 17,705.4 tok/s | 5,247.0 tok/s | 779.6 tok/s |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#single-request-speculative-decode) `groupwise-int` | 3,218.1 tok/s | 1,614.8 tok/s | 193.0 tok/s |
-| [Qwen3.6-27B](docs/performance/qwen3.6-27b.md#single-request-speculative-decode) `nvfp4` | 11,191.5 tok/s | 2,510.6 tok/s | 252.2 tok/s |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `groupwise-int` | 3,331.9 tok/s | 2,139.4 tok/s | 214.7 tok/s |
-| [Qwen3.8-27B](docs/performance/qwen3.8-27b.md#single-request-speculative-decode) `nvfp4` | 12,819.1 tok/s | 4,016.4 tok/s | 231.7 tok/s |
+- Turing only: the `rtx5090` and `dgx_spark` targets in the tree are upstream's and are neither built nor tested here. FP8 and NVFP4 weights and KV are unavailable.
+- Qwen3.8-27B is the only tested model.
+- Greedy output is not bit-identical to the fork's build from before the port onto upstream `dev`: on 5 of 8 test prompts the text diverges at a near-tied token, while log-probabilities agree to 0.19 nats at most and perplexity to 0.045% ([details](docs/turing-port.md#port-onto-upstream-dev-2026-10-18)).
+- The 64k default context leaves little VRAM headroom; other programs using the GPU can force a smaller context at startup.
+- Page-locked host memory must be free RAM; on a machine short of RAM the server starts with a smaller host context, and an explicit `--host-context-mib` that cannot be pinned fails at startup.
+- Reading the model through `\\wsl$` is slow; keep it on an NTFS drive (Windows) or a Linux filesystem (WSL2).
 
-## Evaluation
+## Build
 
-Capability scores were measured through NInfer's OpenAI-compatible serving route with thinking
-enabled, MTP3, and EvalScope 1.9.0 (0-shot, rule scoring, one sample per problem):
+On native Windows, `scripts\build.ps1` does everything below. The two platforms side by side (the sources are the same):
 
-| Model profile | AIME 2025 | AIME 2026 | GPQA-Diamond | ERQA | RealWorldQA |
-|---|---:|---:|---:|---:|---:|
-| [Qwen3.6-27B groupwise-int](model-cards/Qwen3.6-27B-NInfer/README.md) | 86.67% | 93.33% | 86.87% | — | — |
-| [Qwen3.6-27B NVFP4](model-cards/Qwen3.6-27B-nvfp4-NInfer/README.md) | 93.33% | 93.33% | 84.34% | — | — |
-| [Qwen3.6-35B-A3B groupwise-int](model-cards/Qwen3.6-35B-A3B-NInfer/README.md) | 90.00% | 90.00% | 85.35% | — | — |
-| [Qwen3.8-27B groupwise-int](model-cards/Qwen3.8-27B-NInfer/README.md) | 96.67% | 96.67% | 87.37% | 66.25% | 82.22% |
-| [Qwen3.8-27B NVFP4](model-cards/Qwen3.8-27B-nvfp4-NInfer/README.md) | 96.67% | 96.67% | 90.40% | 66.25% | 83.53% |
+| | Linux / WSL2 | Windows native |
+|---|---|---|
+| **Shell** | any bash | PowerShell (`scripts\build.ps1` enters the Visual Studio developer shell itself) or "x64 Native Tools Command Prompt for VS 2022" |
+| **Needs** | 64-bit Linux, CUDA 12.8+, CMake 3.28+, Ninja, a C++20 compiler, `pkg-config`, FFmpeg dev libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`), `hwloc >= 2.5`, `liburing >= 2.5`, `libcurl >= 7.85` | Windows 10/11 x64, NVIDIA driver, CUDA 12.8+ (validated with 12.9), Visual Studio 2022 or Build Tools with "Desktop development with C++" (MSVC v143 + a Windows SDK), CMake 3.28+ and Ninja (both ship with the VS workload), vcpkg (the copy bundled with VS 2022 17.6+ works) |
+| **1. Libraries (once)** | Debian/Ubuntu: `sudo apt install pkg-config libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libcurl4-openssl-dev libhwloc-dev liburing-dev` | nothing to run: [`vcpkg.json`](vcpkg.json) lists FFmpeg, hwloc and curl, and the configure step installs them into the build folder (FFmpeg compiles from source the first time) |
+| **2. Get the source** | `git clone https://github.com/mr-september/ninfer-2080ti-22g.git`<br>`cd ninfer-2080ti-22g` | the same clone |
+| **3. Point at the libraries** | not needed (found through `pkg-config`) | `scripts\build.ps1` sets `VCPKG_ROOT` (the Visual Studio copy, else a clone in `.vcpkg`); otherwise `set VCPKG_ROOT=C:\path\to\vcpkg` |
+| **4. Configure** | `cmake --preset turing-release` | `cmake --preset turing-windows` |
+| **5. Build** | `cmake --build build/turing-release -j` | `cmake --build build/turing-windows -j` |
+| **Binaries** | `build/turing-release/apps/ninfer`, `ninfer-serve`, `ninfer-perplexity`, `ninfer-logit-compare` | `build\turing-windows\apps\ninfer.exe`, `ninfer-serve.exe`, `ninfer-perplexity.exe`, `ninfer-logit-compare.exe` (the FFmpeg and curl DLLs are copied next to them) |
+| **Tests and benchmarks** | `cmake --preset turing-dev` | `cmake --preset turing-windows-dev` (or `scripts\build.ps1 -Dev`) |
 
-The Qwen3.6 rows used temperature 0.6 and presence penalty 1.0; the Qwen3.8 rows used temperature
-1.0 and presence penalty 0.0. Multimodal evaluation used `--vision` and an 81,920-token context
-limit. Text evaluation used 262,144 tokens except Qwen3.8-27B NVFP4, which used 252,928 tokens to
-fit the RTX 5090 after weights. Each score is one sample per problem; model cards contain the
-correct/total counts and evaluation notes.
+The `zlib` and `dav1d` features in `vcpkg.json` provide the PNG and AV1 decoders; without `zlib` image prompts fail with "media codec is not supported".
 
-## Startup notes
+Presets are named `<target>-release`, `<target>-dev` (adds tests and benchmarks) and `<target>-ops` (Core, Artifact and Ops only), and each builds in `build/<preset-name>/`; the Windows presets are `turing-windows`, `turing-windows-dev` and `turing-windows-ops`. The default `NINFER_TARGET` of this fork is `turing`, which requires `CMAKE_CUDA_ARCHITECTURES=75`. Machine-specific compiler and Python paths belong in the ignored `CMakeUserPresets.json`. On Linux the executables find the shared libraries in the same build's `lib/` directory through a relative RPATH, so keep it beside `apps/` when moving build outputs. See [build organization](docs/maintainer/build-system.md).
 
-GPU residency is fixed at process startup. `--spec` selects speculative decoding residency, and
-`--vision` independently selects Vision residency. Qwen3.6-35B-A3B DFlash can be combined with
-Vision; it accelerates generated-text decode after multimodal prefill, not Vision encode itself.
+The Q8 split-K kernels make the build slow: it took 10.6 minutes on 16 logical cores at full parallelism with FFmpeg already in vcpkg's cache (measured on the previous base). On a machine with little free RAM the default parallelism can make `nvcc` run out of memory; set `CMAKE_BUILD_PARALLEL_LEVEL=4` (or pass `-j4`) and rerun, the build resumes.
 
-## Docker
+## Models, formats and converting your own weights
 
-Build the runtime image on a host with the NVIDIA Container Toolkit:
+An artifact is a `.ninfer` v3 container: the model configuration, the encoded weights, logical bindings and the tokenizer and chat-template resources. This fork changes none of the format; files converted before or after its kernel changes are interchangeable with upstream's. The weight formats this GPU runs are:
+
+| Format | Layout | Used for |
+|---|---|---|
+| Q4, Q5, Q6 | signed integer codes, one FP16 scale per 64 weights | most projections; Q6 optionally for the vocabulary head |
+| Q8 | signed integer codes, one FP16 scale per 32 weights | vocabulary tensors, MTP block |
+| BF16 | plain | norms and small tensors |
+
+NVFP4 and FP8 are Blackwell-only, so the `nvfp4` artifacts and recipes do not apply. The kernels also exist only for the registered Qwen 27B-class shapes: converting some other model into the format would not make it runnable.
+
+**Convert from the original checkpoint.** Start from the original BF16 Hugging Face checkpoint (a local directory of safetensors). The converter quantizes once with group-wise absolute-max rounding; it reads safetensors and already-quantized NVFP4/FP8 checkpoints, and has no GGUF reader. It needs Python 3.10 or newer with PyTorch and NumPy and runs the same on native Windows and on Linux/WSL2 (use `python` instead of `python3` on Windows); it uses CUDA by default and `--device cpu` otherwise. From the repository root:
 
 ```bash
-docker build --tag ninfer:local .
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B \
+  --recipe qwen3_8_27b \
+  --components text,vision,mtp \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --proposal \
+  --name qwen3.8-27b \
+  --out models/qwen3_8_27b.ninfer
 ```
 
-Mount the downloaded model and run the same example server profile:
+`--proposal` adds the proposal head the default speculative decoding uses. The recipes `qwen3_6_27b` and `qwen3_8_27b` select the Q4/Q5 mixture; part of a recipe can be overridden, see [Weight conversion](docs/weight-conversion.md) (including the v2 to v3 upgrade tool).
+
+**Shrink an existing artifact.** Re-encoding the output head from Q8 to Q6 is near-lossless (perplexity +0.014% on protocol B, measured on the previous base) and frees 0.4 GiB of VRAM, without needing the source checkpoint; decode is not faster:
 
 ```bash
-docker run --rm \
-  --gpus '"device=0"' \
-  --publish 8080:8080 \
-  --volume "$PWD/models:/models:ro" \
-  ninfer:local \
-  ninfer-serve /models/qwen3_8_27b_nvfp4.ninfer \
-  --host 0.0.0.0 \
-  --max-context 240000 \
-  --kv-capacity 240000 \
-  --max-concurrency 2 \
-  --kv-dtype fp8 \
-  --device-state-slots 2 \
-  --spec mtp --draft-tokens 3 \
-  --lm-head-draft \
-  --preserve-thinking
+python3 -m tools.artifact.requantize_tensor models/qwen3_8_27b.ninfer models/qwen3_8_27b.q6head.ninfer \
+  --object text/output_head --format q6_g64_fp16
 ```
 
-## Capabilities and limits
+## Capabilities
 
-The official artifacts provide the following capabilities, with optional components enabled at startup:
+- thinking and non-thinking prompts; image, multi-image and video messages;
+- chunked prefill, exact-batch CUDA Graph decode, one to eight execution lanes with bounded FIFO ingress;
+- exact-prefix reuse with Device/Host state and KV retention, and pressure-driven pause/resume;
+- model-aware sampling defaults with explicit overrides;
+- OpenAI Responses, Chat Completions and Anthropic Messages, including streaming, tools, response state and token counting;
+- one resident model per Engine; no priority/QoS or distributed serving.
 
-- text generation with thinking and non-thinking prompt modes;
-- image, multi-image, video, and mixed multimodal messages;
-- chunked prefill, exact-batch CUDA Graph decode, and startup-bounded batched decode;
-- MTP speculative decoding with draft windows from one to five;
-- BF16, INT8, FP8, NVFP4, and K8V4 KV storage;
-- offline causal-perplexity scoring;
-- private and shared exact-prefix reuse with Device/Host State and KV retention;
-- model-aware sampling defaults and explicit sampler overrides;
-- OpenAI Responses Core, OpenAI Chat Completions, and Anthropic Messages, including streaming,
-  tools, local response state, token counting, and usage accounting.
-
-The 35B-A3B target additionally supports DFlash with draft windows from one to fifteen for Text and
-image/video Vision prompts, plus CPU/GPU MoE expert offload with CUDA Graph decode under a
-[GPU memory budget](docs/cli.md). Qwen3.8-27B artifacts with the DFlash2 companion weights support
-`--spec dflash2 --draft-tokens 7` for the same Text/Vision Engine path, with draft counts 1..15
-and either full or optimized proposal heads.
-
-Qwen3.8-Flash-Next uses CPU/GPU Main experts, disk-backed NF4 PLE and segmented CUDA Graph.
-Its native MTP uses the full shared head; DFlash/DFlash2 and optimized proposal heads are not
-supported for this architecture. See the [CLI commands](docs/cli.md),
-[conversion recipe](docs/weight-conversion.md) and
-[current support reference](docs/maintainer/qwen4_exp-execution.md).
-
-The product boundary remains intentionally small:
-
-- one RTX 5090 and one resident model per Engine;
-- one to eight resident execution lanes with bounded FIFO ingress;
-- resource-pressure preemption with snapshot or token-replay recovery;
-- no priority/QoS, multi-GPU, or distributed serving;
-- startup-fixed typed KV pools shared by active requests and retained prefixes;
-- model architectures and format/shape combinations use explicitly implemented native paths;
-- parsed tool calls are returned to the client; NInfer does not execute tools;
-- the in-tree C++ headers are not distributed as an installed SDK.
-
-`--max-context` is each sequence's logical limit. `--kv-capacity` sizes the shared Main Text KV pool
-used by active requests and retained prefixes; `auto` resolves the largest legal capacity at
-startup from the memory remaining after weights. Both explicit and automatic modes use 1 GiB of
-startup planning headroom. Explicit capacities remain fixed for the process lifetime.
+Run the relevant `--help` for the exact current option contract.
 
 ## Documentation
 
 - [Documentation index](docs/README.md)
-- [CLI](docs/cli.md)
-- [HTTP serving](docs/serving.md)
-- [Performance](docs/performance.md)
-- [Perplexity evaluation](docs/perplexity.md)
-- [Weight conversion and custom recipes](docs/weight-conversion.md)
+- [Turing port notes](docs/turing-port.md): what differs, measurements, verification
+- [CLI](docs/cli.md) and [HTTP serving](docs/serving.md)
+- [Perplexity and build-to-build comparison](docs/perplexity.md)
+- [Multi-GPU](docs/multi-gpu.md)
+- [Weight conversion](docs/weight-conversion.md)
 - [Resource scheduling and context cache](docs/maintainer/resource-scheduling-and-context-cache.md)
-- [Serve TTFT benchmark](tools/bench/ttft/)
-- [CLI examples](examples/cli/)
 - [Contributing](CONTRIBUTING.md)
 
-Run the relevant `--help` for the exact current option contract.
-
-## Support
-
-NInfer is a personal project that I develop out of interest. If you find it useful and would like
-to support its continued development, you can [support the project on Ko-fi](https://ko-fi.com/neroued).
-
-Support is entirely voluntary. It is not a purchase or investment and does not come with financial
-returns, promised services or features, or a role in project decisions. The project's direction,
-priorities, technical choices, and release schedule remain independently determined by the
-maintainer.
+Based on [Neroued/ninfer](https://github.com/Neroued/ninfer); see the upstream repository for the original project and its support options.
 
 ## License
 
 NInfer is licensed under the [Apache License 2.0](LICENSE).
 
-The published artifacts are derived from
-[Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B),
-[Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), and
-[Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B). The Qwen3.6-27B NVFP4 artifact
-also uses the fixed packed weights from
-[rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm](https://huggingface.co/rdtand/Qwen3.6-27B-PrismaSCOUT-Blackwell-NVFP4-BF16-vllm).
-The Qwen3.8-27B NVFP4 artifact also uses the fixed mixed FP8/NVFP4 weights from
-[unsloth/Qwen3.8-27B-NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4). These source
-repositories are distributed under Apache-2.0. Vendored dependencies retain their own license files
-under `third_party/`.
+The published artifacts are derived from [Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B), [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), and [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B). These source repositories are distributed under Apache-2.0. Vendored dependencies retain their own license files under `third_party/`. The release zip includes `cudart64_12.dll` from the NVIDIA CUDA Toolkit, redistributed under NVIDIA's CUDA Toolkit license.
