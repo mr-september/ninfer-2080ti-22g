@@ -2,17 +2,8 @@
 
 from __future__ import annotations
 
-from .methods import (
-    AuxiliaryValue,
-    cast_direct,
-    fp8_row_maxabs,
-    grouped_absmax,
-    import_encoded,
-    stored_scale_mse,
-)
-from .recipe import AuxiliaryReference
+from .methods import cast_direct, grouped_absmax, import_encoded, stored_scale_mse
 from .sources.fp8_block import fp8_block_source
-from .sources.modelopt_nvfp4 import ModelOptNvfp4
 from .sources.safetensors import tensor_source
 
 Q4 = "q4_g64_fp16"
@@ -129,67 +120,15 @@ def qwen3_6_35b_a3b(model, recipe, sources):
         _assign(recipe, name, format)
 
 
-def qwen3_6_27b_nvfp4(model, recipe, sources):
-    if "num_experts" in model.config:
-        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
-    _optional(model, recipe)
-    quantized = sources["quantized"]
-    _assign(recipe, "text/token_embedding", Q8)
-    _assign(recipe, "text/output_head", Q8)
-    for name, parameter in model.parameters.items():
-        if not name.startswith("text/layers/") or not parameter.projection:
-            continue
-        layer = int(name.split("/")[2])
-        if name.endswith(("/gdn/a_projection", "/gdn/b_projection")):
-            recipe.separate(name)
-            continue
-        direct = (
-            ("/attention/" in name and not name.endswith("/output") and layer < 24)
-            or (name.endswith("/attention/output") and layer in (3, 7))
-            or (name.endswith("/gdn/output") and layer == 4)
-        )
-        if direct:
-            continue
-        recipe.assign(
-            name,
-            format="nvfp4",
-            method=import_encoded,
-            source=model.source(name, quantized, "nvfp4"),
-            activation_policy="AllowA4",
-        )
-
-
-def qwen3_8_27b_nvfp4(model, recipe, sources):
-    if "num_experts" in model.config:
-        raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
-    _optional(model, recipe)
-    quantized = sources["quantized"]
-    recipe.assign("text/token_embedding", format=FP8, method=fp8_row_maxabs)
-    for name, parameter in model.parameters.items():
-        if not name.startswith("text/") or name == "text/token_embedding":
-            continue
-        source = model.source(name, quantized)
-        if not parameter.projection or name.endswith(
-            ("/gdn/a_projection", "/gdn/b_projection")
-        ):
-            recipe.assign(name, source=source)
-            continue
-        layer = int(name.split("/")[2]) if name.startswith("text/layers/") else -1
-        format = "nvfp4" if "/mlp/" in name and layer < 56 else FP8
-        recipe.assign(
-            name,
-            format=format,
-            method=import_encoded,
-            source=model.source(name, quantized, format),
-            activation_policy="AllowA4" if format == "nvfp4" else "AllowA8",
-        )
-
-
 def qwen3_8_flash_next(model, recipe, sources):
-    """Qwen4Exp: NVIDIA NVFP4/FP8 expert banks, Q8 projections and paged NF4 PLE."""
+    """Qwen4Exp: Q8 projections, FP8 block MTP expert banks and paged NF4 PLE.
+
+    The main routed experts are not converted: the previous recipe imported NVIDIA's NVFP4 banks, which the
+    Turing product removed. The function raises after assigning everything else until the Qwen4 series
+    defines their format.
+    """
     recipe.provenance.update(
         mapping="qwen4_exp_v1",
-        nvidia_nvfp4="preserve_codes_scales; RN_FP32(1/multiplier) divisors",
         nvidia_mtp="preserve_e4m3fn_codes_bf16_block128x128_scales",
         stored_scale_mse="g16_fp64_exhaustive_e4m3fn_v1",
         q_gate_order="all_query_heads_then_all_gate_heads",
@@ -249,91 +188,14 @@ def qwen3_8_flash_next(model, recipe, sources):
 
     h, intermediate, experts = 2560, 640, 512
     width = h * intermediate
-    nvidia = ModelOptNvfp4(sources["nvidia"])
-    controls = []
-    covered = set()
-    for layer in range(48):
-        p = f"text/layers/{layer}/moe/experts/"
-        layer_inputs = None
-        gate_up_parts = []
-        down_parts = []
-        for expert in range(experts):
-            prefix = f"model.language_model.layers.{layer}.mlp.experts.{expert}."
-            refs = {}
-            scalars = {}
-            for role in ("gate", "up", "down"):
-                source = prefix + role + "_proj"
-                refs[role] = nvidia.matrix(
-                    source, (h, intermediate) if role == "down" else (intermediate, h)
-                )
-                scalars[role] = nvidia.scales(source)
-                covered.update(
-                    source + "." + field
-                    for field in (
-                        "weight",
-                        "weight_scale",
-                        "weight_scale_2",
-                        "input_scale",
-                    )
-                )
-            if scalars["gate"] != scalars["up"]:
-                raise ValueError(f"{prefix}: gate/up multiplier words differ")
-            input_words = (scalars["gate"][2], scalars["down"][2])
-            if layer_inputs is None:
-                layer_inputs = input_words
-                controls.extend((scalars["gate"][3], scalars["down"][3]))
-            elif layer_inputs != input_words:
-                raise ValueError(
-                    f"{prefix}: activation multipliers differ within the layer"
-                )
-            first, last = expert * width, (expert + 1) * width
-            gate_up_parts.extend(
-                (p + role, first, last, refs[role]) for role in ("gate", "up")
-            )
-            down_parts.append((p + "down", first, last, refs["down"]))
-        for part, shape, order in (
-            (gate_up_parts, (experts, 2 * intermediate, h), 0),
-            (down_parts, (experts, h, intermediate), 1),
-        ):
-            recipe.parent(
-                part,
-                shape=shape,
-                format="nvfp4",
-                method=import_encoded,
-                layout="batched_block_scale_k16_m128x4_v1",
-                order=(3, layer, order),
-            )
-    expected_experts = {
-        key
-        for key in nvidia.store.weight_map
-        if key.startswith("model.language_model.layers.") and ".mlp.experts." in key
-    }
-    if covered != expected_experts:
-        raise ValueError("NVIDIA source must contain the complete main expert tensors")
-    recipe.auxiliary_tensor(
-        "expert_activation_divisors",
-        AuxiliaryValue("fp32", (48, 2), b"".join(controls)),
-    )
-    for layer in range(48):
-        for role in ("gate", "up", "down"):
-            name = f"text/layers/{layer}/moe/experts/{role}"
-            recipe.use(
-                name,
-                model.parameters[name].inputs[0],
-                activation_policy="AllowA4",
-                auxiliaries={
-                    "activation_input_divisor": AuxiliaryReference(
-                        "expert_activation_divisors", 2 * layer + int(role == "down")
-                    )
-                },
-            )
+    nvidia = sources["nvidia"]
 
     if "mtp" in model.components:
         for role in ("token_embedding", "output_head"):
             recipe.share("mtp/" + role, "text/" + role)
         for name, parameter in model.parameters.items():
             if name.startswith("mtp/") and parameter.source_factory is not None:
-                recipe.assign(name, source=model.source(name, nvidia.store))
+                recipe.assign(name, source=model.source(name, nvidia))
         p = "mtp/layers/0/moe/experts/"
         gate_up_parts = []
         down_parts = []
@@ -341,7 +203,7 @@ def qwen3_8_flash_next(model, recipe, sources):
             refs = {}
             for role in ("gate", "up", "down"):
                 refs[role] = fp8_block_source(
-                    nvidia.store,
+                    nvidia,
                     f"mtp.layers.0.mlp.experts.{expert}.{role}_proj",
                     (h, intermediate) if role == "down" else (intermediate, h),
                 )
@@ -388,12 +250,15 @@ def qwen3_8_flash_next(model, recipe, sources):
             order=(4, shard),
         )
 
+    raise NotImplementedError(
+        "qwen3_8_flash_next: the main routed expert banks have no converter format on this fork "
+        "(the NVIDIA NVFP4 import was removed); add them with the Qwen4 series recipe"
+    )
+
 
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
-    "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,
-    "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "qwen3_8_flash_next": qwen3_8_flash_next,
 }

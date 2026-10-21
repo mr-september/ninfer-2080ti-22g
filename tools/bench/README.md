@@ -5,8 +5,7 @@ runners, and the external Serve TTFT client. Correctness is owned by the affecte
 [`tests/`](../../tests/README.md).
 
 Runners that start Serve require `--serve`; the performance matrix requires `--build-dir`.
-Choose the executable or configured tree explicitly. Examples use `rtx5090-dev`; use the matching
-Spark build paths when running there.
+Choose the executable or configured tree explicitly. Examples use `rtx5090-dev`.
 
 ## External Serve TTFT
 
@@ -157,7 +156,7 @@ Omitting `--mode` selects MTP0 and MTP3; repeat `--mode` to select a subset. Use
 Qwen3.6-35B-A3B DFlash K=7 and `dflash2_7` for Qwen3.8-27B DFlash2 K=7, with companion weights
 in the selected artifact. `--sampling greedy` selects exact argmax; the default is stochastic.
 Run commands with a selected Python 3.11 interpreter, as in the model-page reproduction entries.
-Both serving runners accept `--kv-dtype bf16|int8|fp8|nvfp4|k8v4` (default: `int8`).
+Both serving runners accept `--kv-dtype bf16|int8|fp8` (default: `int8`).
 Specify it explicitly when recording a new campaign; the Qwen3.8 performance profile uses
 `--kv-dtype fp8`. The runner verifies the loaded KV representation and records the selection in
 its results. A serial run cannot resume records collected with a different KV dtype.
@@ -191,7 +190,7 @@ server logs. Historical model pages identify the report directory associated wit
 ```bash
 python3 tools/bench/run_serve_concurrency.py \
   --serve build/rtx5090-dev/apps/ninfer-serve \
-  --artifact qwen3_6_27b=out/qwen3_6_27b_nvfp4.ninfer \
+  --artifact qwen3_6_27b=out/qwen3_6_27b.ninfer \
   --kv-dtype int8 \
   --mode mtp3 --suite decode-saturation \
   --concurrency 1 --concurrency 2 --concurrency 4 \
@@ -200,7 +199,7 @@ python3 tools/bench/run_serve_concurrency.py \
 
 python3 tools/bench/run_serve_concurrency.py \
   --serve build/rtx5090-dev/apps/ninfer-serve \
-  --artifact qwen3_6_27b=out/qwen3_6_27b_nvfp4.ninfer \
+  --artifact qwen3_6_27b=out/qwen3_6_27b.ninfer \
   --kv-dtype int8 \
   --mode mtp3 --suite corpus-makespan \
   --concurrency 1 --concurrency 2 \

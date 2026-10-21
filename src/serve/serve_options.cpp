@@ -111,8 +111,6 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "bf16") { return KvCacheStorage::BFloat16; }
     if (value == "int8") { return KvCacheStorage::Int8Group64; }
     if (value == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
-    if (value == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
-    if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
 }
 
@@ -137,7 +135,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--device-state-slots N] [--host-context-mib N] "
            "[--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--spec none|mtp|dflash|dflash2] [--draft-tokens "
+           "[--kv-dtype bf16|int8|fp8] [--spec none|mtp|dflash|dflash2] [--draft-tokens "
            "N] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
            "[--vision] [--vision-max-item-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
@@ -168,7 +166,7 @@ std::string serve_usage_text(const char* argv0) {
            "       larger media is downscaled, and a smaller value shrinks the Vision workspace\n"
            "       startup uses " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
-           " MiB of planning headroom; DGX Spark Vision additionally reserves live media capacity\n"
+           " MiB of planning headroom\n"
            "       --no-prefix-reuse disables cross-request history; request pause/replay "
            "resources remain available\n" +
            product::defaults_help(product::kDefaultServeMaxContext, "       ") +
