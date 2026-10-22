@@ -126,13 +126,13 @@ The benchmark corpus is random token ids, so its MTP acceptance (0.377) is far b
 | MTP speculation with the optimized proposal head | yes, on by default |
 | OpenAI Chat/Responses, Anthropic Messages, streaming | yes |
 | Qwen3.6-27B, Qwen3.6-35B-A3B, DFlash | untested; the kernels build and pass op tests, nothing is guaranteed. The 35B-A3B artifact (21.2 GiB) cannot fit a 22 GB card |
-| Kimi delta attention, Qwen4Exp (Flash Next), CPU expert offload, QSA sparse attention, block-scaled MoE and other Blackwell-only Ops | not available: the Ops are stubs that throw on `turing` |
+| Qwen4Exp (Flash Next), CPU expert offload, QSA sparse attention, block-scaled MoE and other Blackwell-only Ops | not available: the Ops are stubs that throw on `turing` |
 
 Checked on one 2080 Ti 22 GB with Qwen3.8-27B `groupwise-int` on native Windows (2026-10-19): the full CTest suite (138 tests: 0 failed, 25 skipped, the skips being FP8 cases and real-model tests that need `NINFER_TEST_ARTIFACT`), protocol-B perplexity, the release zip started from an empty directory with a stripped `PATH`, and a chat request through `ninfer-serve`. Earlier checks on the same kernels covered CLI text, image and image+video prompts, a 64k-token needle retrieval, and `ninfer-serve` with OpenAI chat, SSE streaming, Responses, Anthropic messages, tool calls and two concurrent requests. On Linux/WSL2 the same commit built and passed its CTest suite (145 tests, 28 skipped) and answered a real prompt, and the Docker image built, started with the model bind-mounted and answered a chat request ([details](docs/turing-port.md#verification-of-master-2026-10-19-and-2026-10-20)). See [Tests](tests/README.md).
 
 ## Known limitations
 
-- Turing only: the `rtx5090` target in the tree is upstream's and is neither built nor tested here. FP8 weights and KV are unavailable.
+- Turing only. FP8 weights and KV are unavailable.
 - Qwen3.8-27B is the only tested model.
 - Greedy output is not bit-identical to the fork's build from before the port onto upstream `dev`: on 5 of 8 test prompts the text diverges at a near-tied token, while log-probabilities agree to 0.19 nats at most and perplexity to 0.045% ([details](docs/turing-port.md#port-onto-upstream-dev-2026-10-18)).
 - The 64k default context leaves little VRAM headroom; other programs using the GPU can force a smaller context at startup.
@@ -157,7 +157,7 @@ On native Windows, `scripts\build.ps1` does everything below. The two platforms 
 
 The `zlib` and `dav1d` features in `vcpkg.json` provide the PNG and AV1 decoders; without `zlib` image prompts fail with "media codec is not supported".
 
-Presets are named `<target>-release`, `<target>-dev` (adds tests and benchmarks) and `<target>-ops` (Core, Artifact and Ops only), and each builds in `build/<preset-name>/`; the Windows presets are `turing-windows`, `turing-windows-dev` and `turing-windows-ops`. The default `NINFER_TARGET` of this fork is `turing`, which requires `CMAKE_CUDA_ARCHITECTURES=75`. Machine-specific compiler and Python paths belong in the ignored `CMakeUserPresets.json`. On Linux the executables find the shared libraries in the same build's `lib/` directory through a relative RPATH, so keep it beside `apps/` when moving build outputs. See [build organization](docs/maintainer/build-system.md).
+Presets are named `turing-release`, `turing-dev` (adds tests and benchmarks) and `turing-ops` (Core, Artifact and Ops only), and each builds in `build/<preset-name>/`; the Windows presets are `turing-windows`, `turing-windows-dev` and `turing-windows-ops`. The build requires `CMAKE_CUDA_ARCHITECTURES=75`. Machine-specific compiler and Python paths belong in the ignored `CMakeUserPresets.json`. On Linux the executables find the shared libraries in the same build's `lib/` directory through a relative RPATH, so keep it beside `apps/` when moving build outputs. See [build organization](docs/maintainer/build-system.md).
 
 The Q8 split-K kernels make the build slow: it took 10.6 minutes on 16 logical cores at full parallelism with FFmpeg already in vcpkg's cache (measured on the previous base). On a machine with little free RAM the default parallelism can make `nvcc` run out of memory; set `CMAKE_BUILD_PARALLEL_LEVEL=4` (or pass `-j4`) and rerun, the build resumes.
 
