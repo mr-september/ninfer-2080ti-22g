@@ -1,18 +1,18 @@
 # Build system
 
 NInfer builds from its source tree with CMake 3.28+ and C++/CUDA 20.
-CUDA 13.4 is the validated development toolkit. Product commands and prerequisites are in the
-[README](../../README.md#quick-start); test and measurement workflows live in
+CUDA 12.9 is the validated development toolkit. Product commands and prerequisites are in the
+[README](../../README.md#quick-start-from-source-windows); test and measurement workflows live in
 [tests](../../tests/README.md) and [benchmarks](../../bench/README.md).
 
 ## Target
 
 The build targets NVIDIA Turing (`sm_75`) on Linux x86-64 or native Windows x86-64, and
 `CMAKE_CUDA_ARCHITECTURES` is fixed at `75`. Sources sit directly in their Op directories.
-`src/ops/CMakeLists.txt` filters the Blackwell-only Op sources (FP8 weights and KV, TMA, block-scaled
-MoE, QSA sparse attention, hyper-connection mix) out of the manifests, and
-`src/ops/unsupported/turing_unsupported.cpp` links throwing stubs for the declarations that remain, so
-these Ops report unsupported at their capacity/execution entries. Device code is written for sm_75 only.
+The tree has no kernels for FP8 weights and KV, TMA, block-scaled MoE, QSA sparse attention or the
+hyper-connection mix. `src/ops/unsupported/turing_unsupported.cpp` links throwing definitions for their
+public declarations, which the Qwen4Exp host code still uses, so these Ops report unsupported at their
+capacity/execution entries. Device code is written for sm_75 only.
 
 [`cmake/NinferPlatform.cmake`](../../cmake/NinferPlatform.cmake) fixes and validates
 `CMAKE_CUDA_ARCHITECTURES` before `project()` detects CUDA. After toolchain initialization it checks
@@ -60,26 +60,26 @@ worker startup/affinity facilities directly, without depending on the arithmetic
 Core's direct-file I/O uses liburing >= 2.5.
 Its registered files and buffers are caller-owned; the queue creates no CUDA resources or threads.
 
-CUDA 13.4 and Python 3.11 describe the maintained environment, not configuration version gates.
+CUDA 12.9 and Python 3.10 describe the maintained environment, not configuration version gates.
 FFmpeg is discovered without a version floor. The libcurl 7.85 minimum follows the use of
 `CURLOPT_PROTOCOLS_STR` and `CURLOPT_REDIR_PROTOCOLS_STR`. Actual API support is checked by compilation.
 
 The checked-in presets use independent `build/<preset-name>/` directories:
 
-- `turing-release`: product binaries;
-- `turing-dev`: products, tests and benchmarks;
-- `turing-ops`: Core, Artifact and Ops with their tests and benchmarks (Linux);
-- `turing-windows`, `turing-windows-dev`, `turing-windows-ops`: native Windows with MSVC and the vcpkg
-  toolchain file (`VCPKG_ROOT`), building in `build/turing-windows/` and so on. The `vcpkg.json` manifest
+- `release`: product binaries;
+- `dev`: products, tests and benchmarks;
+- `ops`: Core, Artifact and Ops with their tests and benchmarks (Linux);
+- `windows`, `windows-dev`, `windows-ops`: native Windows with MSVC and the vcpkg
+  toolchain file (`VCPKG_ROOT`), building in `build/windows/` and so on. The `vcpkg.json` manifest
   supplies FFmpeg, hwloc and curl on Windows, whose direct-file I/O uses an I/O completion port instead of
   liburing;
 
 Each has a matching build preset; development presets also have test presets. For example:
 
 ```bash
-cmake --preset turing-dev
-cmake --build build/turing-dev -j
-ctest --preset turing-dev
+cmake --preset dev
+cmake --build build/dev -j
+ctest --preset dev
 ```
 
 Keep compiler, Python, pkg-config and dependency paths in ignored `CMakeUserPresets.json`.
@@ -91,7 +91,7 @@ A local preset can inherit any checked-in preset:
   "configurePresets": [
     {
       "name": "local-turing",
-      "inherits": "turing-ops",
+      "inherits": "ops",
       "binaryDir": "${sourceDir}/build/local-turing",
       "cacheVariables": {
         "CMAKE_CUDA_COMPILER": "/path/to/cuda/bin/nvcc",

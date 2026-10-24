@@ -5,21 +5,21 @@ runners, and the external Serve TTFT client. Correctness is owned by the affecte
 [`tests/`](../../tests/README.md).
 
 Runners that start Serve require `--serve`; the performance matrix requires `--build-dir`.
-Choose the executable or configured tree explicitly. Examples use `turing-dev`.
+Choose the executable or configured tree explicitly. Examples use `dev`.
 
 ## External Serve TTFT
 
 [`ttft/README.md`](ttft/README.md) defines the black-box latency benchmark. The measurement runner
 uses frozen text/media requests and public streaming protocols without calling Engine. A separate
-controller manages the fixed Qwen3.8-27B NVFP4/FP8 Serve profiles and fresh-process isolation.
+controller manages the fixed Qwen3.8-27B `groupwise-int` / INT8 KV Serve profiles and fresh-process isolation.
 
 ```bash
 python3 tools/bench/run_serve_ttft_campaign.py \
-  --serve build/turing-dev/apps/ninfer-serve --campaign resource --samples 5
+  --serve build/dev/apps/ninfer-serve --campaign resource --samples 5
 ```
 
 The controller chooses the profile, starts and stops Serve for every sample, runs the external
-client, stages the NVFP4 artifact once in `/dev/shm`, stores raw/progress/Serve artifacts below
+client, stores raw/progress/Serve artifacts below
 `profiles/bench/ttft/`, records structured per-request Serve diagnostics, and writes Markdown,
 JSON, and CSV summaries. The case catalog, exact profiles, TTFT boundary, and fixture qualification
 are documented in the dedicated README.
@@ -102,19 +102,19 @@ cover CUDA Graph and eager execution; prefill-only cases vary prompt length and 
 
 ```bash
 # Configure the benchmark targets once; they are off in the default public build.
-cmake --preset turing-dev
+cmake --preset dev
 
 # Inspect commands without running the model.
-python3 tools/bench/run_ninfer_bench_matrix.py --build-dir build/turing-dev --preset core --dry-run
+python3 tools/bench/run_ninfer_bench_matrix.py --build-dir build/dev --preset core --dry-run
 
-# Main run. Builds build/turing-dev/bench/ninfer_bench first, then writes JSON and summary.csv.
-python3 tools/bench/run_ninfer_bench_matrix.py --build-dir build/turing-dev --preset core
+# Main run. Builds build/dev/bench/ninfer_bench first, then writes JSON and summary.csv.
+python3 tools/bench/run_ninfer_bench_matrix.py --build-dir build/dev --preset core
 
 # Longer run that adds 32k/64k prompt and context-decode points.
-python3 tools/bench/run_ninfer_bench_matrix.py --build-dir build/turing-dev --preset full
+python3 tools/bench/run_ninfer_bench_matrix.py --build-dir build/dev --preset full
 
 # Run only the MTP draft-window sweep.
-python3 tools/bench/run_ninfer_bench_matrix.py --build-dir build/turing-dev --preset full --suite mtp_sweep
+python3 tools/bench/run_ninfer_bench_matrix.py --build-dir build/dev --preset full --suite mtp_sweep
 ```
 
 Default outputs:
@@ -145,7 +145,6 @@ selected local inputs; it does not make repository state part of report validity
 
 ## Serving corpus benchmark
 
-[Published coverage and model results](../../docs/performance.md) identify the recorded runs.
 The [serving methodology](../../docs/performance/methodology.md) owns workload definitions,
 metric boundaries, aggregation, comparison rules, and publication format. This section describes
 runner usage and output files.
@@ -189,7 +188,7 @@ server logs. Historical model pages identify the report directory associated wit
 
 ```bash
 python3 tools/bench/run_serve_concurrency.py \
-  --serve build/turing-dev/apps/ninfer-serve \
+  --serve build/dev/apps/ninfer-serve \
   --artifact qwen3_6_27b=out/qwen3_6_27b.ninfer \
   --kv-dtype int8 \
   --mode mtp3 --suite decode-saturation \
@@ -198,7 +197,7 @@ python3 tools/bench/run_serve_concurrency.py \
   --output profiles/bench/concurrent-decode
 
 python3 tools/bench/run_serve_concurrency.py \
-  --serve build/turing-dev/apps/ninfer-serve \
+  --serve build/dev/apps/ninfer-serve \
   --artifact qwen3_6_27b=out/qwen3_6_27b.ninfer \
   --kv-dtype int8 \
   --mode mtp3 --suite corpus-makespan \
