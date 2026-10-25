@@ -5,11 +5,6 @@
 #include "ops/linear/kernels/q8/q8_schedule.cuh"
 
 namespace ninfer::ops::detail {
-template <int TileTokens, int ActiveTokens>
-using Q8SlicedKDefault = Q8A16SlicedKMmaSchedule<
-    TileTokens, 8, 1, TileTokens == 8 ? 5 : (TileTokens == 16 ? 4 : (TileTokens == 24 ? 3 : 2)),
-    (ActiveTokens > 4 ? Q8ScaleAccess::Shared : Q8ScaleAccess::Direct)>;
-
 namespace q8_instances {
 using MmaR32T64  = Q8A16MmaSchedule<32, 64, 64, 32, 16, 2, 3>;
 using MmaR32T96  = Q8A16MmaSchedule<32, 96, 64, 32, 16, 2, 2>;
@@ -30,7 +25,6 @@ using MmaR64x32T64K128A1 = Q8A16MmaSchedule<64, 64, 128, 32, 16, 1, 2>;
 
 using SimtR8T4         = Q8A16SimtSchedule<8, 4, 1, 32, 2, Cache::cg, 1>;
 using SimtR8T8         = Q8A16SimtSchedule<8, 8, 1, 32, 2, Cache::cg, 1>;
-using GemvR4W1K16384   = Q8A16GemvSchedule<4, 1, 2, 16384>;
 using SimtR4T4W2G16S2  = Q8A16SimtSchedule<4, 4, 2, 16, 2, Cache::cg, 1>;
 using SlicedR16T16W8S2 = Q8A16SlicedKMmaSchedule<16, 8, 2, 1, Q8ScaleAccess::Shared>;
 using SlicedR16T16W4S2 = Q8A16SlicedKMmaSchedule<16, 4, 2, 1, Q8ScaleAccess::Shared, Cache::ca,
