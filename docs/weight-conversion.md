@@ -10,8 +10,8 @@ Run the commands below from the repository root.
 ## Upgrade an existing v2 artifact
 
 The offline upgrade tool supports the official Qwen3.6/3.8-27B groupwise-int artifacts,
-and Qwen3.6-35B-A3B groupwise-int. Update your checkout to the current `master` and
-[rebuild NInfer](../README.md#quick-start-from-source-windows), then run with Python 3.11:
+and Qwen3.6-35B-A3B groupwise-int (the latter has no kernels in this tree). Update your checkout to the current `master` and
+[rebuild NInfer](../README.md#quick-start-from-source-windows), then run with Python 3.14:
 
 ```bash
 python3 tools/upgrade_ninfer_v2_to_v3.py \
@@ -26,7 +26,7 @@ downloaded files.
 
 ## Start with an official recipe
 
-Source-weight conversion requires a Python 3.11 environment with PyTorch and NumPy. It uses CUDA
+Source-weight conversion requires a Python 3.14 environment with PyTorch and NumPy. It uses CUDA
 by default; `--device cpu` selects CPU conversion. The input paths below are placeholders for your
 local checkpoint directories.
 
@@ -54,7 +54,7 @@ The built-in recipes are ordinary Python functions in
 |---|---|---|
 | `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
 | `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
-| `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
+| `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights (no kernels in this tree) | None |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;

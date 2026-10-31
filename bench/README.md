@@ -515,13 +515,6 @@ and four streams. Input/output residual and normalized tensors are BF16 `[2560,4
 embedding/block tensors are BF16 `[2560,M]`, and activated injection is FP32 `[4,M]`.
 `add-norm` selects the unit-weight overload without an injection operand.
 
-`block-mix` and `final-mix` measure the complete public `hc_mix` overloads, including both BF16
-projections, nonlinearities, four-stream mean and Block injection. They consume normalized BF16
-`[2560,4,M]`, native compact BF16 Down/Up parents and caller-owned workspace. The fixture seeds
-nonuniform inputs/weights, allocates only the selected form’s operands, and queries/allocates scratch
-before timing. No norm or residual combine is included; internal routes remain production-owned.
-These are new capabilities without a preexisting production Mix baseline.
-
 `combine-then-norm` times public `hc_combine` followed by `hc_grouped_rmsnorm` as one interval.
 `add-then-norm` uses the same composition with an all-one FP32 injection prepared before timing.
 These are explicit two-Op decomposition comparisons for a new capability, with no preexisting
@@ -533,8 +526,7 @@ available for `combine`, `combine-norm`, `add-norm` and the staged comparisons. 
 restored on the measurement stream before each interval, then cold mode flushes the cache. `--tokens T[,T...]`
 or mutually exclusive `--sweep START:END[:STEP]`, together with `--batch B`, gives M=T*B.
 Timing flags, defaults and CSV statistics follow the [RMSNorm benchmark](#rmsnorm-op-benchmark);
-HC adds `alias` and `condition_us`. Residual forms have zero workspace; Mix reports its public
-point capacity and actual arena peak, excluding public buffers. `--condition-us N`
+HC adds `alias` and `condition_us`. All forms have zero workspace. `--condition-us N`
 defaults to 200: register-only GPU work precedes restoration and optional eviction, outside the
 timed Op body. This gives both cache modes an activity prelude without warming operand data or
 locking clocks. It also allows eager submissions to queue behind the prelude; use
@@ -547,7 +539,6 @@ The logical count includes each public input read and output write, with shared 
 once per call; the named two-Op compositions include the intermediate residual reread.
 The reference uses the target's nominal memory bandwidth. Private repeated loads and internal
 staging are excluded, and cache retention/writeback can make the logical rate exceed DRAM bandwidth.
-Mix leaves these fields empty because its contractions require separate work accounting.
 
 ```bash
 cmake --build build/dev -j --target ninfer_gated_residual_bench
@@ -563,13 +554,6 @@ cmake --build build/dev -j --target ninfer_gated_residual_bench
   --op add-norm --tokens 1,7,16 --batch 8 --execution both --cache warm
 ./build/dev/bench/ninfer_gated_residual_bench \
   --op combine-norm --tokens 1,128 --execution eager --cache warm --condition-us 0
-./build/dev/bench/ninfer_gated_residual_bench \
-  --op block-mix --sweep 1:128 --execution graph --cache both \
-  --warmup 10 --repeat 61 --csv-out /tmp/hc-block-mix.csv
-./build/dev/bench/ninfer_gated_residual_bench \
-  --op final-mix --tokens 1,4,8,64,128,512,1024 --execution both --cache both
-./build/dev/bench/ninfer_gated_residual_bench \
-  --op block-mix --tokens 1,7,16 --batch 8 --execution both --cache warm
 ```
 
 ## Dynamic grouped-convolution prepare Op benchmark
@@ -1067,6 +1051,8 @@ cmake --build build/dev --parallel --target ninfer_qwen3_5_mtp_round_bench
 
 ## 35B complete DFlash round benchmark
 
+The benchmark needs the 35B-A3B artifact and its Ops, which have no kernels in this tree, so it cannot run on a 2080 Ti; it is kept with the DFlash v1 code.
+
 `ninfer_qwen3_5_dflash_round_bench` drives the production Program through consecutive
 steady DFlash rounds. A measured round includes the previous confirmed feature-to-context append,
 the six-layer proposal, target verify/accept, and host publication. It reports GPU and wall latency,
@@ -1257,47 +1243,3 @@ Layer 34 of the 35B artifact selects its Q6 down bank. `--batch-mib N` changes t
 per upload batch; default is 96 MiB, with three in-flight slots. Slots contain index snapshots and
 descriptors, not weight payloads. `--resident` checks direct GPU plane access without dynamic replicas,
 for example Flash Next `--bank mtp/layers/0/moe/experts --experts 512 --resident`.
-
-## Single-layer mixed MoE execution
-
-`ninfer_qwen3_5_moe_execution_bench` materializes one selected 35B layer's native expert parents,
-control and shared weights. Its shared MoE execution entry includes route, actual ExpertCache use,
-D2H, CPU/GPU contributions, H2D and residual merge. This is a layer microbenchmark, not Engine
-generation. `--gpu-experts N` assigns logical IDs `[0,N)` by default; `--gpu-selection shuffled`
-selects the first N IDs of a deterministic shuffled permutation. The remaining routed assignments
-use CPU.
-
-`--execution eager|graph` selects submission for the production parallel schedule (default eager).
-Graph mode captures the GPU front for each fixed corpus input and performs the CPU handoff and
-conditional completion outside the graph. Capture/upload are excluded from timing; the serial
-comparison remains eager. The header records the selected execution mode.
-
-```bash
-build/dev/bench/ninfer_qwen3_5_moe_execution_bench \
-  --artifact out/qwen3_6_35b_a3b.ninfer --layer 0 --tokens 128 --gpu-experts 128 \
-  --workers 15 --caller-cpu 31 --samples 256 --distribution independent --schedule both
-```
-
-Layer 34 selects Q6 down. The 32-input synthetic BF16 Gaussian corpus uses either independent
-columns or identical columns within each batch (`--distribution same`). Initial expert upload
-is reported separately; measured calls reuse the fixed GPU assignment and must not upload expert data. Source,
-cache, frame/scratch capacities, actual assignment counts and unique encoded weight bytes are
-reported. Corpus bytes and per-call unique bytes are logical traffic, not measured DRAM traffic.
-Bridge H2D bytes are averaged over the corpus; batches with no CPU assignments transfer no CPU
-contribution in either schedule. The report includes the number of batches with CPU work.
-
-Timing is Host wall time through final compute-stream completion. Warmup covers at least 100 ms
-and the complete corpus. `--schedule parallel` measures the production entry; `serial` is a
-standalone combination of the same Ops/transfers/team with GPU experts following CPU work. It
-does not include the model entry's validation/frame binding, so its difference is a scheduling
-reference, not an isolated measurement of overlap. `both` alternates order, reversing each
-input's order on successive corpus passes, and reports min/median/p95/max and paired differences.
-`--gap-us N` adds an excluded inter-call gap. Select a CPU affinity allowed on the current machine.
-`--keep-active` keeps workers polling throughout warmup and measurement; without it, the team
-uses its ordinary bounded spin and park policy. This layer benchmark does not apply the Program's
-adaptive waiting policy.
-
-For a timeline, capture this executable with `nsys --trace=cuda,nvtx`; the model marks CPU input
-wait and CPU computation separately. `--profile` brackets measured calls with CUDA profiler API
-calls when capture by that API is appropriate. Profiled durations do not replace ordinary wall
-measurements.
