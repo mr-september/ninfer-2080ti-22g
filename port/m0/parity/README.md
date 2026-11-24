@@ -25,6 +25,32 @@ prefix_match_length: <k>
 ```
 If the port diverges at token k, all tokens before k must match; tokens after k are reported but not required to match.
 
+## KV coding is part of the parity contract (established 2026-11-24)
+
+The pinned baseline was recorded on the production server (`serve-inkling-unbound.ps1`,
+`--kv-dtype int8`). The engine's KV codings are not interchangeable, and comparisons are
+only valid at matched coding. Source facts, from `<path>`:
+
+- `--kv-dtype bf16` (the default) and `fp16` both select the plain **F16** cache
+  (`kv_format.cpp:13`); the cache write is `__float2half(k * kf)` / `__float2half(v * vn)`
+  in `kv_post_kernel` — K clipped and V normed *before* storage.
+- `int8` selects Int8G64 planes, and **only the full-attention visits store planes**
+  (`kv_format.h:8`); window-layer attention stays F16. Int8G64 per 64-dim group:
+  scale = FP16-RNE(absmax/127), code = RN(x/scale) clamp ±127, decode = code*scale
+  (`ops/kv_cache/int8_g64_codec.cuh`).
+- Consequence measured: with the reference storing exact (F16) planes, the step-anchored
+  probe against the int8 server missed at the first anchored token on 3/3 prompts —
+  a coding gap, not chaos and not a formula bug. The reference now mirrors the engine's
+  full-layer Int8G64 round-trip (`INK2_KV_CODING=int8`, default).
+
+Engine behaviors still NOT mirrored in the reference: q8_1 decode-row activation
+quantization and fixed-point expert sums. These are the only remaining suspects for
+anchored misses at matched coding.
+
+## Sensitivity bound on greedy agreement (measured 2026-11-24)
+
+The model is chaotic at the activation level: in the FP32 torch reference, running the same 6-token prompt as one chunk vs prefill-plus-decode (structurally identical math, differing only in matmul tiling, ~1e-7 relative) diverges from visit 2 by 2.9e-4 in state and decorrelates the final logits by ~1e5 amplification across the 48 visits (bf16 rounding edges set the per-visit growth ~2.5x). Two trajectories that differ by any activation-scale perturbation (quantized or not) therefore flip greedy choices early without any semantic difference. Consequence: the first-divergent-token index against this baseline is a sample from the model's sensitivity, not a numerical qualification gate. Use it to catch semantic bugs (divergence accompanied by incoherent text is a bug; early divergence with coherent text is not).
+
 ## How to re-run
 ```
 <path> run_baseline.py   # re-capture baseline (server must be up)
