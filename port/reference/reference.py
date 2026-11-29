@@ -483,6 +483,12 @@ class Inkling2Reference:
                 ids_sel = pick.indices
                 p_sel = logits_r[ids_sel]
                 weights = p_sel / (p_sel.sum() + ROUTE_EPS) * ROUTE_SCALE
+                if os.environ.get("INK2_ROUTE") and i == 0:
+                    srt = (logits_r + lp["bias"]).detach().float().cpu().sort(descending=True).values
+                    print("[refroute] v%02d L%02d ids=%s w=%s logit_top1=%.4f top8_vs_top9_gap=%.4f"
+                          % (v, vp["layer"], ids_sel.tolist(),
+                             [round(float(w), 4) for w in weights], srt[0],
+                             srt[TOPK - 1] - srt[TOPK]), flush=True)
                 xrow = act_moe(xffn[i], t)
                 for j, e in enumerate(ids_sel.tolist()):
                     ex = lp["experts"]

@@ -902,6 +902,24 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
             cudaMemcpy(h.data(), ra.cur, hidden * sizeof(float), cudaMemcpyDeviceToHost);
             printf("[stage] L%02d moe_sum_pre_conv=%.4f cur=%.4f\n", vp.layer,
                    rms_of(moe.data(), hidden), rms_of(h.data(), hidden));
+            if (vp.pass == 0 || vp.layer >= 6) {  // routing parity dump (one line per MoE visit)
+                std::vector<std::int32_t> ridv(top_k);
+                std::vector<float> rlv(experts), blv(experts);
+                cudaMemcpy(ridv.data(), rid, top_k * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(rlv.data(), rl, rlv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(blv.data(), p.router_bias, blv.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost);
+                printf("[route] L%02dp%d ids=", vp.layer, vp.pass);
+                for (int t = 0; t < top_k; ++t) printf("%d ", ridv[t]);
+                printf("w=");
+                for (int t = 0; t < top_k; ++t) printf("%.4f ", rwv[t]);
+                std::vector<float> srt(experts);
+                for (int e = 0; e < experts; ++e)
+                    srt[e] = 1.f / (1.f + std::exp(-rlv[e])) + blv[e];
+                std::sort(srt.begin(), srt.end(), [](float a, float b) { return a > b; });
+                printf("logit_top1=%.4f top%d_vs_top%d_gap=%.4f\n", srt[0], top_k, top_k + 1,
+                       srt[top_k - 1] - srt[top_k]);
+            }
         }
     }
 }
