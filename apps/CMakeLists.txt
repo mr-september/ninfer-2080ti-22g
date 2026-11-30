@@ -23,8 +23,30 @@ ninfer_windows_utf8(ninfer)
 ninfer_windows_utf8(ninfer-serve)
 ninfer_windows_utf8(ninfer-perplexity)
 
+add_executable(ninfer-inkling2-probe logit_compare/inkling2_probe.cpp)
+ninfer_internal_includes(ninfer-inkling2-probe)
+target_link_libraries(ninfer-inkling2-probe PRIVATE ninfer_engine ninfer_product_logging ninfer::json CUDA::cudart)
+ninfer_windows_utf8(ninfer-inkling2-probe)
+
+# Direct executor perplexity (M4 numerical qualification): shares evaluation.cpp with
+# ninfer-perplexity so windowing/scoring semantics cannot drift from the donor run.
+add_executable(ninfer-inkling2-ppl
+  logit_compare/inkling2_ppl.cpp
+  perplexity/evaluation.cpp)
+ninfer_internal_includes(ninfer-inkling2-ppl)
+target_link_libraries(ninfer-inkling2-ppl PRIVATE ninfer_engine ninfer_product_logging ninfer::json CUDA::cudart)
+ninfer_windows_utf8(ninfer-inkling2-ppl)
+
 add_executable(ninfer-logit-compare logit_compare/main.cpp)
 ninfer_internal_includes(ninfer-logit-compare)
 target_link_libraries(ninfer-logit-compare PRIVATE
   ninfer_engine ninfer_product_prompt_input ninfer::json)
 ninfer_windows_utf8(ninfer-logit-compare)
+
+# Graft link-stage probe: exercises the graft lib against the port engine libs
+# via /WHOLEARCHIVE so LNK output enumerates every missing donor implementation.
+add_executable(ninfer-inkling2-graft-probe logit_compare/inkling2_graft_probe.cpp)
+ninfer_internal_includes(ninfer-inkling2-graft-probe)
+target_link_libraries(ninfer-inkling2-graft-probe PRIVATE
+  ninfer_engine ninfer_inkling2_graft ninfer_inkling2_ggml ninfer_product_logging ninfer::json CUDA::cudart CUDA::cublasLt)
+target_link_options(ninfer-inkling2-graft-probe PRIVATE /WHOLEARCHIVE:$<TARGET_FILE:ninfer_inkling2_graft>)
