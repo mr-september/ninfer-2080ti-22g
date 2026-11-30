@@ -87,3 +87,27 @@ Unbound lineage (it is community-abliterated) and sm_75 has no FP4/FP8 tensor co
   the 44; ceiling after graphs ≈ GPU-busy 9 ms ≈ ~110 t/s. Reaching 130+ then needs the
   kernel-efficiency pass (bf16_rows fan-in, q5/q8 SIMT → tuned sm_75 tiles), which also
   covers the 130+ target's port-tuned-kernel mandate.
+
+## 2026-11-30 speed diagnosis — CLOSED (kernel census, nsys node-traced graphs)
+Method: `nsys profile --cuda-graph-trace=node` over full decode on both sides, same card
+(04:00.0), `--spec none`. Reports: `.agent-tmp/census/census7_graph` (ours, probe app,
+256 steps), `.agent-tmp/census/donor_census` (donor serve :8191, 768 tokens, 66.6 t/s
+under tracer).
+- Ours: GPU busy **23.49 ms/token** vs wall 23.6 → duty cycle ~99%. Host idle is NOT a
+  factor post-graphs (the "47% idle" read earlier was a census artifact: default graph
+  tracing hid replayed kernels). The pre-graphs ceiling estimate above (busy ~9 ms) was
+  likewise an eager-sample artifact.
+- Donor: GPU busy **14.16 ms/token** (matches raw ledger 14.4), 1,332 launches/token vs
+  our ~4,900.
+- **Root cause = linear-op kernel choice, not plumbing.** Donor decode runs
+  `ops::gguf::detail::vec::kernel`/`moe_kernel` (ggml-vec family on GGUF types) + the
+  fused `models::inkling2::kernels` family (mix_split_rows 6.1 us, residual_split 7.5 us,
+  gemv_batch/gemv_short, attention 17.6 us/visit, kv_post, route_sorted). Our decode runs
+  the generic vendored SIMT path (`q4_a16_gemv` 5.5 ms/tok, `q5_a16_direct_simt` 4.1,
+  `q8_a16_simt` 4.6, `bf16_rows_f32` 1,465 launches/tok, attention 36.2 us/visit).
+- Gap decomposition (per token): GEMV/MoE −8.3 ms, elementwise fusion −1.8, attention −0.9.
+- Fix = wire the donor's ggml-vec + fused inkling2 kernel backends into our executor's
+  linear dispatch (source pattern already lives in `execution/vendor/models/inkling2/`;
+  donor source in E:\ninfer-all). Not a tensor-core research problem — a backend port.
+  Note: our ninfer-serve currently cannot construct Inkling2 ("no Engine construction
+  route", model_construction.cpp) — serve seam is separately pending.
