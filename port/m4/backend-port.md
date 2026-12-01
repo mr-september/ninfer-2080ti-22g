@@ -91,12 +91,17 @@ Donor chain (file:line from E:\ninfer-all\repo\src):
       sm_75 in our tree).
 - [ ] Battery + census re-run; update plan.md ledger.
 
-## Build recipe (corrected 2026-12-01)
-`cmd //c` from git-bash = silent no-op (interactive cmd, prints banner, exit 0 — earlier
-"NINJA_EXIT 0" reads were stale-log artifacts). Real invocation:
-`MSYS_NO_PATHCONV=1 cmd /c 'call "...\vcvars64.bat" >nul && cd /d E:\ninfer &&
-"C:\PROGRA~2\...\ninja.exe" -C build\windows <targets> > .agent-tmp\ninja_all.log 2>&1 && echo NINJA_EXIT %ERRORLEVEL%'`
-Always verify via log mtime + NINJA_EXIT marker, never exit code alone.
+## Build recipe (verified 2026-12-01, supersedes all earlier variants)
+From git-bash, use the direct `cmd /c` chain with QUOTE-FREE 8.3 short paths (quoted paths get
+re-escaped into `'\"C:\...\"'` and fail; `cmd //c foo.bat` is a silent no-op; batch files under
+`.agent-tmp` proved unreliable too):
+`MSYS_NO_PATHCONV=1 cmd /c 'call C:\PROGRA~2\MICROS~3\2022\BUILDT~1\VC\Auxiliary\Build\vcvars64.bat
+>nul && cd /d E:\ninfer &&
+C:\PROGRA~2\MICROS~3\2022\BUILDT~1\Common7\IDE\COMMON~1\MICROS~1\CMake\Ninja\ninja.exe
+-C build\windows <targets> 2>&1 && echo BUILD_DONE'`
+Two traps: (1) after any CMakeLists edit, ninja's in-build cmake regeneration can make the FIRST
+ninja invocation exit with `FAILED: build.ninja` having built nothing — just run ninja again;
+(2) verify via `BUILD_DONE`/log content + exe mtime, never cmd's exit code alone.
 
 ## Inputs status
 - 2026-11-30 21:0x: official pack DOWNLOADED — `E:\AI_Models\LLM\thinkingmachines\Inkling-2-Mini\`
