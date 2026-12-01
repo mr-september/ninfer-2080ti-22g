@@ -74,7 +74,14 @@ struct Mat {
             block.padded_shape[0] = block.shape[0];
             block.padded_shape[1] = block.shape[1];
             block.ndim            = 2;
-            block.qdata           = wv.parts[0].parent->data + wv.parts[0].begin;
+            // Part ranges are logical element spans; block bytes scale linearly with whole
+            // blocks, so the device byte offset is (elements / block.elements) * block.bytes.
+            // Row-aligned expert slices (1152 rows = 72 q4_k blocks) are exact.
+            if (wv.parts[0].begin % blk.elements || wv.parts[0].end % blk.elements) {
+                throw std::invalid_argument("GgufBlocks part is not block-aligned");
+            }
+            block.qdata = wv.parts[0].parent->data +
+                          (wv.parts[0].begin / blk.elements) * std::uint64_t(blk.bytes);
             block.n               = block.shape[0];
             block.k               = block.shape[1];
             block.group           = static_cast<std::int32_t>(blk.elements);

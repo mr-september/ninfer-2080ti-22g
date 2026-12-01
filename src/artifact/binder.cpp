@@ -56,11 +56,34 @@ ParameterReference Binder::binding(std::string name, const Binding& binding, Sha
 }
 
 const Use& Binder::use(std::string_view parameter, std::string_view input) const {
-    const auto found = reader_.directory().uses.find({std::string(parameter), std::string(input)});
-    if (found == reader_.directory().uses.end()) {
-        throw ArtifactError("missing Use " + std::string(parameter) + "@" + std::string(input));
+    const auto& uses = reader_.directory().uses;
+    const auto found = uses.find({std::string(parameter), std::string(input)});
+    if (found != uses.end()) {
+        return found->second;
     }
-    return found->second;
+    // Donor artifacts record the producer's own input node name (for example
+    // ".../attention/query_input"), which this engine's graph does not use. The policy is a
+    // property of the parameter, so fall back to the sole Use entry for that parameter.
+    // Ambiguous entries still fail, and callers can then reconcile the input names explicitly.
+    const Use* fallback = nullptr;
+    for (const auto& [key, value] : uses) {
+        if (key.first != parameter) {
+            continue;
+        }
+        if (fallback != nullptr) {
+            throw ArtifactError("ambiguous Use for " + std::string(parameter) +
+                                "; no entry matches input " + std::string(input));
+        }
+        fallback = &value;
+    }
+    if (fallback == nullptr) {
+        // Use rows are a policy annotation; a producer may omit them entirely for parameters it
+        // never policy-gated (donor artifacts record none for routers, for example). Absence then
+        // means the conservative default: no activation policy, no auxiliaries.
+        static const Use kDefault{};
+        return kDefault;
+    }
+    return *fallback;
 }
 
 bool Binder::contains(std::string_view parameter) const {

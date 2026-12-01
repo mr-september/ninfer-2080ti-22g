@@ -119,3 +119,28 @@ ninja invocation exit with `FAILED: build.ninja` having built nothing — just r
 `moe_decode_up/down/prep_launch<type>`, `slice_dequantize<type,dst_t>`.
 Fused family API surface: `execution/vendor/models/inkling2/kernels.h` (donor
 `E:\ninfer-all\repo\src\models\inkling2\kernels.h`, 484 lines).
+
+## Donor-artifact load probe (2026-12-01, Stage A3) — closed by decision
+Loaded the donor artifact through the port binder to validate the GGUF-vec path early.
+Findings (all measured from the donor file header + conversion.json):
+- `Use` rows are sparse (361 rows; routers and loop/controller weights have none) and their
+  `input` names are the donor's own graph nodes (`.../attention/query_input` vs our
+  `.../mixer_input`). Binder now falls back per-parameter, then to a conservative
+  A16Only default (binder.cpp, bindings.cpp).
+- Expert banks are fused: `moe/gate_up [experts*2*inter, h]`, `moe/down [experts*h, inter]`,
+  per-expert row-interleaved. Added `Bindings::slice` (row-slice of a bound single-region
+  parameter) and a fused branch in text.cpp. Block-format part ranges are ELEMENT spans —
+  executor Mat now converts elements -> bytes via the block geometry (the old
+  `parent->data + begin` was only correct for begin == 0).
+- Remaining text-layer naming deltas (24/layer): donor `attention/input_norm`,
+  `attention_mix [1,h]` (ours pre-tiled `[3,h]` for full layers), `ffn_mix`, `ffn_norm`
+  (= our post_attention_norm), `attention/{key,value,output}_conv`, `moe/output_conv`,
+  `attention/relative` (= relative_bias), `attention/distances` [1024,16],
+  `attention/sinks`; controller under `<layer>/loop/{queries, <stream>/{gain,forget,down}}`;
+  `text/output_mix` (= final_residual_query). Donor has NO relative_projection/sink_projection.
+  Full table: compare `bindings` keys of the two artifacts.
+DECISION (2026-12-01): stop bending the engine loader to donor naming. Stage C converter
+emits gguf_blocks_v1 under PORT names (per-expert slices stay per-expert parameters; uses
+table carries the donor AllowA8 rows). The M4 binder path then exercises the GGUF-vec
+backend unchanged. The donor-name fallbacks stay in-tree (inert for our artifacts,
+documented, zero runtime cost); the load probe never reached token scoring.
