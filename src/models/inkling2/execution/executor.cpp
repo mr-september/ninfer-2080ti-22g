@@ -17,6 +17,7 @@
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/weight_input.h"
+#include "ops/linear/gguf/gguf_linear.h"  // graft: vendored donor GGUF reader backend (M5)
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -49,13 +50,40 @@ constexpr int kTaps    = 4;
     return p;
 }
 
-// One prepared matrix (engine linear admission; the binder's recorded policy).
+// One prepared matrix: engine linear admission (the binder's recorded policy) for the port's
+// row-split formats, or — for GGUF block-format parents (M5) — a donor-shaped Weight read
+// through the vendored ggml reader backend. Fill recipe mirrors the donor's
+// calibration/device_calibration.cu (block geometry from gguf_block_shape).
 struct Mat {
     ops::SingleProjectionWeight w;
+    Weight block{};             // valid iff is_block
+    bool   is_block = false;
 
     Mat() = default;
-    explicit Mat(const ops::WeightInput& input)
-        : w(ops::prepare_linear_weight(input)) {}
+    explicit Mat(const ops::WeightInput& input) {
+        const auto& wv = input.weight;
+        if (wv.parts.size() == 1 &&
+            wv.parts[0].parent->geometry.layout == QuantLayout::GgufBlocks) {
+            const auto& g   = wv.parts[0].parent->geometry;
+            const auto  blk = gguf_block_shape(g.format);
+            is_block              = true;
+            block.device          = wv.parts[0].parent->device;
+            block.qtype           = g.format;
+            block.shape[0]        = static_cast<std::int32_t>(wv.shape[0]);
+            block.shape[1]        = static_cast<std::int32_t>(wv.shape[1]);
+            block.padded_shape[0] = block.shape[0];
+            block.padded_shape[1] = block.shape[1];
+            block.ndim            = 2;
+            block.qdata           = wv.parts[0].parent->data + wv.parts[0].begin;
+            block.n               = block.shape[0];
+            block.k               = block.shape[1];
+            block.group           = static_cast<std::int32_t>(blk.elements);
+            block.layout          = QuantLayout::GgufBlocks;
+            block.scale_dtype     = DType::FP16;
+            return;
+        }
+        w = ops::prepare_linear_weight(input);
+    }
 };
 
 // The device-dispatch form of a prepared Mat: same policy and geometry; the weight planes are
@@ -63,6 +91,7 @@ struct Mat {
 // expert of the same kind) supplies admission and validation data.
 [[nodiscard]] inline Mat with_slot(const Mat& m, const void* const* slot) {
     Mat c = m;
+    if (c.is_block) { c.block.qdata = slot[0]; return c; }
     c.w.weight.plane_slot = slot;
     return c;
 }
@@ -207,6 +236,12 @@ struct Executor::Impl {
     int  step_calls     = 0;
     std::vector<DeviceBuffer> expert_ptr_tables;  // owned; LPlan::expert_ptrs are views into them
 
+    // M5: GGUF block Mats read through the vendored donor backend. gguf_shapes holds the distinct
+    // (qtype, k) of every block product (the workspace formula is per-K); gguf_ws is the plan-owned
+    // scratch the donor reader quantizes activations into. Fixed address => CUDA-graph capture-safe.
+    std::vector<ops::detail::GgufShape> gguf_shapes;
+    std::unique_ptr<WorkspaceArena>     gguf_ws;
+
     bool inputs_ready = false;              // reference Session::inputs_ready
 
     struct StateBook {
@@ -343,7 +378,16 @@ struct Executor::Impl {
         return static_cast<const float*>(t.data);
     }
 
-    Mat mat(std::string_view name) const { return Mat{winput(find(name))}; }
+    Mat mat(std::string_view name) {
+        Mat m{winput(find(name))};
+        if (m.is_block) {
+            for (const auto& s : gguf_shapes) {
+                if (s.qtype == m.block.qtype && s.k == m.block.k) { return m; }
+            }
+            gguf_shapes.push_back(ops::detail::GgufShape{m.block.qtype, 0, m.block.k});
+        }
+        return m;
+    }
 
     void build_plans() {
         layers.resize(config.num_hidden_layers);
@@ -417,7 +461,7 @@ struct Executor::Impl {
             for (std::uint32_t e = 0; e < config.moe.num_experts; ++e) {
                 const Mat* m[3] = { &p.expert_gate[e], &p.expert_up[e], &p.expert_down[e] };
                 for (int kind = 0; kind < 3; ++kind) {
-                    const Weight& w = m[kind]->w.weight;
+                    const Weight& w = m[kind]->is_block ? m[kind]->block : m[kind]->w.weight;
                     tab[std::size_t(e) * 9 + std::size_t(kind) * 3 + 0] = w.qdata;
                     tab[std::size_t(e) * 9 + std::size_t(kind) * 3 + 1] = w.qhigh;
                     tab[std::size_t(e) * 9 + std::size_t(kind) * 3 + 2] = w.scales;
@@ -433,6 +477,13 @@ struct Executor::Impl {
             // no engine-side replication.
             p.query_mix = p.residual_query;
         }
+        // M5: size the donor reader's scratch once, over every block product, for widths 1..8
+        // (decode + graph-verify path; the prompt-chunk path raises the cap when it lands).
+        if (!gguf_shapes.empty()) {
+            constexpr std::int32_t kMaxStepColumns = 8;
+            gguf_ws = std::make_unique<WorkspaceArena>(
+                ops::detail::gguf_project_workspace_bytes(gguf_shapes, 1, kMaxStepColumns));
+        }
     }
 
     [[nodiscard]] Tensor vbf16(void* p, std::initializer_list<std::int32_t> s) const {
@@ -440,6 +491,12 @@ struct Executor::Impl {
     }
 
     void linear(const Mat& m, const Tensor& x, Tensor& y, MemoryArena& a) {
+        if (m.is_block) {
+            // M5: donor ggml reader backend (vec kernels at decode width). Scratch is the
+            // plan-owned, fixed-address workspace — capture-safe inside the decode graph.
+            ops::detail::gguf_linear(x, m.block, y, *gguf_ws, stream);
+            return;
+        }
         ops::linear(x, m.w.weight, y, m.w.policy, a, view);
     }
 

@@ -51,7 +51,15 @@ target_sources(ninfer_inkling2_execution PRIVATE
 target_include_directories(ninfer_inkling2_execution PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/execution/vendor)
 ninfer_internal_includes(ninfer_inkling2_execution)
-target_link_libraries(ninfer_inkling2_execution PUBLIC ninfer_ops ninfer_runtime_support ninfer::json CUDA::cublas)
+# M5: the graft gguf interface header (ops/linear/gguf/gguf_linear.h). Placed AFTER the internal
+# includes so every engine-owned core header (arena, tensor, weight, qtype) still resolves to
+# src/core; graft/include contributes only paths the engine does not provide.
+target_include_directories(ninfer_inkling2_execution PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/include)
+# The ggml archive also carries donor/arena.cu (moved from the graft target): the executor owns
+# a WorkspaceArena, and graft links execution — keeping arena.cu on the engine side of that edge
+# avoids a static-library cycle.
+target_link_libraries(ninfer_inkling2_execution PUBLIC ninfer_ops ninfer_runtime_support ninfer::json CUDA::cublas ninfer_inkling2_ggml)
 target_link_libraries(ninfer_model_runtime PUBLIC ninfer_inkling2_execution)
 
 # Inkling-2 donor graft: the donor executor compiled verbatim against the vendored kernel
@@ -75,7 +83,6 @@ target_sources(ninfer_inkling2_graft PRIVATE
   # mangled names collide 38x (LNK2005). Grafted code reads rank facts through the graft
   # CudaExecutionView; promoting donor DeviceContext into the port device layer is a pre-serve
   # task (graft-checklist §8 ledger).
-  inkling2/graft/donor/arena.cu
   inkling2/graft/donor/device_wait.cu
   inkling2/graft/donor/growable_region.cu
   inkling2/graft/donor/vmm.cu
@@ -112,7 +119,8 @@ file(GLOB NINFER_INKLING2_GGML_KERNELS CONFIGURE_DEPENDS
      ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/sm70/*.cu)
 target_sources(ninfer_inkling2_ggml PRIVATE
   ${NINFER_INKLING2_GGML_KERNELS}
-  inkling2/graft/gguf/gguf_linear.cpp)
+  inkling2/graft/gguf/gguf_linear.cpp
+  inkling2/graft/donor/arena.cu)
 target_include_directories(ninfer_inkling2_ggml PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/include
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/gguf
