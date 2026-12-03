@@ -41,6 +41,12 @@ constexpr int kHistory = 4;  // conv-history slots per site (reference Executor:
 constexpr int kHead    = 128;
 constexpr int kTaps    = 4;
 
+// Bytes of one row of a GGUF block weight.
+[[nodiscard]] std::int64_t block_row_bytes(const Weight& w) {
+    const auto blk = gguf_block_shape(w.qtype);
+    return std::int64_t(w.k / blk.elements) * blk.bytes;
+}
+
 [[nodiscard]] kv128::KvPlaneView f16_plane(const __half* base, std::int64_t head_stride) {
     kv128::KvPlaneView p;
     p.codes     = const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(base));  // read-only window
@@ -241,6 +247,7 @@ struct Executor::Impl {
     cudaStream_t                 stream;
     Device                       dev;
     CudaExecutionView            view;
+    std::int64_t in_q_stride = 0;
     int hidden, q_heads, head_dim, kv_heads, kvd, rel, window, vocab, unpadded, experts, top_k, width;
     float eps, softcap, scale;
     std::uint32_t max_ctx;
@@ -253,7 +260,7 @@ struct Executor::Impl {
 
     DeviceBuffer states;                    // kMaxStates × [hidden] f32
     DeviceBuffer messages, in_f32, ffn_f32;
-    DeviceBuffer in_bf16, ffn_bf16;
+    DeviceBuffer in_q;                      // the attention inputs' q8_1 forms, in_q_stride bytes apart
     DeviceBuffer stage;                     // u32 token | i32 position
     DeviceBuffer identity;                  // i32[8] 0..7 (bf16_rows_f32 row ids)
     DeviceBuffer logits_f32, logits_bf16;
@@ -263,7 +270,7 @@ struct Executor::Impl {
     // Per-visit scratch reused across visits (T=1).
     DeviceBuffer qgr, kv_rows, taps_rows;
     DeviceBuffer q_flat, r_flat, sinks;
-    DeviceBuffer attn_bf16;
+    DeviceBuffer attn_q;                    // the attention output's q8_1 form (the output product's input)
     DeviceBuffer raw_attn, raw_ffn;               // controller layers' raw mix planes
     DeviceBuffer ctrl_state, ctrl_fg, ctrl_concat;
     DeviceBuffer attn_f32, gu_f32, mid_bf16;
@@ -346,8 +353,8 @@ struct Executor::Impl {
         raw_ffn     = DeviceBuffer(dev, std::size_t(hidden) * 4);
         in_f32      = DeviceBuffer(dev, std::size_t(3) * hidden * 4);
         ffn_f32     = DeviceBuffer(dev, std::size_t(hidden) * 4);
-        in_bf16     = DeviceBuffer(dev, std::size_t(3) * hidden * 2);
-        ffn_bf16    = DeviceBuffer(dev, std::size_t(hidden) * 2);
+        in_q_stride = std::int64_t(ops::gguf::vector_activation_bytes(hidden, 1));
+        in_q        = DeviceBuffer(dev, std::size_t(3 * in_q_stride));
         stage       = DeviceBuffer(dev, 64);
         logits_f32  = DeviceBuffer(dev, std::size_t(vocab) * 4);
         logits_bf16 = DeviceBuffer(dev, std::size_t(vocab) * 2);
@@ -359,7 +366,7 @@ struct Executor::Impl {
         q_flat     = DeviceBuffer(dev, std::size_t(q_heads) * head_dim * 4);
         r_flat     = DeviceBuffer(dev, std::size_t(q_heads) * rel * 4);
         sinks      = DeviceBuffer(dev, std::size_t(q_heads) * 4 + 256);
-        attn_bf16  = DeviceBuffer(dev, std::size_t(q_heads) * head_dim * 2);
+        attn_q     = DeviceBuffer(dev, ops::gguf::vector_activation_bytes(q_heads * head_dim, 1));
         ctrl_state = DeviceBuffer(dev, std::size_t(3) * cfg.loop.controller_rank * 4 + 256);
         ctrl_fg    = DeviceBuffer(dev, std::size_t(6) * hidden * 4);
         ctrl_concat= DeviceBuffer(dev, std::size_t(3) * 2 * hidden * 4);
@@ -379,9 +386,9 @@ struct Executor::Impl {
         // Garbage in any buffer a kernel may read (partial fills, slot rings)
         // leaks nondeterministically into logits; zero the persistent scratch.
         for (DeviceBuffer* b : {&states, &messages, &raw_attn, &raw_ffn, &in_f32,
-                                &ffn_f32, &in_bf16, &ffn_bf16, &stage, &logits_f32,
+                                &ffn_f32, &in_q, &stage, &logits_f32,
                                 &logits_bf16, &qgr, &kv_rows, &taps_rows, &q_flat,
-                                &r_flat, &sinks, &attn_bf16, &ctrl_state, &ctrl_fg,
+                                &r_flat, &sinks, &attn_q, &ctrl_state, &ctrl_fg,
                                 &ctrl_concat, &attn_f32, &gu_f32, &mid_bf16,
                                 &route_scratch, &moe_routing, &moe_act_in, &moe_act_mid,
                                 &moe_fixed, &mix_split})
@@ -477,10 +484,6 @@ struct Executor::Impl {
         const std::string ep = mp + "experts/";
         const std::size_t n = config.moe.num_experts;
         std::vector<const void*> gate_up(n), down(n);
-        const auto row_bytes = [](const Weight& w) {
-            const auto blk = gguf_block_shape(w.qtype);
-            return std::int64_t(w.k / blk.elements) * blk.bytes;
-        };
         for (std::size_t x = 0; x < n; ++x) {
             const std::string base = ep + std::to_string(x);
             const Mat g{winput(find(base + "/gate"))}, u{winput(find(base + "/up"))},
@@ -491,13 +494,13 @@ struct Executor::Impl {
             if (x == 0) {
                 p.gate_up_type      = ops::detail::gguf_type(g.block.qtype);
                 p.down_type         = ops::detail::gguf_type(d.block.qtype);
-                p.gate_up_row_bytes = row_bytes(g.block);
-                p.down_row_bytes    = row_bytes(d.block);
+                p.gate_up_row_bytes = block_row_bytes(g.block);
+                p.down_row_bytes    = block_row_bytes(d.block);
             }
             if (u.block.qtype != g.block.qtype ||
                 ops::detail::gguf_type(g.block.qtype) != p.gate_up_type ||
                 ops::detail::gguf_type(d.block.qtype) != p.down_type ||
-                row_bytes(g.block) != p.gate_up_row_bytes || row_bytes(d.block) != p.down_row_bytes ||
+                block_row_bytes(g.block) != p.gate_up_row_bytes || block_row_bytes(d.block) != p.down_row_bytes ||
                 u.block.qdata != static_cast<const char*>(g.block.qdata) +
                                      std::int64_t(width) * p.gate_up_row_bytes) {
                 throw std::invalid_argument(
@@ -597,12 +600,28 @@ struct Executor::Impl {
         }
     }
 
-    // The MoE input's q8_1 rows, written by the kernel that produces the FFN input from its FP32
-    // row (the donor's ffn_q), not requantized from a BF16 copy.
-    [[nodiscard]] kern::Q8Rows moe_input_q8() {
-        auto* base = static_cast<std::uint8_t*>(moe_act_in.data());
-        return {reinterpret_cast<std::int8_t*>(base),
-                reinterpret_cast<half2*>(base + ops::gguf::vector_activation_scales_offset(hidden, 1))};
+    // One q8_1 activation of k values at `base` (values then scales).
+    [[nodiscard]] static kern::Q8Rows q8_rows(void* base, int k) {
+        auto* b = static_cast<std::uint8_t*>(base);
+        return {reinterpret_cast<std::int8_t*>(b),
+                reinterpret_cast<half2*>(b + ops::gguf::vector_activation_scales_offset(k, 1))};
+    }
+    // The MoE input's q8_1 rows (the donor's ffn_q), written by the kernel that produces the FFN
+    // input from its FP32 row; the head's input after the last visit.
+    [[nodiscard]] kern::Q8Rows moe_input_q8() { return q8_rows(moe_act_in.data(), hidden); }
+    [[nodiscard]] const void* in_q_at(int i) const {
+        return static_cast<const std::uint8_t*>(in_q.data()) + std::size_t(i) * in_q_stride;
+    }
+
+    // out = W x for the q8_1 activation xq (one column), FP32, `rows` rows of the matrix (0: all).
+    void project(const Mat& m, const void* xq, float* out, int rows = 0) {
+        if (!m.is_block) { throw std::logic_error("inkling2: projection is not a GGUF block weight"); }
+        const int n = rows != 0 ? rows : m.block.n;
+        ops::gguf::VectorOutput o;
+        o.f32           = out;
+        o.column_stride = n;
+        ops::gguf::vector_product(ops::detail::gguf_type(m.block.qtype), m.block.qdata,
+                                  block_row_bytes(m.block), n, m.block.k, xq, 1, o, stream);
     }
 
     [[nodiscard]] Tensor vbf16(void* p, std::initializer_list<std::int32_t> s) const {
@@ -670,17 +689,22 @@ struct Executor::Impl {
         return m;
     }
 
-    // The next attention input mix (raw into the controller plane for controlled visits;
-    // normed otherwise). Outputs are left unset for the fused (residual) form; callers set them.
+    // The next attention input mix: raw into the controller plane for controlled visits; normed
+    // into the q8_1 and FP32 input planes otherwise.
     kern::MixArgs attention_mix(const LPlan& np, bool ctl) {
         kern::MixArgs m = mix_args(np.query_mix, np.full ? 3 : 1);
         if (ctl) {
             m.raw = static_cast<float*>(raw_attn.data());
-        } else if (np.full) {
+            return m;
+        }
+        if (np.full) {
             m.norm[0] = np.query_norm; m.norm[1] = np.key_norm; m.norm[2] = np.value_norm;
         } else {
             m.norm[0] = m.norm[1] = m.norm[2] = np.input_norm;
         }
+        m.out_q     = q8_rows(in_q.data(), hidden);
+        m.q8_stride = in_q_stride;
+        m.f32       = static_cast<float*>(in_f32.data());
         return m;
     }
 
@@ -688,12 +712,15 @@ struct Executor::Impl {
         kern::MixArgs m = mix_args(np.ffn_residual_query, 1);
         if (ctl) { m.raw = static_cast<float*>(raw_ffn.data()); return m; }
         m.norm[0] = np.ffn_norm;
+        m.out_q   = moe_input_q8();
+        m.f32     = static_cast<float*>(ffn_f32.data());
         return m;
     }
 
     kern::MixArgs output_mix() {
         kern::MixArgs m = mix_args(f_final_query, 1);
         m.norm[0] = f_final_norm;
+        m.out_q   = moe_input_q8();
         return m;
     }
 
@@ -701,8 +728,8 @@ struct Executor::Impl {
     // x/message, run the low-rank state, apply forget/gain, norm into the outputs.
     void control(std::int32_t count, const float* const x[3], const float* const message[3],
                  const float* const norm[3], const float* const down[3], const float* const gain[3],
-                 const float* const forget[3], __nv_bfloat16* out_bf16, float* out_f32,
-                 kern::Q8Rows out_q = {}) {
+                 const float* const forget[3], kern::Q8Rows out_q, std::int64_t q8_stride,
+                 float* out_f32) {
         const int rank = int(config.loop.controller_rank);
         kern::ControlInputs ci;
         for (int i = 0; i < count; ++i) { ci.x[i] = x[i]; ci.message[i] = message[i]; }
@@ -741,7 +768,7 @@ struct Executor::Impl {
         }
         ca.count = count; ca.tokens = 1; ca.hidden = hidden; ca.eps = eps;
         ca.query_stride = hidden;
-        ca.out = out_bf16; ca.f32 = out_f32; ca.out_q = out_q;
+        ca.out_q = out_q; ca.q8_stride = q8_stride; ca.f32 = out_f32;
         kern::control_apply(ca, stream);
     }
 
@@ -792,16 +819,10 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
     // 3. Attention input: layer 0 uses the (already normed) embedding; else the depth mix.
     const bool layer0 = vp.layer == 0;
     if (layer0) {
-        kern::rms_norm(S + std::size_t(st.cur) * hidden, p.input_norm, hidden, 1, eps,
-                       static_cast<__nv_bfloat16*>(in_bf16.data()), stream, {},
-                       static_cast<float*>(in_f32.data()));
+        kern::rms_norm(S + std::size_t(st.cur) * hidden, p.input_norm, hidden, 1, eps, nullptr,
+                       stream, q8_rows(in_q.data(), hidden), static_cast<float*>(in_f32.data()));
     } else if (!inputs_ready) {
-        kern::MixArgs m = attention_mix(p, ctl);
-        if (!ctl) {
-            m.out = static_cast<__nv_bfloat16*>(in_bf16.data());
-            m.f32 = static_cast<float*>(in_f32.data());
-        }
-        kern::mix(m, stream);
+        kern::mix(attention_mix(p, ctl), stream);
     }
     inputs_ready = false;
 
@@ -817,7 +838,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
             nm[i]  = p.full ? qkv_norm[i] : p.input_norm;
         }
         control(3, xf, msg, nm, p.ctrl_down.data(), p.ctrl_gain.data(), p.ctrl_forget.data(),
-                static_cast<__nv_bfloat16*>(in_bf16.data()), static_cast<float*>(in_f32.data()));
+                q8_rows(in_q.data(), hidden), in_q_stride, static_cast<float*>(in_f32.data()));
         distinct = 3;
     }
     const int ki = distinct == 3 ? 1 : 0;
@@ -828,28 +849,14 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
     float* kvr  = static_cast<float*>(kv_rows.data());
     float* taps = static_cast<float*>(taps_rows.data());
 
-    // 5. Projections into the packed row buffers (engine linear replaces the GGUF product()).
+    // 5. Projections into the packed row buffers: the q8_1 inputs are quantized once by the mix that
+    // produces them and shared by every product reading them; the vector kernels write FP32.
     {
-        const Tensor xq = vbf16(in_bf16.data(), {hidden, 1});
-        const Tensor xk = vbf16(static_cast<__nv_bfloat16*>(in_bf16.data()) +
-                                std::size_t(ki) * hidden, {hidden, 1});
-        const Tensor xv = vbf16(static_cast<__nv_bfloat16*>(in_bf16.data()) +
-                                std::size_t(vi) * hidden, {hidden, 1});
-        Tensor y = arena.alloc(DType::BF16, {q_heads * head_dim, 1});
-        linear(p.query, xq, y, arena);
-        row_to_f32(y.data, q_heads * head_dim, qgr, p.query_rows);
-        y = arena.alloc(DType::BF16, {q_heads * head_dim, 1});
-        linear(p.gate, xq, y, arena);
-        row_to_f32(y.data, q_heads * head_dim, qgr + q_heads * head_dim, p.query_rows);
-        y = arena.alloc(DType::BF16, {q_heads * rel, 1});
-        linear(p.relative, xq, y, arena);
-        row_to_f32(y.data, q_heads * rel, qgr + 2 * q_heads * head_dim, p.query_rows);
-        y = arena.alloc(DType::BF16, {kvd, 1});
-        linear(p.key, xk, y, arena);
-        row_to_f32(y.data, kvd, kvr, 2 * kvd);
-        y = arena.alloc(DType::BF16, {kvd, 1});
-        linear(p.value, xv, y, arena);
-        row_to_f32(y.data, kvd, kvr + kvd, 2 * kvd);
+        project(p.query,    in_q_at(0),  qgr);
+        project(p.gate,     in_q_at(0),  qgr + q_heads * head_dim);
+        project(p.relative, in_q_at(0),  qgr + 2 * q_heads * head_dim);
+        project(p.key,      in_q_at(ki), kvr);
+        project(p.value,    in_q_at(vi), kvr + kvd);
         // Sinks are a direct FP32 tensor: keep the donor's FP32 path (gemm_f32), not bf16 linear.
         kern::gemm_f32(q_heads, 1, hidden, p.sink,
                        static_cast<float*>(in_f32.data()), static_cast<float*>(sinks.data()),
@@ -918,45 +925,14 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
     aa.query_heads = q_heads; aa.kv_heads = kv_heads;
     aa.scale  = scale;
     aa.gate   = qgr + q_heads * head_dim; aa.gate_stride = p.query_rows;
-    aa.out    = static_cast<__nv_bfloat16*>(attn_bf16.data());
+    aa.out_q  = q8_rows(attn_q.data(), q_heads * head_dim);
     kern::attention(aa, stream);
 
     // 9. Output projection; the residual update with the fused FFN mix.
     {
-        static const bool stage_attn = std::getenv("INK2_STAGE_DEBUG") != nullptr;
-        if (stage_attn && vp.layer < 4) {
-            std::vector<float> qh(q_heads * head_dim), sh(q_heads), gh(q_heads * head_dim),
-                ah(q_heads * head_dim);
-            cudaMemcpy(qh.data(), q_flat.data(), qh.size() * sizeof(float),
-                       cudaMemcpyDeviceToHost);
-            cudaMemcpy(sh.data(), sinks.data(), sh.size() * sizeof(float),
-                       cudaMemcpyDeviceToHost);
-            cudaMemcpy(gh.data(), qgr + q_heads * head_dim, gh.size() * sizeof(float),
-                       cudaMemcpyDeviceToHost);
-            std::vector<__nv_bfloat16> bh(ah.size());
-            cudaMemcpy(bh.data(), attn_bf16.data(), bh.size() * sizeof(__nv_bfloat16),
-                       cudaMemcpyDeviceToHost);
-            for (std::size_t i = 0; i < ah.size(); ++i) ah[i] = __bfloat162float(bh[i]);
-            auto rms_v = [](const auto& v) {
-                double s = 0.0;
-                for (auto f : v) s += double(f) * double(f);
-                return std::sqrt(s / double(v.size()));
-            };
-            printf("[stage] L%02d q=%.4f sinks=%.4f gate=%.4f attn_gated=%.4f", vp.layer,
-                   rms_v(qh), rms_v(sh), rms_v(gh), rms_v(ah));
-            for (int hd = 0; hd < q_heads; hd += 8) {
-                printf(" h%d=%.4f", hd, rms_v(std::vector<float>(
-                    ah.begin() + hd * head_dim, ah.begin() + (hd + 1) * head_dim)));
-            }
-            printf("\n");
-            fflush(stdout);
-        }
-        const Tensor xa = vbf16(attn_bf16.data(), {q_heads * head_dim, 1});
-        Tensor y = arena.alloc(DType::BF16, {hidden, 1});
-        linear(p.output, xa, y, arena);
         // (the product y lands in ffn-site order after conv; residual reads f32 rows)
         float* yf = static_cast<float*>(attn_f32.data());
-        row_to_f32(y.data, hidden, yf, hidden);
+        project(p.output, attn_q.data(), yf);
         if (vp.start) {
             st.blocks.push_back(st.cur);
             st.cur = st.acquire();
@@ -971,10 +947,6 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         ra.cur     = S + std::size_t(st.cur) * hidden;
         ra.hidden  = hidden;
         ra.mix = ffn_mix(p, ctl);
-        if (!ctl) {
-            ra.mix.out_q = moe_input_q8();
-            ra.mix.f32   = static_cast<float*>(ffn_f32.data());
-        }
         kern::residual(ra, stream);
         static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
         if (stage_on) {
@@ -1004,8 +976,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         const float* dn[1]  = { p.ffn_down };
         const float* gn[1]  = { p.ffn_gain };
         const float* fk[1]  = { p.ffn_forget };
-        control(1, xf, msg, nm, dn, gn, fk, nullptr, static_cast<float*>(ffn_f32.data()),
-                moe_input_q8());
+        control(1, xf, msg, nm, dn, gn, fk, moe_input_q8(), 0, static_cast<float*>(ffn_f32.data()));
     }
 
     // 11. Router, route, experts: the donor's fused decode path. The route kernel also groups the
@@ -1070,14 +1041,9 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         const bool last = v + 1 == visits.size();
         if (last) {
             ra.mix = output_mix();
-            ra.mix.out = static_cast<__nv_bfloat16*>(ffn_bf16.data());
         } else if (v + 1 < visits.size() && !visits[v + 1].restart && visits[v + 1].layer > 0) {
             const bool next_ctl = visits[v + 1].control;
             ra.mix = attention_mix(layers[visits[v + 1].layer], next_ctl);
-            if (!next_ctl) {
-                ra.mix.out = static_cast<__nv_bfloat16*>(in_bf16.data());
-                ra.mix.f32 = static_cast<float*>(in_f32.data());
-            }
             inputs_ready = true;
         }
         kern::residual(ra, stream);
@@ -1181,15 +1147,12 @@ void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t p
         im.visit(session, v, rows);
     }
 
-    // Head: the final mix landed in ffn_bf16 (step 12 of the last visit).
+    // Head: the final mix landed in moe_act_in as q8_1 (step 12 of the last visit).
     {
-        const Tensor x = im.vbf16(im.ffn_bf16.data(), {im.hidden, 1});
-        Tensor y = im.arena.alloc(DType::BF16, {im.vocab, 1});
-        im.linear(im.head_mat, x, y, im.arena);
         // Donor semantics: the head is cut to the unpadded vocabulary — padded rows are never
-        // scored, so they cannot enter the softmax denominator or win an argmax (graft does the
-        // same by setting vocab = config.unpadded_vocab_size before projection).
-        im.row_to_f32(y.data, im.unpadded, static_cast<float*>(im.logits_f32.data()), im.vocab);
+        // scored, so they cannot enter the softmax denominator or win an argmax.
+        im.project(im.head_mat, im.moe_act_in.data(), static_cast<float*>(im.logits_f32.data()),
+                   im.unpadded);
         kern::softcap_bf16(static_cast<const float*>(im.logits_f32.data()),
                            static_cast<__nv_bfloat16*>(im.logits_bf16.data()), im.unpadded,
                            im.softcap, im.stream);
