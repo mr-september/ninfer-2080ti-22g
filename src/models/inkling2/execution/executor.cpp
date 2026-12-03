@@ -40,6 +40,7 @@ namespace {
 constexpr int kHistory = 4;  // conv-history slots per site (reference Executor::kHistory)
 constexpr int kHead    = 128;
 constexpr int kTaps    = 4;
+constexpr int kSplitsSliding = 16;  // a sliding visit's key splits (donor decode_splits_sliding)
 
 // Bytes of one row of a GGUF block weight.
 [[nodiscard]] std::int64_t block_row_bytes(const Weight& w) {
@@ -274,6 +275,8 @@ struct Executor::Impl {
     DeviceBuffer raw_attn, raw_ffn;               // controller layers' raw mix planes
     DeviceBuffer ctrl_state, ctrl_fg, ctrl_concat;
     DeviceBuffer attn_f32, gu_f32, mid_bf16;
+    DeviceBuffer attn_partial;              // the split attention's per-split partial rows and (m, l)
+    int splits_full = 1;                    // a full visit's key splits
     DeviceBuffer mix_split;                 // kern::mix_split_floats scratch: one-warp-block depth mixes
     DeviceBuffer route_scratch;             // ids[i32 top_k] | weights[f32] | logits[f32 experts] | pair scales
     // Fused decode MoE (donor sizing, T=1: pairs = top_k): the call's pairs grouped by expert
@@ -374,6 +377,12 @@ struct Executor::Impl {
         gu_f32     = DeviceBuffer(dev, std::size_t(top_k) * 2 * width * 4);
         mid_bf16   = DeviceBuffer(dev, std::size_t(top_k) * width * 2);
         mix_split  = DeviceBuffer(dev, kern::mix_split_floats(1, hidden) * 4);
+        // A full visit's decode row splits its keys so that its blocks number about 32 per
+        // multiprocessor, at most 512 (the combine's capacity); the kernel uses fewer while the
+        // keys are short. A sliding visit's window is short: 16 (donor decode_splits_*).
+        splits_full = std::clamp((32 * view.multiprocessor_count() + kv_heads - 1) / kv_heads, 1, 512);
+        attn_partial = DeviceBuffer(dev, kern::attention_workspace_floats(
+                                             1, q_heads, std::max(splits_full, kSplitsSliding)) * 4);
         route_scratch = DeviceBuffer(dev, (std::size_t(top_k) * 3 + experts) * 4 + 256);
         if (experts > kern::kSortedRouteExperts) {
             throw std::invalid_argument("inkling2: expert count exceeds the sorted-route limit");
@@ -391,7 +400,7 @@ struct Executor::Impl {
                                 &r_flat, &sinks, &attn_q, &ctrl_state, &ctrl_fg,
                                 &ctrl_concat, &attn_f32, &gu_f32, &mid_bf16,
                                 &route_scratch, &moe_routing, &moe_act_in, &moe_act_mid,
-                                &moe_fixed, &mix_split})
+                                &moe_fixed, &mix_split, &attn_partial})
             cudaMemset(b->data(), 0, b->size());
 
         std::vector<std::int32_t> id(8);
@@ -924,6 +933,8 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
     aa.window = p.full ? 0 : window;
     aa.query_heads = q_heads; aa.kv_heads = kv_heads;
     aa.scale  = scale;
+    aa.splits  = p.full ? splits_full : kSplitsSliding;
+    aa.partial = static_cast<float*>(attn_partial.data());
     aa.gate   = qgr + q_heads * head_dim; aa.gate_stride = p.query_rows;
     aa.out_q  = q8_rows(attn_q.data(), q_heads * head_dim);
     kern::attention(aa, stream);
