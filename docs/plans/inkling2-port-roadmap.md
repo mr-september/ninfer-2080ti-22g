@@ -43,7 +43,7 @@ Sequence (agreed 2026-11-30): engine backend first, artifact second, DSpark last
 - greedy battery against the donor oracle, reported, not used alone (greedy prefixes are chaos-dominated beyond short lengths, `port/m0/parity/README.md`);
 - speed re-census by the same method: GPU-busy ms/token against 14.16.
 
-**Step 2 — official-base artifact in repo-native formats.** `thinkingmachines/Inkling-2-Mini` (downloaded; the product is the official base, see Decided): NVFP4 experts stored verbatim as a repo-native format, backbone tiers from the repo's groupwise-int formats chosen under the memory policy (`port/m4/plan.md`), and sm_75 kernels written for those formats in the repo's own op structure, replacing the bridge on the hot shapes in the order the step-1 census gives. Comparison is the donor engine running a GGUF of the same official base (see Open items) against ours. Size is a result, not a gate: each tier (the four MXFP8 coda expert layers, embedding/head, dense backbone) is chosen from first-principles reasoning plus a few high-value measurements, and shrinking stops where degradation escalates. Gates: corpus perplexity, same-word/KL against the donor, speed census; size is reported measured.
+**Step 2 — official-base artifact in repo-native formats.** `thinkingmachines/Inkling-2-Mini` (downloaded; the product is the official base, see Decided): NVFP4 expert values repacked losslessly into the ggml `block_nvfp4` layout the vendored reader consumes (bytes permuted per 16-group, gate/up de-interleaved, per-expert global scale `amax/2688` as two F32 vectors per layer), MXFP8 coda experts as power-of-two-scale int8 in standard Q8_0 blocks (measured 0.55% relative error against E4M3's own 2.7%, power-of-two scale 0.72–0.80× that error), backbone tiers from the repo's groupwise-int formats chosen under the memory policy (`port/m4/plan.md`), and sm_75 kernels written for those formats in the repo's own op structure, replacing the bridge on the hot shapes in the order the step-1 census gives. Comparison is the donor engine running a GGUF of the same official base (see Open items) against ours. Size is a result, not a gate: each tier (the four MXFP8 coda expert layers, embedding/head, dense backbone) is chosen from first-principles reasoning plus a few high-value measurements, and shrinking stops where degradation escalates. Gates: corpus perplexity, same-word/KL against the donor, speed census; size is reported measured.
 
 **Step 3 — DSpark.** The drafter head ships in the official pack (`mtp.safetensors`). Gate: tokens/s and acceptance against the donor's 85.0.
 
@@ -72,7 +72,7 @@ Sequence (agreed 2026-11-30): engine backend first, artifact second, DSpark last
 
 **Risks.**
 1. The unexplained ~0.060 nats; ruled in or out by step 1.
-2. An sm_75 reader for NVFP4 (no FP4 tensor cores): dequantize cost on a model whose 3-pass decode an external benchmark found compute-bound on this card.
+2. NVFP4 decode speed on sm_75 (no FP4 tensor cores): the vendored reader already exists and compiles for sm_75 (LUT/PRMT plus DP4A in decode, IMMA in prefill), so the open question is its measured throughput on a model whose 3-pass decode an external benchmark found compute-bound on this card.
 3. Per-visit state layout decides decode speed (48 state sets per token).
 4. Looped models amplify error per visit; KV precision stays a gated decision.
 
