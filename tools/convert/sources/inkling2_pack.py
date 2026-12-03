@@ -6,8 +6,10 @@ from the GGUF are resolved here: depthwise convolutions and the static K/V taps 
 [channel, tap], the relative-bias table is transposed, the four loop message queries are stacked
 per core layer, and the vocabulary is cut to the unpadded rows. Experts are encoded-only sources:
 NVFP4 layers (a per-expert scale rides beside the blocks as `blk.N.ffn_{gate_up,down}_exps.scale`)
-yield ggml `block_nvfp4`, MXFP8 layers yield power-of-two-scaled Q8_0. The dense attention
-projections and the head yield reference Q8_0. Every checkpoint tensor outside `model.visual.`
+yield ggml `block_nvfp4`. The other tensors' formats follow TIERS: the MXFP8 (coda) experts, the
+dense attention projections and the head yield GGML blocks of the tier's type (defaults:
+power-of-two-scaled Q8_0 for the experts, reference Q8_0 for the dense ones); the embedding tier
+names the converter format the recipe assigns. Every checkpoint tensor outside `model.visual.`
 must be consumed.
 """
 
@@ -19,21 +21,50 @@ import struct
 
 import torch
 
-from ..quantization.ggml_blocks import nvfp4_blocks, q8_0_blocks
+from ..quantization.ggml_blocks import BLOCKS, encode_blocks, nvfp4_blocks, q8_0_blocks, require_block_k
 from .logical import EncodedRows, LogicalSource, array_source, transpose_source
 from .safetensors import SafetensorsSource, tensor_source
 
 _EMPTY = torch.empty(0, dtype=torch.uint8)
 _E4M3 = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).to(torch.float32)
 
-# pack suffix after `model.llm.layers.N.` -> (GGUF suffix after `blk.N.`, transform, Q8_0 encoded)
+# Tier table: role -> (default, allowed values). Dense and expert tiers name a GGML block type the
+# engine's vendored readers execute (K-quants need K divisible by 256; the coda down bank has
+# K = 1152 and only takes the 32-value types, which the encoder's K check enforces before any row is
+# read). "q8_0_pow2" is Q8_0 with power-of-two scales, exact for the checkpoint's E4M3 x UE8M0 values.
+# The embedding is a converter format because ops::embedding gathers only BF16 / Q6_G64_FP16 /
+# Q8_G32_FP16 tables.
+_DENSE = tuple(BLOCKS)
+_CODA = ("q8_0_pow2", *(t for t in _DENSE if t != "q8_0"))
+TIERS = {
+    "attention": ("q8_0", _DENSE),
+    "head": ("q8_0", _DENSE),
+    "embedding": ("q8_g32_fp16", ("q8_g32_fp16", "q6_g64_fp16")),
+    "coda_gate_up": ("q8_0_pow2", _CODA),
+    "coda_down": ("q8_0_pow2", _CODA),
+}
+
+
+def resolve_tiers(choice: dict[str, str] | None = None) -> dict[str, str]:
+    """TIERS defaults overridden by `choice`; unknown roles or values raise."""
+    chosen = {role: default for role, (default, _) in TIERS.items()}
+    for role, value in (choice or {}).items():
+        if role not in TIERS:
+            raise ValueError(f"unknown tier {role!r}; roles are {sorted(TIERS)}")
+        if value not in TIERS[role][1]:
+            raise ValueError(f"tier {role}={value!r}; allowed {list(TIERS[role][1])}")
+        chosen[role] = value
+    return chosen
+
+
+# pack suffix after `model.llm.layers.N.` -> (GGUF suffix after `blk.N.`, transform, tier role or None)
 _LAYER = {
-    "attn.wq_du.weight": ("attn_q.weight", None, True),
-    "attn.wk_dv.weight": ("attn_k.weight", None, True),
-    "attn.wv_dv.weight": ("attn_v.weight", None, True),
-    "attn.wr_du.weight": ("attn_rel.weight", None, True),
-    "attn.gate_attn.weight": ("attn_gate.weight", None, True),
-    "attn.wo_ud.weight": ("attn_output.weight", None, True),
+    "attn.wq_du.weight": ("attn_q.weight", None, "attention"),
+    "attn.wk_dv.weight": ("attn_k.weight", None, "attention"),
+    "attn.wv_dv.weight": ("attn_v.weight", None, "attention"),
+    "attn.wr_du.weight": ("attn_rel.weight", None, "attention"),
+    "attn.gate_attn.weight": ("attn_gate.weight", None, "attention"),
+    "attn.wo_ud.weight": ("attn_output.weight", None, "attention"),
     "attn.attn_sink_proj.weight": ("attn_sink_proj.weight", None, False),
     "attn.q_l2_clip.scale": ("attn_q_clip.weight", None, False),
     "attn.rel_l2_clip.scale": ("attn_rel_clip.weight", None, False),
@@ -63,7 +94,7 @@ for _source, _target in (("attn", "q"), ("k", "k"), ("v", "v"), ("mlp", "ffn")):
         )
 _GLOBAL = {
     "model.llm.embed.weight": ("token_embd.weight", "vocab", False),
-    "model.llm.unembed.weight": ("output.weight", "vocab", True),
+    "model.llm.unembed.weight": ("output.weight", "vocab", "head"),
     "model.llm.embed_norm.weight": ("token_embd_norm.weight", None, False),
     "model.llm.norm.weight": ("output_norm.weight", None, False),
     "model.llm.attn_res.output_query": ("output_res_query.weight", None, False),
@@ -74,19 +105,25 @@ def _f32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
-def q8_0_source(source: LogicalSource) -> LogicalSource:
-    """Reference Q8_0 blocks of a floating-point matrix, imported as `gguf_q8_0` rows."""
+def block_source(source: LogicalSource, block: str) -> LogicalSource:
+    """GGML blocks of type `block` over a floating-point matrix, imported as `gguf_<block>` rows."""
+    require_block_k(block, source.shape[-1])
+    name = f"gguf_{block}"
 
     def encoded(begin: int, end: int) -> EncodedRows:
-        return EncodedRows("gguf_q8_0", q8_0_blocks(source.rows(begin, end)), _EMPTY)
+        return EncodedRows(name, encode_blocks(block, source.rows(begin, end)), _EMPTY)
 
-    return replace(source, read_encoded=encoded, encoded_format="gguf_q8_0")
+    return replace(source, read_encoded=encoded, encoded_format=name)
 
 
-def _expert_source(store, layer: int, which: str, rows: int, k: int, experts: int) -> LogicalSource:
-    """Encoded-only [experts * rows, k] source; w13 rows leave as per-expert [gate; up]."""
+def _expert_source(store, layer: int, which: str, rows: int, k: int, experts: int, coda: str) -> LogicalSource:
+    """Encoded-only [experts * rows, k] source; w13 rows leave as per-expert [gate; up]. `coda` is the
+    block type of an MXFP8 layer (a TIERS value)."""
     prefix = f"model.llm.layers.{layer}.mlp.experts.{which}_weight"
     nvfp4 = store.describe(prefix).dtype == "U8"
+    if not nvfp4 and coda != "q8_0_pow2":
+        require_block_k(coda, k)
+    format = "gguf_nvfp4" if nvfp4 else "gguf_q8_0" if coda == "q8_0_pow2" else f"gguf_{coda}"
     cache: list = [None, None]
 
     def blocks(expert: int) -> torch.Tensor:
@@ -102,7 +139,7 @@ def _expert_source(store, layer: int, which: str, rows: int, k: int, experts: in
                     raise ValueError(f"{prefix}[{expert}]: UE8M0 scale 255 or E4M3 NaN code")
                 steps = torch.exp2(scales.to(torch.float32) - 127).reshape(rows, k // 32, 1)
                 values = (_E4M3[codes.long()].reshape(rows, k // 32, 32) * steps).reshape(rows, k)
-                out = q8_0_blocks(values, pow2=True)
+                out = q8_0_blocks(values, pow2=True) if coda == "q8_0_pow2" else encode_blocks(coda, values)
             if which == "w13":  # the checkpoint interleaves gate (even) and up (odd) rows
                 out = torch.cat((out[0::2], out[1::2]))
             cache[:] = [expert, out]
@@ -115,7 +152,7 @@ def _expert_source(store, layer: int, which: str, rows: int, k: int, experts: in
             count = min(end - begin, rows - row)
             parts.append(blocks(expert)[row : row + count])
             begin += count
-        return EncodedRows("gguf_nvfp4" if nvfp4 else "gguf_q8_0", torch.cat(parts), _EMPTY)
+        return EncodedRows(format, torch.cat(parts), _EMPTY)
 
     def values(begin: int, end: int) -> torch.Tensor:
         raise ValueError(f"{prefix}: expert sources are encoded-only")
@@ -125,7 +162,7 @@ def _expert_source(store, layer: int, which: str, rows: int, k: int, experts: in
         f"{store.path}:{prefix}",
         values,
         encoded,
-        encoded_format="gguf_nvfp4" if nvfp4 else "gguf_q8_0",
+        encoded_format=format,
     )
 
 
@@ -144,8 +181,9 @@ def _scale_source(store, layer: int, which: str, experts: int) -> LogicalSource:
 
 
 class Inkling2Pack:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, tiers: dict[str, str] | None = None):
         self.path = Path(path)
+        self.tiers = resolve_tiers(tiers)
         self.store = SafetensorsSource(self.path)
         config = self.store.config
         text = config["text_config"]
@@ -227,13 +265,13 @@ class Inkling2Pack:
 
     def _index(self, text, layers, core_start, core_end) -> None:
         vocab = text["unpadded_vocab_size"]
-        for name, (gguf, how, q8) in _GLOBAL.items():
+        for name, (gguf, how, role) in _GLOBAL.items():
             info = self.store.describe(name)
             source = self._source(name, (vocab, info.shape[1]), source_shape=info.shape) if how else self._source(name)
-            self._add(gguf, q8_0_source(source) if q8 else source)
+            self._add(gguf, block_source(source, self.tiers[role]) if role else source)
         for layer in range(layers):
             prefix = f"model.llm.layers.{layer}."
-            for suffix, (gguf, how, q8) in _LAYER.items():
+            for suffix, (gguf, how, role) in _LAYER.items():
                 name = prefix + suffix
                 if not self.store.has(name):
                     continue
@@ -251,7 +289,7 @@ class Inkling2Pack:
                     source = transpose_source(self._source(name), (1, 0), shape[::-1])
                 else:
                     source = self._source(name)
-                self._add(f"blk.{layer}.{gguf}", q8_0_source(source) if q8 else source)
+                self._add(f"blk.{layer}.{gguf}", block_source(source, self.tiers[role]) if role else source)
             for query, target in (("attn", "attn"), ("mlp", "ffn")):
                 index = layer - (query == "attn")  # attn_queries.i feeds layer i + 1
                 name = f"model.llm.attn_res.{query}_queries.{index}"
@@ -287,7 +325,7 @@ class Inkling2Pack:
             if (code.dtype, scale.dtype) != (("U8", "F8_E4M3") if nvfp4 else ("F8_E4M3", "U8")):
                 raise ValueError(f"{prefix}{which}: unexpected expert dtypes {code.dtype}, {scale.dtype}")
             self._consumed.update((prefix + which + "_weight", prefix + which + "_weight_scale"))
-            self._add(f"blk.{layer}.ffn_{gguf}_exps.weight", _expert_source(self.store, layer, which, rows, k, experts))
+            self._add(f"blk.{layer}.ffn_{gguf}_exps.weight", _expert_source(self.store, layer, which, rows, k, experts, self.tiers["coda_" + gguf]))
             if nvfp4:
                 self._consumed.update((prefix + which + "_weight_amax", prefix + which + "_weight_outer_scale_denominator"))
                 self._add(f"blk.{layer}.ffn_{gguf}_exps.scale", _scale_source(self.store, layer, which, experts))

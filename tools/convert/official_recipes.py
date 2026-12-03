@@ -303,8 +303,10 @@ def inkling_2_mini_gguf_blocks(model, recipe, sources):
     Projections stored as engine-executable block types (Q4_K/Q5_0/Q6_K/Q8_0)
     are copied byte-for-byte into the artifact (import_encoded; no
     dequant/requant round trip), so the engine dequantizes exactly what the
-    donor shipped. The token embedding stays Q8 groupwise because
-    ops::embedding gathers only from BF16/Q6_G64/Q8_G32 tables; the output
+    donor shipped. The official pack's block tiers (attention, head, coda
+    experts) are encoded by the pack and imported as blocks; its embedding tier
+    (`sources["tiers"]`, default Q8) is a groupwise format because
+    ops::embedding gathers only from BF16/Q6_G64/Q8_G32 tables. The output
     head is verbatim when block-encoded and Q6 otherwise. Non-block tensors
     follow the inkling_2_mini requantization tiers.
     """
@@ -317,7 +319,10 @@ def inkling_2_mini_gguf_blocks(model, recipe, sources):
         destination="donor_ggml_blocks_verbatim",
         gate_up_rows="gate_then_up_per_expert",
     )
-    _assign(recipe, "text/token_embedding", Q8)
+    tiers = sources.get("tiers")  # only the official pack carries a tier table
+    if tiers is not None:
+        recipe.provenance["tiers"] = dict(tiers)
+    _assign(recipe, "text/token_embedding", Q8 if tiers is None else tiers["embedding"])
     head = model.parameters["text/output_head"].source
     if head.encoded_format is not None and head.read_encoded is not None:
         recipe.assign("text/output_head", format=head.encoded_format, method=import_encoded)

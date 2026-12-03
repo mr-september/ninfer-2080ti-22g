@@ -9,7 +9,7 @@ import torch
 from tools.convert.inkling2 import _Builder
 from tools.convert.model import Model
 from tools.convert.quantization.ggml_blocks import nvfp4_blocks, q8_0_blocks
-from tools.convert.sources.inkling2_pack import Inkling2Pack, _expert_source, _scale_source
+from tools.convert.sources.inkling2_pack import Inkling2Pack, _expert_source, _scale_source, resolve_tiers
 from tools.convert.sources.logical import array_source
 
 PACK = Path(r"E:\AI_Models\LLM\thinkingmachines\Inkling-2-Mini")
@@ -59,7 +59,7 @@ def test_w13_rows_leave_as_gate_then_up_per_expert():
             "model.llm.layers.0.mlp.experts.w13_weight_scale": scales.contiguous(),
         }
     )
-    source = _expert_source(store, 0, "w13", rows, h, experts)
+    source = _expert_source(store, 0, "w13", rows, h, experts, "q8_0_pow2")
     blocks = source.read_encoded(0, experts * rows).codes
     # pack row r of expert e carries scale byte e * rows + r + 1; gate = even rows, up = odd rows
     expected = [e * rows + r + 1 for e in range(experts) for r in (0, 2, 1, 3)]
@@ -114,3 +114,54 @@ def test_official_pack_maps_completely_with_scales_on_nvfp4_layers_only():
     scaled = {int(n.split("/")[2]) for n in model.parameters if n.endswith("/moe/gate_up_scale")}
     assert scaled == set(range(20))
     assert model.parameters["text/token_embedding"].shape == (200058, 2304)
+
+
+def test_tier_table_defaults_are_the_baseline_and_bad_choices_raise():
+    assert resolve_tiers() == {
+        "attention": "q8_0",
+        "head": "q8_0",
+        "embedding": "q8_g32_fp16",
+        "coda_gate_up": "q8_0_pow2",
+        "coda_down": "q8_0_pow2",
+    }
+    assert resolve_tiers({"attention": "q6_k", "coda_down": "q4_0"})["attention"] == "q6_k"
+    with pytest.raises(ValueError, match="unknown tier"):
+        resolve_tiers({"experts": "q4_0"})
+    with pytest.raises(ValueError, match="allowed"):
+        resolve_tiers({"embedding": "q4_g64_fp16"})  # ops::embedding cannot gather Q4
+
+
+def test_mxfp8_coda_tier_selects_the_block_type_and_k_quants_fail_before_any_read():
+    experts, rows, h = 2, 4, 256
+    store = FakeStore(
+        **{
+            "model.llm.layers.20.mlp.experts.w13_weight": torch.zeros(experts, rows, h, dtype=torch.uint8),
+            "model.llm.layers.20.mlp.experts.w13_weight_scale": torch.full((experts, rows, h // 32), 127, dtype=torch.uint8),
+        }
+    )
+    store.describe = lambda name: SimpleNamespace(dtype="F8_E4M3", shape=())
+    source = _expert_source(store, 20, "w13", rows, h, experts, "q4_0")
+    assert source.encoded_format == "gguf_q4_0"
+    assert source.read_encoded(0, experts * rows).codes.shape == (experts * rows, h // 32 * 18)
+    # the down bank's K = 1152 is 4.5 super-blocks: raised at construction, not at the first chunk
+    with pytest.raises(ValueError, match="divisible by 256, got K=1152"):
+        _expert_source(store, 20, "w2", 4, 1152, experts, "q4_k")
+
+
+@pytest.mark.skipif(not PACK.is_dir(), reason="official Inkling-2-Mini checkpoint not present")
+def test_recipe_follows_the_tier_table_on_the_official_pack():
+    from tools.convert.inkling2 import build_model
+    from tools.convert.official_recipes import inkling_2_mini_gguf_blocks
+    from tools.convert.recipe import Recipe
+
+    tiers = {"attention": "q6_k", "head": "q4_k", "embedding": "q6_g64_fp16", "coda_gate_up": "q4_k", "coda_down": "q4_0"}
+    with Inkling2Pack(PACK, tiers) as pack:
+        model = build_model(pack, resource_dir=PACK)
+        recipe = Recipe(model)
+        inkling_2_mini_gguf_blocks(model, recipe, {"tiers": pack.tiers})
+    chosen = {name: recipe.selections[name][0].format for name in recipe.selections}
+    assert chosen["text/token_embedding"] == "q6_g64_fp16" and chosen["text/output_head"] == "gguf_q4_k"
+    assert chosen["text/layers/3/attention/query"] == "gguf_q6_k" and chosen["text/layers/23/attention/output"] == "gguf_q6_k"
+    assert chosen["text/layers/21/moe/experts/0/gate"] == "gguf_q4_k" and chosen["text/layers/21/moe/experts/9/down"] == "gguf_q4_0"
+    assert chosen["text/layers/19/moe/experts/0/gate"] == "gguf_nvfp4" and chosen["text/layers/19/moe/experts/0/down"] == "gguf_nvfp4"
+    assert recipe.provenance["tiers"] == tiers
