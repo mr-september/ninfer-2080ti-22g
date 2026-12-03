@@ -267,6 +267,7 @@ struct Executor::Impl {
     DeviceBuffer raw_attn, raw_ffn;               // controller layers' raw mix planes
     DeviceBuffer ctrl_state, ctrl_fg, ctrl_concat;
     DeviceBuffer attn_f32, gu_f32, mid_bf16;
+    DeviceBuffer mix_split;                 // kern::mix_split_floats scratch: one-warp-block depth mixes
     DeviceBuffer route_scratch;             // ids[i32 top_k] | weights[f32] | logits[f32 experts] | pair scales
     // Fused decode MoE (donor sizing, T=1: pairs = top_k): the call's pairs grouped by expert
     // (moe_routing_bytes), the q8_1 forms of the MoE input and of the middles, and the 2^-32
@@ -365,6 +366,7 @@ struct Executor::Impl {
         attn_f32   = DeviceBuffer(dev, std::size_t(hidden) * 4);
         gu_f32     = DeviceBuffer(dev, std::size_t(top_k) * 2 * width * 4);
         mid_bf16   = DeviceBuffer(dev, std::size_t(top_k) * width * 2);
+        mix_split  = DeviceBuffer(dev, kern::mix_split_floats(1, hidden) * 4);
         route_scratch = DeviceBuffer(dev, (std::size_t(top_k) * 3 + experts) * 4 + 256);
         if (experts > kern::kSortedRouteExperts) {
             throw std::invalid_argument("inkling2: expert count exceeds the sorted-route limit");
@@ -382,7 +384,7 @@ struct Executor::Impl {
                                 &r_flat, &sinks, &attn_bf16, &ctrl_state, &ctrl_fg,
                                 &ctrl_concat, &attn_f32, &gu_f32, &mid_bf16,
                                 &route_scratch, &moe_routing, &moe_act_in, &moe_act_mid,
-                                &moe_fixed})
+                                &moe_fixed, &mix_split})
             cudaMemset(b->data(), 0, b->size());
 
         std::vector<std::int32_t> id(8);
@@ -664,6 +666,7 @@ struct Executor::Impl {
         m.hidden       = hidden;
         m.eps          = eps;
         m.query_stride = hidden;
+        m.split        = static_cast<float*>(mix_split.data());
         return m;
     }
 
@@ -782,6 +785,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         m.eps          = eps;
         m.query_stride = hidden;
         m.raw          = MSG;                 // messages in, refreshed messages out
+        m.split        = static_cast<float*>(mix_split.data());
         kern::mix(m, stream);
     }
 
@@ -1062,6 +1066,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         ra.keep        = true;
         ra.cur         = S + std::size_t(st.cur) * hidden;
         ra.hidden      = hidden;
+        ra.mix.split   = static_cast<float*>(mix_split.data());  // a mix-less update spreads its rows too
         const bool last = v + 1 == visits.size();
         if (last) {
             ra.mix = output_mix();
