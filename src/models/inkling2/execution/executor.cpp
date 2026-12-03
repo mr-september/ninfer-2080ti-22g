@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <stdexcept>
 #include <vector>
 
@@ -118,7 +119,8 @@ struct LPlan {
     const float *ffn_down = nullptr, *ffn_gain = nullptr, *ffn_forget = nullptr;
     std::vector<Mat> expert_gate, expert_up, expert_down;
     const void** expert_ptrs = nullptr;  // device table [expert][kind][plane] (route_ptrs)
-    int query_rows = 0, tap_columns = 0;
+    const void** expert_ptrs_host = nullptr;  // host mirror (block-format experts: no device slot)
+    int query_rows = 0;
 };
 
 struct VPlan {
@@ -137,6 +139,10 @@ struct Session::Storage {
     std::vector<std::int64_t> head_stride{};
     std::vector<int> ring{};        // 0 full, window sliding
     std::vector<float*> site{};     // per visit base
+    // MXFP8 run (donor kv_post/attention planes): a full visit's K/V live here instead of the
+    // F16 planes; sliding visits stay F16 (donor kv_format.h).
+    DeviceBuffer kv_quant;
+    std::vector<kv128::KvPlaneView> kq, vq;  // coding Mxfp8 on a full visit of an mxfp8 run
 };
 
 std::vector<std::uint32_t> visit_layers(const Config& cfg) {
@@ -162,7 +168,7 @@ std::vector<std::uint32_t> visit_layers(const Config& cfg) {
 }
 
 Session::Session(const Config& cfg, Device device, std::size_t visit_count,
-                 std::uint32_t max_context)
+                 std::uint32_t max_context, bool mxfp8_kv)
     : store(std::make_unique<Storage>()) {
     const auto layers = visit_layers(cfg);
     const int kvd = int(cfg.key_width()), window = int(cfg.sliding_window), hidden = int(cfg.hidden_size);
@@ -195,6 +201,37 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
         store->site[v] = hi;
         hi += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
     }
+    if (!mxfp8_kv) { return; }
+    constexpr auto kCoding = kv128::KvCoding::Mxfp8;
+    const std::size_t code_row = kv128::kv_code_bytes(kCoding), scale_row = kv128::kv_scale_bytes(kCoding);
+    const std::size_t heads = cfg.num_key_value_heads;
+    std::size_t bytes = 0;
+    for (std::size_t v = 0; v < visit_count; ++v) {
+        if (cfg.is_full_attention(layers[v])) { bytes += 2 * heads * std::size_t(max_context) * (code_row + scale_row); }
+    }
+    store->kv_quant = DeviceBuffer(device, bytes);
+    cudaMemset(store->kv_quant.data(), 0, store->kv_quant.size());
+    store->kq.resize(visit_count);
+    store->vq.resize(visit_count);
+    auto* q = static_cast<std::uint8_t*>(store->kv_quant.data());
+    for (std::size_t v = 0; v < visit_count; ++v) {
+        if (!cfg.is_full_attention(layers[v])) { continue; }
+        for (auto* out : {&store->kq[v], &store->vq[v]}) {
+            kv128::KvPlaneView plane;
+            plane.codes      = q;
+            plane.code_row   = std::int64_t(code_row);
+            plane.code_head  = std::int64_t(max_context) * std::int64_t(code_row);
+            plane.code_seq   = plane.code_head * std::int64_t(heads);
+            q += std::size_t(plane.code_seq);
+            plane.scales     = q;
+            plane.scale_row  = std::int64_t(scale_row);
+            plane.scale_head = std::int64_t(max_context) * std::int64_t(scale_row);
+            plane.scale_seq  = plane.scale_head * std::int64_t(heads);
+            q += std::size_t(plane.scale_seq);
+            plane.coding     = kCoding;
+            *out             = plane;
+        }
+    }
 }
 
 Session::~Session() = default;
@@ -210,6 +247,7 @@ struct Executor::Impl {
     int hidden, q_heads, head_dim, kv_heads, kvd, rel, window, vocab, unpadded, experts, top_k, width;
     float eps, softcap, scale;
     std::uint32_t max_ctx;
+    bool mxfp8_kv;
     std::vector<LPlan> layers;
     std::vector<VPlan> visits;
     Mat head_mat;
@@ -242,6 +280,7 @@ struct Executor::Impl {
     bool graphs_enabled = false, graph_ready = false;
     int  step_calls     = 0;
     std::vector<DeviceBuffer> expert_ptr_tables;  // owned; LPlan::expert_ptrs are views into them
+    std::deque<std::vector<const void*>> expert_ptr_tables_host;  // host mirror (block experts)
 
     // M5: GGUF block Mats read through the vendored donor backend. gguf_shapes holds the distinct
     // (qtype, k) of every block product (the workspace formula is per-K); gguf_ws is the plan-owned
@@ -268,7 +307,7 @@ struct Executor::Impl {
     } st;
 
     Impl(const Config& cfg, std::span<const BoundWeight> weights, DeviceContext& device,
-         cudaStream_t s, std::uint32_t max_context)
+         cudaStream_t s, std::uint32_t max_context, bool mxfp8)
         : config(cfg), bound(weights), stream(s), dev(device.device()),
           view(device.execution_view()),
           hidden(int(cfg.hidden_size)), q_heads(int(cfg.num_attention_heads)),
@@ -277,7 +316,7 @@ struct Executor::Impl {
           vocab(int(cfg.vocab_size)), unpadded(int(cfg.unpadded_vocab_size)), experts(int(cfg.moe.num_experts)),
           top_k(int(cfg.moe.num_experts_per_tok)), width(int(cfg.moe.intermediate_size)),
           eps(cfg.rms_norm_eps), softcap(cfg.final_logit_softcapping),
-          scale(1.0f / std::sqrt(float(cfg.head_dim))), max_ctx(max_context),
+          scale(1.0f / std::sqrt(float(cfg.head_dim))), max_ctx(max_context), mxfp8_kv(mxfp8),
           arena_backing(dev, 32u << 20),
           arena(MemorySpan{arena_backing.data(), arena_backing.size(), dev}) {
         kvd = kv_heads * head_dim;
@@ -349,11 +388,40 @@ struct Executor::Impl {
         expert_ptr_tables.reserve(config.num_hidden_layers);
 
         build_plans();
+        // GGUF block experts resolve qdata host-side per visit (the donor reader has no device
+        // slot indirection), which capture cannot express — and baked pointers would replay the
+        // wrong experts. Block-format artifacts run eager until M6 adds device-side indirection.
+        if (!layers.empty() && !layers[0].expert_gate.empty() && layers[0].expert_gate[0].is_block) {
+            graphs_enabled = false;
+        }
         embed_table  = native_weight(find("text/token_embedding").view);
-        head_mat     = Mat{winput(find("text/output_head"))};
+        head_mat     = mat("text/output_head");  // via mat(): its geometry must join gguf_shapes
         f_embed_norm = f32("text/embedding_norm");
         f_final_query = f32("text/final_residual_query");
         f_final_norm  = f32("text/final_norm");
+        // M5: size the donor reader's scratch LAST — over every block product registered by
+        // build_plans() AND by the globals above (embed_table/head_mat join gguf_shapes here).
+        // Every gguf_linear call is a single product carving the arena from its base, so the
+        // arena must cover the WORST single product at any width this path reaches. This
+        // executor is T=1 decode (prompt chunks come later); the 1..8 band covers decode plus
+        // the graph-verify path. When the prompt-chunk path lands, raise the cap accordingly.
+        if (!gguf_shapes.empty()) {
+            const std::int32_t width_cap = 8;
+            std::size_t bytes = 0;
+            for (const auto& s : gguf_shapes) {
+                const ops::detail::GgufShape single[] = {s};
+                bytes = std::max(bytes, ops::detail::gguf_project_workspace_bytes(
+                    std::span<const ops::detail::GgufShape>{single, 1}, 1, width_cap));
+            }
+            gguf_ws = std::make_unique<WorkspaceArena>(bytes);
+            if (std::getenv("INK2_EXEC_DEBUG") != nullptr) {
+                printf("ws bytes=%zu shapes=%zu\n", bytes, gguf_shapes.size());
+                for (const auto& s : gguf_shapes) {
+                    printf("shape qt=%d rows=%d k=%d\n", int(s.qtype), s.rows, s.k);
+                }
+                fflush(stdout);
+            }
+        }
         st.cur = 0;  // the embedding lands in buffer 0 (reference embed)
     }
 
@@ -388,10 +456,13 @@ struct Executor::Impl {
     Mat mat(std::string_view name) {
         Mat m{winput(find(name))};
         if (m.is_block) {
-            for (const auto& s : gguf_shapes) {
-                if (s.qtype == m.block.qtype && s.k == m.block.k) { return m; }
+            for (auto& s : gguf_shapes) {
+                if (s.qtype == m.block.qtype && s.k == m.block.k) {
+                    s.rows = std::max(s.rows, m.block.n);
+                    return m;
+                }
             }
-            gguf_shapes.push_back(ops::detail::GgufShape{m.block.qtype, 0, m.block.k});
+            gguf_shapes.push_back(ops::detail::GgufShape{m.block.qtype, m.block.n, m.block.k});
         }
         return m;
     }
@@ -413,7 +484,6 @@ struct Executor::Impl {
             p.value    = mat(ap + "value");
             p.output   = mat(ap + "output");
             p.query_rows  = 2 * q_heads * head_dim + q_heads * rel;
-            p.tap_columns = kv_heads * kTaps;
 
             p.query_norm = f32_opt(ap + "query_input_norm");
             p.key_norm   = f32_opt(ap + "key_input_norm");
@@ -478,18 +548,13 @@ struct Executor::Impl {
             cudaMemcpy(expert_ptr_tables.back().data(), tab.data(), ptrs * sizeof(void*),
                        cudaMemcpyHostToDevice);
             p.expert_ptrs = static_cast<const void**>(expert_ptr_tables.back().data());
+            expert_ptr_tables_host.emplace_back(std::move(tab));  // deque: data() stable
+            p.expert_ptrs_host = expert_ptr_tables_host.back().data();
 
             // The artifact ships residual_query pre-tiled to [3][hidden] for full
             // layers with three DISTINCT rows (measured 2026-11-25, weight/000170);
             // no engine-side replication.
             p.query_mix = p.residual_query;
-        }
-        // M5: size the donor reader's scratch once, over every block product, for widths 1..8
-        // (decode + graph-verify path; the prompt-chunk path raises the cap when it lands).
-        if (!gguf_shapes.empty()) {
-            constexpr std::int32_t kMaxStepColumns = 8;
-            gguf_ws = std::make_unique<WorkspaceArena>(
-                ops::detail::gguf_project_workspace_bytes(gguf_shapes, 1, kMaxStepColumns));
         }
     }
 
@@ -498,10 +563,22 @@ struct Executor::Impl {
     }
 
     void linear(const Mat& m, const Tensor& x, Tensor& y, MemoryArena& a) {
+        static const bool lin_debug = std::getenv("INK2_EXEC_DEBUG") != nullptr;
+        if (lin_debug) {
+            printf("lin blk=%d qt=%d n=%d k=%d out=[%d,%d] x=%p y=%p qd=%p ws=%p\n",
+                   int(m.is_block), int(m.block.qtype), m.block.n, m.block.k,
+                   y.ne[0], y.ne[1], x.data, y.data, m.block.qdata, gguf_ws.get());
+            fflush(stdout);
+        }
         if (m.is_block) {
             // M5: donor ggml reader backend (vec kernels at decode width). Scratch is the
             // plan-owned, fixed-address workspace — capture-safe inside the decode graph.
             ops::detail::gguf_linear(x, m.block, y, *gguf_ws, stream);
+            if (lin_debug) {
+                cudaError_t e = cudaStreamSynchronize(stream);
+                printf("lin ret err=%d %s\n", int(e), cudaGetErrorString(e));
+                fflush(stdout);
+            }
             return;
         }
         ops::linear(x, m.w.weight, y, m.w.policy, a, view);
@@ -752,11 +829,14 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
 
     // 7. K/V: convolutions (+ dynamic taps), clip/norm, into the cache slot and history.
     const std::size_t pi = v;
+    const bool mx_plane = !session.store->kq.empty() &&
+                          session.store->kq[pi].coding == kv128::KvCoding::Mxfp8;
     kern::KvArgs ka;
     ka.rows  = rows;
     ka.kv    = kvr; ka.kv_stride = 2 * kvd;
-    ka.k_taps = p.key_taps; ka.v_taps = p.value_taps;
-    ka.taps_stride = p.tap_columns;
+    ka.k_taps = p.key_taps ? taps : nullptr;
+    ka.v_taps = p.key_taps ? taps + kv_heads * kTaps : nullptr;
+    ka.taps_stride = 2 * kv_heads * kTaps;
     ka.k_conv = p.key_conv; ka.v_conv = p.value_conv;
     ka.k_history = site(session, pi, 0);
     ka.v_history = site(session, pi, 1);
@@ -767,6 +847,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
     ka.v_cache = session.store->vp[pi];
     ka.head_stride = session.store->head_stride[pi];
     ka.ring = session.store->ring[pi];
+    if (mx_plane) { ka.k_plane = session.store->kq[pi]; ka.v_plane = session.store->vq[pi]; }
     kern::kv_post(ka, stream);
 
     // 8. Attention.
@@ -780,8 +861,8 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
     aa.k_cache = session.store->kp[pi];
     aa.v_cache = session.store->vp[pi];
     aa.head_stride = session.store->head_stride[pi];
-    aa.k_plane = f16_plane(aa.k_cache, aa.head_stride);
-    aa.v_plane = f16_plane(aa.v_cache, aa.head_stride);
+    aa.k_plane = mx_plane ? session.store->kq[pi] : f16_plane(aa.k_cache, aa.head_stride);
+    aa.v_plane = mx_plane ? session.store->vq[pi] : f16_plane(aa.v_cache, aa.head_stride);
     aa.ring   = session.store->ring[pi];
     aa.window = p.full ? 0 : window;
     aa.query_heads = q_heads; aa.kv_heads = kv_heads;
@@ -896,15 +977,40 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
     // per-visit pointer slots. No DtoH, no stream sync inside the step.
     void** pslot = static_cast<void**>(route_ptr_slot.data());
     kern::route_ptrs(rid, static_cast<const void* const*>(p.expert_ptrs), pslot, top_k, stream);
+    // The donor block reader has no device-side slot indirection (the plane kernels fetch the
+    // weight pointers themselves), so a block expert Mat must carry the REAL qdata. Copy the
+    // routed ids to host and index the host expert-pointer table. The plane path keeps the
+    // zero-copy slot form; this sync only fires on block-format artifacts (PPL diagnostics).
+    std::int32_t ids_host[16];
+    if (p.expert_gate[0].is_block) {
+        // Host-side qdata resolution needs a DtoH sync, which is illegal during graph capture —
+        // and baked host pointers would replay stale experts anyway. Block-format artifacts run
+        // eager until the donor reader gains device-side slot indirection (M6).
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaStreamGetCaptureInfo(stream, &cap, nullptr);
+        if (cap == cudaStreamCaptureStatusNone) {
+            // Async on the compute stream: the route kernel above ran on `stream` (non-blocking), which
+            // a legacy-default-stream cudaMemcpy does not order against (stale ids were read).
+            cudaMemcpyAsync(ids_host, rid, sizeof(std::int32_t) * top_k, cudaMemcpyDeviceToHost, stream);
+            cudaStreamSynchronize(stream);
+        }
+    }
+    static const bool moe_debug = std::getenv("INK2_EXEC_DEBUG") != nullptr;
+    if (moe_debug) { printf("moe routed top_k=%d\n", top_k); fflush(stdout); }
     {
         const Tensor xin = vbf16(ffn_bf16.data(), {hidden, 1});
         float* gu = static_cast<float*>(gu_f32.data());
+        const bool blk_experts = p.expert_gate[0].is_block;
         for (int t = 0; t < top_k; ++t) {
+            if (moe_debug) { printf("moe gate t=%d\n", t); fflush(stdout); }
+            const std::size_t base = blk_experts ? std::size_t(ids_host[t]) * 9 : std::size_t(t) * 9;
+            const void* const* etab = blk_experts
+                ? (const void* const*)p.expert_ptrs_host : (const void* const*)pslot;
             Tensor yg = arena.alloc(DType::BF16, {width, 1});
-            linear(with_slot(p.expert_gate[0], pslot + std::size_t(t) * 9), xin, yg, arena);
+            linear(with_slot(p.expert_gate[0], etab + base), xin, yg, arena);
             row_to_f32(yg.data, width, gu + std::size_t(t) * 2 * width, 2 * width);
             Tensor yu = arena.alloc(DType::BF16, {width, 1});
-            linear(with_slot(p.expert_up[0], pslot + std::size_t(t) * 9 + 3), xin, yu, arena);
+            linear(with_slot(p.expert_up[0], etab + base + 3), xin, yu, arena);
             row_to_f32(yu.data, width, gu + std::size_t(t) * 2 * width + width, 2 * width);
         }
         kern::situ_rows(gu, 2 * width, top_k, width, ps, config.moe.situ_beta,
@@ -914,7 +1020,10 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
             const Tensor xm = vbf16(static_cast<__nv_bfloat16*>(mid_bf16.data()) +
                                     std::size_t(t) * width, {width, 1});
             Tensor yd = arena.alloc(DType::BF16, {hidden, 1});
-            linear(with_slot(p.expert_down[0], pslot + std::size_t(t) * 9 + 6), xm, yd, arena);
+            const std::size_t base = blk_experts ? std::size_t(ids_host[t]) * 9 : std::size_t(t) * 9;
+            const void* const* etab = blk_experts
+                ? (const void* const*)p.expert_ptrs_host : (const void* const*)pslot;
+            linear(with_slot(p.expert_down[0], etab + base + 6), xm, yd, arena);
             row_to_f32(yd.data, hidden,
                        static_cast<float*>(down_f32.data()) + std::size_t(t) * hidden, hidden);
         }
@@ -991,13 +1100,15 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
 // ---- public API ------------------------------------------------------------------------------
 
 Executor::Executor(const Config& cfg, std::span<const BoundWeight> weights,
-                   DeviceContext& device, cudaStream_t stream, std::uint32_t max_context)
-    : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context)) {}
+                   DeviceContext& device, cudaStream_t stream, std::uint32_t max_context,
+                   bool mxfp8_kv)
+    : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, mxfp8_kv)) {}
 
 Executor::~Executor() = default;
 
 std::unique_ptr<Session> Executor::make_session() const {
-    return std::make_unique<Session>(impl->config, impl->dev, impl->visits.size(), impl->max_ctx);
+    return std::make_unique<Session>(impl->config, impl->dev, impl->visits.size(), impl->max_ctx,
+                                     impl->mxfp8_kv);
 }
 
 void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t position) {

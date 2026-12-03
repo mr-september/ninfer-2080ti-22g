@@ -35,7 +35,7 @@ public:
     struct Impl;  // visible so Session can befriend it (Storage access)
 
     Executor(const Config&, std::span<const BoundWeight>, DeviceContext&, cudaStream_t,
-             std::uint32_t max_context);
+             std::uint32_t max_context, bool mxfp8_kv = false);
     ~Executor();
 
     [[nodiscard]] std::unique_ptr<Session> make_session() const;
@@ -54,7 +54,8 @@ private:
 // Owns the cross-token state of one sequence.
 class Session {
 public:
-    Session(const Config&, Device, std::size_t visits, std::uint32_t max_context);
+    Session(const Config&, Device, std::size_t visits, std::uint32_t max_context,
+            bool mxfp8_kv = false);
     ~Session();
     [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
     void advance(std::uint32_t steps) noexcept { length_ += steps; }
