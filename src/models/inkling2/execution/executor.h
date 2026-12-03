@@ -58,11 +58,13 @@ public:
             bool mxfp8_kv = false);
     ~Session();
     [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
+    [[nodiscard]] std::uint64_t id() const noexcept { return id_; }  // unique per Session
     void advance(std::uint32_t steps) noexcept { length_ += steps; }
 
 private:
     friend struct Executor::Impl;
     std::uint32_t length_ = 0;
+    std::uint64_t id_;
     struct Storage;
     std::unique_ptr<Storage> store;   // KV planes + conv histories (site-addressed)
 };

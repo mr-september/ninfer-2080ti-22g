@@ -27,7 +27,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <stdexcept>
 #include <vector>
 
@@ -94,16 +93,6 @@ struct Mat {
     }
 };
 
-// The device-dispatch form of a prepared Mat: same policy and geometry; the weight planes are
-// fetched device-side from `slot` ([qdata, qhigh, scales]). The representative weight (any
-// expert of the same kind) supplies admission and validation data.
-[[nodiscard]] inline Mat with_slot(const Mat& m, const void* const* slot) {
-    Mat c = m;
-    if (c.is_block) { c.block.qdata = slot[0]; return c; }
-    c.w.weight.plane_slot = slot;
-    return c;
-}
-
 struct LPlan {
     bool full = false, loops = false;
     const float *input_norm = nullptr, *residual_query = nullptr, *loop_queries = nullptr,
@@ -117,9 +106,13 @@ struct LPlan {
     Mat query, gate, relative, key, value, output;
     std::array<const float*, 3> ctrl_down{}, ctrl_gain{}, ctrl_forget{};  // [q|k|v]
     const float *ffn_down = nullptr, *ffn_gain = nullptr, *ffn_forget = nullptr;
-    std::vector<Mat> expert_gate, expert_up, expert_down;
-    const void** expert_ptrs = nullptr;  // device table [expert][kind][plane] (route_ptrs)
-    const void** expert_ptrs_host = nullptr;  // host mirror (block-format experts: no device slot)
+    // Routed experts as the fused decode path reads them: device tables [experts] of each
+    // expert's block-run base, gate|up as one 2*width-row run and down.
+    const void* const* gate_up_tab = nullptr;
+    const void* const* down_tab    = nullptr;
+    ops::gguf::GgmlType gate_up_type{}, down_type{};
+    std::int64_t gate_up_row_bytes = 0, down_row_bytes = 0;
+    bool gate_up_aligned16 = true, down_aligned16 = true;
     int query_rows = 0;
 };
 
@@ -169,7 +162,8 @@ std::vector<std::uint32_t> visit_layers(const Config& cfg) {
 
 Session::Session(const Config& cfg, Device device, std::size_t visit_count,
                  std::uint32_t max_context, bool mxfp8_kv)
-    : store(std::make_unique<Storage>()) {
+    : id_([] { static std::uint64_t next = 0; return ++next; }()),
+      store(std::make_unique<Storage>()) {
     const auto layers = visit_layers(cfg);
     const int kvd = int(cfg.key_width()), window = int(cfg.sliding_window), hidden = int(cfg.hidden_size);
     std::size_t kv_elems = 0, hist_floats = 0;
@@ -269,18 +263,23 @@ struct Executor::Impl {
     DeviceBuffer attn_bf16;
     DeviceBuffer raw_attn, raw_ffn;               // controller layers' raw mix planes
     DeviceBuffer ctrl_state, ctrl_fg, ctrl_concat;
-    DeviceBuffer gu_bf16, gu_f32, mid_bf16, down_bf16, down_f32;
-    DeviceBuffer route_scratch;             // ids[i32 top_k] | weights[f32] | logits[f32 experts]
-    DeviceBuffer route_ptr_slot;            // [top_k][kind][plane] expert weight planes (device)
+    DeviceBuffer attn_f32, gu_f32, mid_bf16;
+    DeviceBuffer route_scratch;             // ids[i32 top_k] | weights[f32] | logits[f32 experts] | pair scales
+    // Fused decode MoE (donor sizing, T=1: pairs = top_k): the call's pairs grouped by expert
+    // (moe_routing_bytes), the q8_1 forms of the MoE input and of the middles, and the 2^-32
+    // fixed-point sum the down products accumulate into.
+    DeviceBuffer moe_routing, moe_act_in, moe_act_mid, moe_fixed;
+    ops::gguf::MoeRouting moe_routes;
 
-    // CUDA-graph decode path (M4): capture one full 48-visit step, replay the rest. Routing is
-    // device-side (route_ptrs), so the step contains no host sync.
+    // CUDA-graph decode path: capture one full 48-visit step of a session, replay it for that
+    // session's later steps. Routing and expert selection are device-side, so the step contains
+    // no host sync. The graph bakes the session's planes, so another session re-captures.
     DecodeGraphDefinition graph_def;
     DecodeGraphExecutable graph_exec;
     bool graphs_enabled = false, graph_ready = false;
+    std::uint64_t graph_session = 0;
     int  step_calls     = 0;
-    std::vector<DeviceBuffer> expert_ptr_tables;  // owned; LPlan::expert_ptrs are views into them
-    std::deque<std::vector<const void*>> expert_ptr_tables_host;  // host mirror (block experts)
+    std::vector<DeviceBuffer> expert_tables;  // owned; LPlan::gate_up_tab / down_tab view them
 
     // M5: GGUF block Mats read through the vendored donor backend. gguf_shapes holds the distinct
     // (qtype, k) of every block product (the workspace formula is per-K); gguf_ws is the plan-owned
@@ -360,21 +359,27 @@ struct Executor::Impl {
         ctrl_state = DeviceBuffer(dev, std::size_t(3) * cfg.loop.controller_rank * 4 + 256);
         ctrl_fg    = DeviceBuffer(dev, std::size_t(6) * hidden * 4);
         ctrl_concat= DeviceBuffer(dev, std::size_t(3) * 2 * hidden * 4);
-        gu_bf16    = DeviceBuffer(dev, std::size_t(top_k) * 2 * width * 2 + 256);
+        attn_f32   = DeviceBuffer(dev, std::size_t(hidden) * 4);
         gu_f32     = DeviceBuffer(dev, std::size_t(top_k) * 2 * width * 4);
-        mid_bf16   = DeviceBuffer(dev, std::size_t(top_k) * width * 2 + 256);
-        down_bf16  = DeviceBuffer(dev, std::size_t(top_k) * hidden * 2 + 256);
-        down_f32   = DeviceBuffer(dev, std::size_t(top_k) * hidden * 4);
+        mid_bf16   = DeviceBuffer(dev, std::size_t(top_k) * width * 2);
         route_scratch = DeviceBuffer(dev, (std::size_t(top_k) * 3 + experts) * 4 + 256);
-        route_ptr_slot = DeviceBuffer(dev, std::size_t(top_k) * 9 * 8);
+        if (experts > kern::kSortedRouteExperts) {
+            throw std::invalid_argument("inkling2: expert count exceeds the sorted-route limit");
+        }
+        moe_routing = DeviceBuffer(dev, ops::gguf::moe_routing_bytes(experts, top_k));
+        moe_act_in  = DeviceBuffer(dev, ops::gguf::vector_activation_bytes(hidden, 1));
+        moe_act_mid = DeviceBuffer(dev, ops::gguf::vector_activation_bytes(width, top_k));
+        moe_fixed   = DeviceBuffer(dev, std::size_t(hidden) * 8);
+        moe_routes  = ops::gguf::moe_sorted_routes(moe_routing.data(), top_k, experts);
         // Garbage in any buffer a kernel may read (partial fills, slot rings)
         // leaks nondeterministically into logits; zero the persistent scratch.
         for (DeviceBuffer* b : {&states, &messages, &raw_attn, &raw_ffn, &in_f32,
                                 &ffn_f32, &in_bf16, &ffn_bf16, &stage, &logits_f32,
                                 &logits_bf16, &qgr, &kv_rows, &taps_rows, &q_flat,
                                 &r_flat, &sinks, &attn_bf16, &ctrl_state, &ctrl_fg,
-                                &ctrl_concat, &gu_bf16, &gu_f32, &mid_bf16,
-                                &down_bf16, &down_f32, &route_scratch, &route_ptr_slot})
+                                &ctrl_concat, &attn_f32, &gu_f32, &mid_bf16,
+                                &route_scratch, &moe_routing, &moe_act_in, &moe_act_mid,
+                                &moe_fixed})
             cudaMemset(b->data(), 0, b->size());
 
         std::vector<std::int32_t> id(8);
@@ -385,15 +390,9 @@ struct Executor::Impl {
         graphs_enabled = std::getenv("INK2_NO_GRAPHS") == nullptr &&
                          std::getenv("INK2_EXEC_DEBUG") == nullptr;
         if (s != view.stream()) { graphs_enabled = false; }  // capture requires one stream
-        expert_ptr_tables.reserve(config.num_hidden_layers);
+        expert_tables.reserve(2 * std::size_t(config.num_hidden_layers));
 
         build_plans();
-        // GGUF block experts resolve qdata host-side per visit (the donor reader has no device
-        // slot indirection), which capture cannot express — and baked pointers would replay the
-        // wrong experts. Block-format artifacts run eager until M6 adds device-side indirection.
-        if (!layers.empty() && !layers[0].expert_gate.empty() && layers[0].expert_gate[0].is_block) {
-            graphs_enabled = false;
-        }
         embed_table  = native_weight(find("text/token_embedding").view);
         head_mat     = mat("text/output_head");  // via mat(): its geometry must join gguf_shapes
         f_embed_norm = f32("text/embedding_norm");
@@ -467,6 +466,54 @@ struct Executor::Impl {
         return m;
     }
 
+    // The layer's routed experts for the fused decode path: every expert's gate rows are followed
+    // by its up rows in one block run, so a single table entry per expert addresses both.
+    void build_experts(LPlan& p, const std::string& ep) {
+        const std::size_t n = config.moe.num_experts;
+        std::vector<const void*> gate_up(n), down(n);
+        const auto row_bytes = [](const Weight& w) {
+            const auto blk = gguf_block_shape(w.qtype);
+            return std::int64_t(w.k / blk.elements) * blk.bytes;
+        };
+        for (std::size_t x = 0; x < n; ++x) {
+            const std::string base = ep + std::to_string(x);
+            const Mat g{winput(find(base + "/gate"))}, u{winput(find(base + "/up"))},
+                      d{winput(find(base + "/down"))};
+            if (!g.is_block || !u.is_block || !d.is_block) {
+                throw std::invalid_argument("inkling2: routed experts must be GGUF block weights");
+            }
+            if (x == 0) {
+                p.gate_up_type      = ops::detail::gguf_type(g.block.qtype);
+                p.down_type         = ops::detail::gguf_type(d.block.qtype);
+                p.gate_up_row_bytes = row_bytes(g.block);
+                p.down_row_bytes    = row_bytes(d.block);
+            }
+            if (u.block.qtype != g.block.qtype ||
+                ops::detail::gguf_type(g.block.qtype) != p.gate_up_type ||
+                ops::detail::gguf_type(d.block.qtype) != p.down_type ||
+                row_bytes(g.block) != p.gate_up_row_bytes || row_bytes(d.block) != p.down_row_bytes ||
+                u.block.qdata != static_cast<const char*>(g.block.qdata) +
+                                     std::int64_t(width) * p.gate_up_row_bytes) {
+                throw std::invalid_argument(
+                    "inkling2: " + base + ": gate/up must be adjacent and block types uniform");
+            }
+            gate_up[x] = g.block.qdata;
+            down[x]    = d.block.qdata;
+            p.gate_up_aligned16 = p.gate_up_aligned16 &&
+                                  reinterpret_cast<std::uintptr_t>(g.block.qdata) % 16 == 0 &&
+                                  reinterpret_cast<std::uintptr_t>(u.block.qdata) % 16 == 0;
+            p.down_aligned16    = p.down_aligned16 &&
+                                  reinterpret_cast<std::uintptr_t>(d.block.qdata) % 16 == 0;
+        }
+        for (const auto* host : {&gate_up, &down}) {
+            expert_tables.emplace_back(dev, n * sizeof(void*));
+            cudaMemcpy(expert_tables.back().data(), host->data(), n * sizeof(void*),
+                       cudaMemcpyHostToDevice);
+        }
+        p.gate_up_tab = static_cast<const void* const*>(expert_tables[expert_tables.size() - 2].data());
+        p.down_tab    = static_cast<const void* const*>(expert_tables.back().data());
+    }
+
     void build_plans() {
         layers.resize(config.num_hidden_layers);
         for (std::uint32_t l = 0; l < config.num_hidden_layers; ++l) {
@@ -522,40 +569,21 @@ struct Executor::Impl {
                 p.ffn_gain   = f32(cp + "ffn_gain");
                 p.ffn_forget = f32(cp + "ffn_forget");
             }
-            p.expert_gate.resize(config.moe.num_experts);
-            p.expert_up.resize(config.moe.num_experts);
-            p.expert_down.resize(config.moe.num_experts);
-            const std::string ep = lp + "/moe/experts/";
-            for (std::uint32_t e = 0; e < config.moe.num_experts; ++e) {
-                const std::string base = ep + std::to_string(e);
-                p.expert_gate[e] = mat(base + "/gate");
-                p.expert_up[e]   = mat(base + "/up");
-                p.expert_down[e] = mat(base + "/down");
-            }
-            // Device pointer table [expert][kind][plane] for graph-mode routing (route_ptrs).
-            const std::size_t ptrs = std::size_t(config.moe.num_experts) * 9;
-            std::vector<const void*> tab(ptrs);
-            for (std::uint32_t e = 0; e < config.moe.num_experts; ++e) {
-                const Mat* m[3] = { &p.expert_gate[e], &p.expert_up[e], &p.expert_down[e] };
-                for (int kind = 0; kind < 3; ++kind) {
-                    const Weight& w = m[kind]->is_block ? m[kind]->block : m[kind]->w.weight;
-                    tab[std::size_t(e) * 9 + std::size_t(kind) * 3 + 0] = w.qdata;
-                    tab[std::size_t(e) * 9 + std::size_t(kind) * 3 + 1] = w.qhigh;
-                    tab[std::size_t(e) * 9 + std::size_t(kind) * 3 + 2] = w.scales;
-                }
-            }
-            expert_ptr_tables.push_back(DeviceBuffer(dev, ptrs * sizeof(void*)));
-            cudaMemcpy(expert_ptr_tables.back().data(), tab.data(), ptrs * sizeof(void*),
-                       cudaMemcpyHostToDevice);
-            p.expert_ptrs = static_cast<const void**>(expert_ptr_tables.back().data());
-            expert_ptr_tables_host.emplace_back(std::move(tab));  // deque: data() stable
-            p.expert_ptrs_host = expert_ptr_tables_host.back().data();
+            build_experts(p, lp + "/moe/experts/");
 
             // The artifact ships residual_query pre-tiled to [3][hidden] for full
             // layers with three DISTINCT rows (measured 2026-11-25, weight/000170);
             // no engine-side replication.
             p.query_mix = p.residual_query;
         }
+    }
+
+    // The MoE input's q8_1 rows, written by the kernel that produces the FFN input from its FP32
+    // row (the donor's ffn_q), not requantized from a BF16 copy.
+    [[nodiscard]] kern::Q8Rows moe_input_q8() {
+        auto* base = static_cast<std::uint8_t*>(moe_act_in.data());
+        return {reinterpret_cast<std::int8_t*>(base),
+                reinterpret_cast<half2*>(base + ops::gguf::vector_activation_scales_offset(hidden, 1))};
     }
 
     [[nodiscard]] Tensor vbf16(void* p, std::initializer_list<std::int32_t> s) const {
@@ -653,7 +681,8 @@ struct Executor::Impl {
     // x/message, run the low-rank state, apply forget/gain, norm into the outputs.
     void control(std::int32_t count, const float* const x[3], const float* const message[3],
                  const float* const norm[3], const float* const down[3], const float* const gain[3],
-                 const float* const forget[3], __nv_bfloat16* out_bf16, float* out_f32) {
+                 const float* const forget[3], __nv_bfloat16* out_bf16, float* out_f32,
+                 kern::Q8Rows out_q = {}) {
         const int rank = int(config.loop.controller_rank);
         kern::ControlInputs ci;
         for (int i = 0; i < count; ++i) { ci.x[i] = x[i]; ci.message[i] = message[i]; }
@@ -692,7 +721,7 @@ struct Executor::Impl {
         }
         ca.count = count; ca.tokens = 1; ca.hidden = hidden; ca.eps = eps;
         ca.query_stride = hidden;
-        ca.out = out_bf16; ca.f32 = out_f32;
+        ca.out = out_bf16; ca.f32 = out_f32; ca.out_q = out_q;
         kern::control_apply(ca, stream);
     }
 
@@ -905,7 +934,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         Tensor y = arena.alloc(DType::BF16, {hidden, 1});
         linear(p.output, xa, y, arena);
         // (the product y lands in ffn-site order after conv; residual reads f32 rows)
-        float* yf = static_cast<float*>(down_f32.data());  // scratch: [top_k][hidden], row 0
+        float* yf = static_cast<float*>(attn_f32.data());
         row_to_f32(y.data, hidden, yf, hidden);
         if (vp.start) {
             st.blocks.push_back(st.cur);
@@ -922,8 +951,8 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         ra.hidden  = hidden;
         ra.mix = ffn_mix(p, ctl);
         if (!ctl) {
-            ra.mix.out = static_cast<__nv_bfloat16*>(ffn_bf16.data());
-            ra.mix.f32 = static_cast<float*>(ffn_f32.data());
+            ra.mix.out_q = moe_input_q8();
+            ra.mix.f32   = static_cast<float*>(ffn_f32.data());
         }
         kern::residual(ra, stream);
         static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
@@ -954,11 +983,13 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         const float* dn[1]  = { p.ffn_down };
         const float* gn[1]  = { p.ffn_gain };
         const float* fk[1]  = { p.ffn_forget };
-        control(1, xf, msg, nm, dn, gn, fk, static_cast<__nv_bfloat16*>(ffn_bf16.data()),
-                static_cast<float*>(ffn_f32.data()));
+        control(1, xf, msg, nm, dn, gn, fk, nullptr, static_cast<float*>(ffn_f32.data()),
+                moe_input_q8());
     }
 
-    // 11. Router, route, experts.
+    // 11. Router, route, experts: the donor's fused decode path. The route kernel also groups the
+    // pairs by expert; both products read the experts through device tables, so nothing in the
+    // step depends on the host and the whole decode step is graph-capturable.
     float* ff  = static_cast<float*>(ffn_f32.data());
     auto* rid  = static_cast<std::int32_t*>(route_scratch.data());
     float* rw  = reinterpret_cast<float*>(rid + top_k);
@@ -971,71 +1002,43 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         rt.router = p.router; rt.bias = p.router_bias;
         rt.experts = experts; rt.top_k = top_k; rt.scale = config.moe.router_scale;
         rt.logits = rl; rt.ids = rid; rt.weights = rw; rt.pair_scale = ps;
+        rt.sorted = {const_cast<std::int32_t*>(moe_routes.bounds),
+                     const_cast<std::int32_t*>(moe_routes.sorted),
+                     const_cast<std::int32_t*>(moe_routes.active),
+                     const_cast<std::int32_t*>(moe_routes.active_count),
+                     const_cast<std::int32_t*>(moe_routes.tile_count),
+                     const_cast<std::int32_t*>(moe_routes.tiles), moe_routes.tile_capacity};
         kern::route(rt, stream);
     }
-    // Routing stays device-side (graph mode): expert weight planes are fetched through the
-    // per-visit pointer slots. No DtoH, no stream sync inside the step.
-    void** pslot = static_cast<void**>(route_ptr_slot.data());
-    kern::route_ptrs(rid, static_cast<const void* const*>(p.expert_ptrs), pslot, top_k, stream);
-    // The donor block reader has no device-side slot indirection (the plane kernels fetch the
-    // weight pointers themselves), so a block expert Mat must carry the REAL qdata. Copy the
-    // routed ids to host and index the host expert-pointer table. The plane path keeps the
-    // zero-copy slot form; this sync only fires on block-format artifacts (PPL diagnostics).
-    std::int32_t ids_host[16];
-    if (p.expert_gate[0].is_block) {
-        // Host-side qdata resolution needs a DtoH sync, which is illegal during graph capture —
-        // and baked host pointers would replay stale experts anyway. Block-format artifacts run
-        // eager until the donor reader gains device-side slot indirection (M6).
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        cudaStreamGetCaptureInfo(stream, &cap, nullptr);
-        if (cap == cudaStreamCaptureStatusNone) {
-            // Async on the compute stream: the route kernel above ran on `stream` (non-blocking), which
-            // a legacy-default-stream cudaMemcpy does not order against (stale ids were read).
-            cudaMemcpyAsync(ids_host, rid, sizeof(std::int32_t) * top_k, cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-        }
-    }
-    static const bool moe_debug = std::getenv("INK2_EXEC_DEBUG") != nullptr;
-    if (moe_debug) { printf("moe routed top_k=%d\n", top_k); fflush(stdout); }
     {
-        const Tensor xin = vbf16(ffn_bf16.data(), {hidden, 1});
-        float* gu = static_cast<float*>(gu_f32.data());
-        const bool blk_experts = p.expert_gate[0].is_block;
-        for (int t = 0; t < top_k; ++t) {
-            if (moe_debug) { printf("moe gate t=%d\n", t); fflush(stdout); }
-            const std::size_t base = blk_experts ? std::size_t(ids_host[t]) * 9 : std::size_t(t) * 9;
-            const void* const* etab = blk_experts
-                ? (const void* const*)p.expert_ptrs_host : (const void* const*)pslot;
-            Tensor yg = arena.alloc(DType::BF16, {width, 1});
-            linear(with_slot(p.expert_gate[0], etab + base), xin, yg, arena);
-            row_to_f32(yg.data, width, gu + std::size_t(t) * 2 * width, 2 * width);
-            Tensor yu = arena.alloc(DType::BF16, {width, 1});
-            linear(with_slot(p.expert_up[0], etab + base + 3), xin, yu, arena);
-            row_to_f32(yu.data, width, gu + std::size_t(t) * 2 * width + width, 2 * width);
-        }
+        float* gu   = static_cast<float*>(gu_f32.data());
+        auto* fixed = static_cast<unsigned long long*>(moe_fixed.data());
+        const int active = std::min(top_k, experts);
+        cudaMemsetAsync(fixed, 0, moe_fixed.size(), stream);
+        ops::gguf::MoeOutput rows;
+        rows.f32 = gu;
+        ops::gguf::moe_vector_product(
+            p.gate_up_type,
+            {p.gate_up_tab, p.gate_up_row_bytes, 2 * width, hidden, p.gate_up_aligned16},
+            moe_routes, active, top_k, top_k, moe_act_in.data(), 1, rows, 1, stream);
         kern::situ_rows(gu, 2 * width, top_k, width, ps, config.moe.situ_beta,
                         config.moe.situ_linear_beta,
                         static_cast<__nv_bfloat16*>(mid_bf16.data()), stream);
-        for (int t = 0; t < top_k; ++t) {
-            const Tensor xm = vbf16(static_cast<__nv_bfloat16*>(mid_bf16.data()) +
-                                    std::size_t(t) * width, {width, 1});
-            Tensor yd = arena.alloc(DType::BF16, {hidden, 1});
-            const std::size_t base = blk_experts ? std::size_t(ids_host[t]) * 9 : std::size_t(t) * 9;
-            const void* const* etab = blk_experts
-                ? (const void* const*)p.expert_ptrs_host : (const void* const*)pslot;
-            linear(with_slot(p.expert_down[0], etab + base + 6), xm, yd, arena);
-            row_to_f32(yd.data, hidden,
-                       static_cast<float*>(down_f32.data()) + std::size_t(t) * hidden, hidden);
-        }
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(mid_bf16.data()),
+                                              width, top_k, nullptr, moe_act_mid.data(), stream);
+        ops::gguf::MoeOutput sum;
+        sum.weighted = fixed;
+        sum.weights  = rw;
+        ops::gguf::moe_vector_product(
+            p.down_type, {p.down_tab, p.down_row_bytes, hidden, width, p.down_aligned16},
+            moe_routes, active, 1, top_k, moe_act_mid.data(), top_k, sum, 1, stream);
     }
 
     // 12. Residual with the MoE output and the next visit's mix (or the output mix).
     {
         kern::ResidualArgs ra;
         ra.rows        = rows;
-        ra.moe_rows    = static_cast<float*>(down_f32.data());
-        ra.moe_weights = rw;
-        ra.top_k       = top_k;
+        ra.fixed       = static_cast<const unsigned long long*>(moe_fixed.data());
         ra.conv        = p.ffn_conv;
         ra.history     = site(session, pi, 3);
         ra.keep        = true;
@@ -1057,24 +1060,8 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         kern::residual(ra, stream);
         static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
         if (stage_on) {
-            // MoE weighted sum pre-conv (reference conv#rows seam) + updated cur.
-            std::vector<float> rwv(top_k), rows_h(std::size_t(top_k) * hidden), moe(hidden, 0.f),
-                h(hidden);
-            cudaMemcpy(rwv.data(), ra.moe_weights, std::size_t(top_k) * sizeof(float),
-                       cudaMemcpyDeviceToHost);
-            cudaMemcpy(rows_h.data(), ra.moe_rows, rows_h.size() * sizeof(float),
-                       cudaMemcpyDeviceToHost);
-            auto rms_of = [](const float* p_, std::size_t n) {
-                double s = 0.0;
-                for (std::size_t i = 0; i < n; ++i) s += double(p_[i]) * double(p_[i]);
-                return std::sqrt(s / double(n));
-            };
-            for (int t = 0; t < top_k; ++t)
-                for (std::size_t i = 0; i < hidden; ++i)
-                    moe[i] += rwv[t] * rows_h[std::size_t(t) * hidden + i];
-            cudaMemcpy(h.data(), ra.cur, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            printf("[stage] L%02d moe_sum_pre_conv=%.4f cur=%.4f\n", vp.layer,
-                   rms_of(moe.data(), hidden), rms_of(h.data(), hidden));
+            std::vector<float> rwv(top_k);
+            cudaMemcpy(rwv.data(), rw, std::size_t(top_k) * sizeof(float), cudaMemcpyDeviceToHost);
             if (vp.pass == 0 || vp.layer >= 6) {  // routing parity dump (one line per MoE visit)
                 std::vector<std::int32_t> ridv(top_k);
                 std::vector<float> rlv(experts), blv(experts);
@@ -1131,6 +1118,7 @@ void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t p
     // Token and position landed in the fixed stage buffer; the step reads them device-side, so
     // one captured graph serves every step (values are never baked into kernel arguments).
     ++im.step_calls;
+    if (im.graph_ready && im.graph_session != session.id()) { im.graph_ready = false; }
     if (im.graph_ready) {
         im.graph_exec.launch(im.stream);
         session.advance(1);
@@ -1185,16 +1173,17 @@ void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t p
     }
     };
 
-    // Capture on the second call (the first warms allocator, routes, and scratch); capture does
-    // not execute, so this step still runs through body() directly.
-    if (im.graphs_enabled && im.step_calls == 2) {
+    // Capture from the second call on (the first warms allocator, routes, and scratch); capture
+    // does not execute, so the replay below runs this step.
+    if (im.graphs_enabled && im.step_calls >= 2) {
         {
             DecodeGraphCapture capture(im.stream);
             body();
             im.graph_def = capture.finish();
         }
         im.graph_exec.instantiate(im.graph_def);
-        im.graph_ready = true;
+        im.graph_ready   = true;
+        im.graph_session = session.id();
         // Capture only records; the replay executes this step, so body() must not run again
         // (a second pass would re-consume the per-step residual state pool).
         im.graph_exec.launch(im.stream);
