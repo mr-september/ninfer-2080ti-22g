@@ -18,6 +18,7 @@ from .qwen3_5 import build_model as build_qwen3_5
 from .qwen4_exp import build_model as build_qwen4_exp
 from .recipe import Recipe
 from .sources.gguf import GGUFSource
+from .sources.inkling2_pack import Inkling2Pack
 from .sources.safetensors import SafetensorsSource
 
 
@@ -159,14 +160,19 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
-        if args.model.suffix == ".gguf":
-            if args.resources is None:
+        config = args.model / "config.json"
+        pack = config.is_file() and json.loads(config.read_text()).get("model_type") == "inkling2_loop"
+        if args.model.suffix == ".gguf" or pack:
+            resources = args.resources or (args.model if pack else None)
+            if resources is None:
                 raise ValueError("a .gguf model requires --resources")
             if args.proposal:
-                raise ValueError("the GGUF path has no indexed proposal head")
-            base = stack.enter_context(GGUFSource(args.model))
+                raise ValueError("the Inkling-2 path has no indexed proposal head")
+            base = stack.enter_context(
+                Inkling2Pack(args.model) if pack else GGUFSource(args.model)
+            )
             model = build_inkling2(
-                base, resource_dir=args.resources, resource_overrides=overrides
+                base, resource_dir=resources, resource_overrides=overrides
             )
             sources = {}
             recipe = Recipe(model)
