@@ -1,18 +1,19 @@
 # M4 — Gating and Serving
 
-Goal: the ported engine must (a) match the oracle greedy tokens (M3 gate carried into the serve path), (b) beat the M1 baselines under the memory budget, and (c) leave a decided int8-KV position.
+The goal, targets and gates are owned by [the roadmap](../../docs/plans/inkling2-port-roadmap.md) (beat the donor on speed, size and quality). This file keeps the M4 working record, the memory policy and the measurements; the M5 plan is `backend-port.md`.
 
 ## Baselines (from M1, same card, same prompt style)
 | System | Decode t/s | VRAM |
 |---|---|---|
 | llama.cpp IQ4_NL | 38.7 | ~22 GB |
 | Strata (fp16 KV) | — | quality gates 92.35/96.68/100% same-word; KL 0.072/0.011/0.000 |
-| Target | ≥ ~39 | see Memory policy below |
+| Lean floor (M4) | ≥ ~39 | passed 11-28 at 42.4 |
+| Donor (ninfer-all) | 69.6 raw / 85.0 DSpark (Larry, 12-03) | the target to beat |
 
-Oracle (ninfer-all donor server, port 8191) is the correctness reference, not a speed reference (it carries DSpark + full quantized-KV machinery this lean port defers).
+Oracle (ninfer-all donor server, port 8191) is the correctness reference and, for M5, the speed and quality baseline (it carries DSpark and quantized-KV machinery that arrives in M5 step 3).
 
-## Sequence
-1. **Token parity** (carries M3 closure): probe greedy ids == `port/m0/parity/reference_baseline.json` continuation ids on the 20-prompt set; bit-instability rule from M2 applies (differences only where the reference baseline itself is tie-fragile).
+## Sequence (M4 original; items 1 and 3 are superseded by the roadmap's gates)
+1. **Token parity**: reported against `port/m0/parity/reference_baseline.json` on the 20-prompt set, not used alone as a gate (greedy prefixes are chaos-dominated beyond short lengths). The M3 closure it carried was void until the 11-29 fixes.
 2. **Serve integration**: engine-level load.cpp (Reader→Binder→materialize→resolve_weights, mirroring qwen3_5/load.cpp), registry entry, Startup memory plan, Program/graph path if the direct-launch decode misses the gate.
 3. **Speed gate**: 64-token greedy decode, warm, on the compute card (CUDA_VISIBLE_DEVICES=00000000:04:00.0). Measure t/s and nvidia-smi peak. Compare vs 38.7 / target ~39.
 4. **int8-KV decision**: measure FP16-KV fit at the 80K ctx budget first. If the model fits the 22 GB card with headroom under the Memory policy, int8-KV stays deferred (lean mandate); if not, implement via the vendored KvPlaneView quantized codings (already in kernels).
@@ -31,7 +32,9 @@ justify components; the PPL/behavior gates already in this plan are the qualific
 
 ### Artifact pass (after the engine line is clean/integrated) — two options
 
-Soft size basis: the Q4_K_M artifact we work against (GGUF 16.56 GiB / ninfer artifact 17.27 GiB);
+The roadmap sequences this as step 2 from the official pack (option 2 below); whether option 1 (bf16 Unbound, uncensored lineage) stays a candidate depends on the roadmap's open decision on which model is the product.
+
+Soft size basis: the Q4_K_M GGUF (16.56 GiB) and our requantized v3 artifact (15.74 GB); the donor's ninfer artifact (18.55 GB) includes vision and DSpark objects and is not a basis for ours.
 ~15 GB with no extra degradation is a commendable outcome. No vendor supplies NVFP4/MXFP8 for the
 Unbound lineage (it is community-abliterated) and sm_75 has no FP4/FP8 tensor cores — the earlier
 "vendor NVFP4" suggestion was wrong and is withdrawn.
@@ -84,7 +87,8 @@ Unbound lineage (it is community-abliterated) and sm_75 has no FP4/FP8 tensor co
   kernels), q5 ×168 (9.8 us), q8 attn/up ×126 (14.6 us), lm-head q6 0.82 ms/step.
   `cudaMemcpyAsync` 2.5 ms/step (route-ids DtoH + token upload).
   ⇒ **CUDA graphs is the gate lever** (planned escape hatch, step 2): removes ~35 ms of
-  the 44; ceiling after graphs ≈ GPU-busy 9 ms ≈ ~110 t/s. Reaching 130+ then needs the
+  the 44; ceiling after graphs ≈ GPU-busy 9 ms ≈ ~110 t/s [RETRACTED 11-30: the 9 ms came from an
+  eager trace that hid replayed kernels; post-graph busy time is 23.5 ms, see below]. Reaching 130+ then needs the
   kernel-efficiency pass (bf16_rows fan-in, q5/q8 SIMT → tuned sm_75 tiles), which also
   covers the 130+ target's port-tuned-kernel mandate.
 

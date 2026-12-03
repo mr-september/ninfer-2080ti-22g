@@ -1,7 +1,8 @@
 # M5 — Engine backend port (vec/fused readers) — started 2026-11-30
 
-Goal: close the decode-speed gap (42.4 → ~65 t/s class) by running the donor's
-kernel *readers*, then land the NVFP4-pack artifact on the same plumbing.
+Goal (owned by the roadmap, `docs/plans/inkling2-port-roadmap.md`): close the decode-speed
+gap (GPU-busy 23.49 → the donor's 14.16 ms/token) by running the donor's kernel *readers*,
+then land the NVFP4-pack artifact on the same plumbing.
 Evidence basis: `.agent-tmp/census/` node-traced censuses (see plan.md
 "2026-11-30 speed diagnosis — CLOSED"): busy/token ours 23.49 ms vs donor
 14.16 ms; gap = GEMV/MoE −8.3, elementwise fusion −1.8, attention −0.9;
@@ -32,9 +33,13 @@ converter/loader change.
    artifact from the existing Q4_K_M GGUF lineage (blocks copied verbatim,
    matching what the donor oracle loads), re-point executor dispatch at
    `ninfer_inkling2_ggml`, keep everything else fixed.
-   Acceptance: 384 stage fingerprints unchanged; corpus PPL reproduces exactly
-   (same weights, new reader); token-parity battery 189/192 preserved; speed
-   re-census → expect ~14-16 ms/token busy ceiling-class.
+   Acceptance (roadmap, "Step 1"): this step changes numerics (the donor path quantizes
+   activations to q8_1; the port passed BF16 rows), so fingerprints and perplexity are
+   compared to the DONOR, not to the pre-change port: corpus PPL per window against
+   `ppl_donor_reference_20261128.json` (the requantization term vanishes; a residual is an
+   engine defect), routing/stage set re-baselined to the donor, greedy battery reported,
+   speed re-census (GPU-busy ms/token vs 14.16; expectation ~14-16 ms, basis: the census
+   gap decomposition above).
 2. **NVFP4-pack artifact second**: official `thinkingmachines/Inkling-2-Mini`
    (downloading, background) → converter writes NVFP4 expert blocks verbatim +
    MXFP8→int8 (measured coin-flip) + backbone requant to rule ladder + rank-1
@@ -89,6 +94,12 @@ Donor chain (file:line from E:\ninfer-all\repo\src):
 - [ ] Architecture gating check: sm70-named launchers on sm_75 (donor census
       proves these exact kernels run on our card — confirm build flags cover
       sm_75 in our tree).
+- [ ] Remove the donor-name tolerance added in `62f4aa38` once the port-named artifact
+      loads without it: `Binder::use` fallback to the sole/empty `Use` (`src/artifact/binder.cpp`),
+      the `A16Only` default for a missing policy (`src/models/common/bindings.cpp`), and
+      the donor-name branches in `load/text.cpp`. They sit in shared validation code, so
+      Qwen artifacts also lose the missing-Use error; `Bindings::slice` stays only if the
+      port-named artifact still uses fused expert banks.
 - [ ] Battery + census re-run; update plan.md ledger.
 
 ## Build recipe (verified 2026-12-01, supersedes all earlier variants)
@@ -108,9 +119,10 @@ ninja invocation exit with `FAILED: build.ninja` having built nothing — just r
   (19,526,019,168 B safetensors + `mtp.safetensors` 636 MB + `hf_quant_config.json`
   with parameter_groups + 48 `.scale` sidecars over 1,244 tensors). DSpark drafter
   head is inside this pack (mtp) — serves step 3 too.
-- DISK: E: free after download = 9.0 GB. Output of step 2 (~13.4 GB) requires
-  retiring `out/inkling2/inkling_2_mini_v3.ninfer` (18.5 GB, rebuildable from
-  GGUF) or another artifact first. Sequence step-2 conversion accordingly.
+- DISK: E: free was 9.0 GB after the download. v1 and v2 requantized artifacts were
+  deleted 12-03 (E: free 34 GB); `out/inkling2/inkling_2_mini_v3.ninfer` (15.74 GB, not the
+  donor artifact's 18.5) stays until step 1 passes. The step-1 `gguf_blocks` artifact
+  (18.04 GB) lives in `E:\ninfer-all\models`.
 - Dispatch map: delegated to subagent sa-0-b21f79e0 (donor `ops::gguf` chain),
   lands into the checklist below.
 

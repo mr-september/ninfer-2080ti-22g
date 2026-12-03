@@ -1,6 +1,6 @@
 # M3 — artifact binding semantics (resolved 2026-11-25)
 
-Source: `tools/convert/recipe.py` L534–565 + live artifact `inkling_2_mini.ninfer`.
+Source: `tools/convert/recipe.py` L534–565 + the M1 artifacts measured at the time (`inkling_2_mini.ninfer` and `_v2`, deleted 12-03; the current requantized artifact is `inkling_2_mini_v3.ninfer`).
 
 - `bindings[name]` = `{"object": id}` OR `{"parts": [{"object", "range":[first,last)} …]}` — flat element ranges into coalesced objects, logical reshape by the caller. `artifact::Binder::parameter(name, Shape, {input})` resolves either form: the load layer passes only NAME + LOGICAL SHAPE; per-expert and qkv-gate row-ranges are the binder's job. No custom view code needed.
 - `uses` input names (load `b.parameter` demand list must match): per-layer `mixer_input`, `attention/gated_output`, `controller_input`, `controller_state`, `ffn_input`, `moe/experts/E/product`; top-level `output_head ← text/final_hidden`. All recorded `A16Only`.
