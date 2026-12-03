@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from .logical import LogicalSource
+from .logical import EncodedRows, LogicalSource
 
 _MAGIC = b"GGUF"
 
@@ -29,6 +29,14 @@ _GGUF_TYPES = {
     8: ("Q8_0", 32, 34),
     12: ("Q4_K", 256, 144),
     14: ("Q6_K", 256, 210),
+}
+
+# Block types the engine executes directly (GgufBlocks); maps to artifact QType names.
+_ENCODED_FORMATS = {
+    6: "gguf_q5_0",
+    8: "gguf_q8_0",
+    12: "gguf_q4_k",
+    14: "gguf_q6_k",
 }
 
 
@@ -232,7 +240,26 @@ class GGUFSource:
             values = decode_block(type_id, raw)
             return values[begin - low_block * per_block : end - low_block * per_block]
 
-        return LogicalSource(shape, label, read)
+        encoded_format = _ENCODED_FORMATS.get(type_id)
+        encoded = None
+        if (
+            encoded_format is not None
+            and len(shape) in (2, 3)
+            and shape[-1] % per_block == 0
+        ):
+            row_bytes = shape[-1] // per_block * block_bytes
+
+            def encoded(row_begin: int, row_end: int) -> EncodedRows:
+                count = row_end - row_begin
+                self._file.seek(self._data_start + offset + row_begin * row_bytes)
+                raw = torch.frombuffer(
+                    bytearray(self._file.read(count * row_bytes)), dtype=torch.uint8
+                ).reshape(count, row_bytes)
+                return EncodedRows(
+                    encoded_format, raw, torch.empty(0, dtype=torch.uint8), None
+                )
+
+        return LogicalSource(shape, label, read, encoded, encoded_format=encoded_format)
 
     def close(self) -> None:
         self._file.close()

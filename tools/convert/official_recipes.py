@@ -297,10 +297,60 @@ def inkling_2_mini(model, recipe, sources):
                 _assign(recipe, name, Q8)
 
 
+def inkling_2_mini_gguf_blocks(model, recipe, sources):
+    """Inkling-2-Mini Unbound GGUF → donor GGML blocks preserved verbatim.
+
+    Projections stored as engine-executable block types (Q4_K/Q5_0/Q6_K/Q8_0)
+    are copied byte-for-byte into the artifact (import_encoded; no
+    dequant/requant round trip), so the engine dequantizes exactly what the
+    donor shipped. The token embedding stays Q8 groupwise because
+    ops::embedding gathers only from BF16/Q6_G64/Q8_G32 tables; the output
+    head is verbatim when block-encoded and Q6 otherwise. Non-block tensors
+    follow the inkling_2_mini requantization tiers.
+    """
+    if model.config.get("model_type") != "inkling2_loop_text":
+        raise ValueError(
+            "inkling_2_mini_gguf_blocks requires inkling2_loop_text mathematics"
+        )
+    recipe.provenance.update(
+        mapping="inkling2_loop_v1",
+        destination="donor_ggml_blocks_verbatim",
+        gate_up_rows="gate_then_up_per_expert",
+    )
+    _assign(recipe, "text/token_embedding", Q8)
+    head = model.parameters["text/output_head"].source
+    if head.encoded_format is not None and head.read_encoded is not None:
+        recipe.assign("text/output_head", format=head.encoded_format, method=import_encoded)
+    else:
+        _assign(recipe, "text/output_head", Q6)
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or parameter.direct_format != "bf16":
+            continue
+        if not name.startswith("text/layers/"):
+            continue
+        source = parameter.source
+        if source.encoded_format is not None and source.read_encoded is not None:
+            recipe.assign(name, format=source.encoded_format, method=import_encoded)
+        elif "/moe/experts/" in name:
+            _assign(recipe, name, Q4 if name.endswith(("/gate", "/up")) else Q5)
+        elif "/attention/" in name:
+            role = name.split("/attention/", 1)[1]
+            if role in (
+                "query",
+                "key",
+                "value",
+                "gate",
+                "output",
+                "relative_projection",
+            ):
+                _assign(recipe, name, Q8)
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,
     "qwen3_8_flash_next": qwen3_8_flash_next,
     "inkling_2_mini": inkling_2_mini,
+    "inkling_2_mini_gguf_blocks": inkling_2_mini_gguf_blocks,
 }

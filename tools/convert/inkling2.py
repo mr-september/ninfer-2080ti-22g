@@ -279,11 +279,19 @@ class _Builder:
         )
         gate_up = self.store.tensor(f"blk.{block}.ffn_gate_up_exps.weight")
         gate_up_rows = LogicalSource(
-            (experts * 2 * intermediate, h), gate_up.label, gate_up.read_values
+            (experts * 2 * intermediate, h),
+            gate_up.label,
+            gate_up.read_values,
+            gate_up.read_encoded,
+            encoded_format=gate_up.encoded_format,
         )
         down = self.store.tensor(f"blk.{block}.ffn_down_exps.weight")
         down_rows = LogicalSource(
-            (experts * h, intermediate), down.label, down.read_values
+            (experts * h, intermediate),
+            down.label,
+            down.read_values,
+            down.read_encoded,
+            encoded_format=down.encoded_format,
         )
         gate_up_names, down_names = [], []
         for expert in range(experts):
