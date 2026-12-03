@@ -113,6 +113,9 @@ struct LPlan {
     ops::gguf::GgmlType gate_up_type{}, down_type{};
     std::int64_t gate_up_row_bytes = 0, down_row_bytes = 0;
     bool gate_up_aligned16 = true, down_aligned16 = true;
+    // Per-expert FP32 scales of NVFP4 banks (value = block decode * scale[e]); null for banks
+    // stored with their scale in the blocks (build_experts checks this against the bank type).
+    const float *gate_up_scale = nullptr, *down_scale = nullptr;
     int query_rows = 0;
 };
 
@@ -468,7 +471,8 @@ struct Executor::Impl {
 
     // The layer's routed experts for the fused decode path: every expert's gate rows are followed
     // by its up rows in one block run, so a single table entry per expert addresses both.
-    void build_experts(LPlan& p, const std::string& ep) {
+    void build_experts(LPlan& p, const std::string& mp) {
+        const std::string ep = mp + "experts/";
         const std::size_t n = config.moe.num_experts;
         std::vector<const void*> gate_up(n), down(n);
         const auto row_bytes = [](const Weight& w) {
@@ -512,6 +516,19 @@ struct Executor::Impl {
         }
         p.gate_up_tab = static_cast<const void* const*>(expert_tables[expert_tables.size() - 2].data());
         p.down_tab    = static_cast<const void* const*>(expert_tables.back().data());
+
+        // NVFP4 banks decode to block values in units of amax/2688, which the artifact stores per
+        // expert beside the blocks; no other bank type has such a scale. Per layer, both
+        // directions of that rule are enforced here rather than defaulting a missing scale to 1.
+        const bool nvfp4 = p.gate_up_type == ops::gguf::GgmlType::NVFP4;
+        if (nvfp4 != (p.down_type == ops::gguf::GgmlType::NVFP4)) {
+            throw std::invalid_argument("inkling2: " + mp + ": gate_up and down must both be NVFP4 or neither");
+        }
+        p.gate_up_scale = f32_opt(mp + "gate_up_scale");
+        p.down_scale    = f32_opt(mp + "down_scale");
+        if (nvfp4 != (p.gate_up_scale != nullptr) || nvfp4 != (p.down_scale != nullptr)) {
+            throw std::invalid_argument("inkling2: " + mp + ": per-expert scales must be present exactly for NVFP4 banks");
+        }
     }
 
     void build_plans() {
@@ -569,7 +586,7 @@ struct Executor::Impl {
                 p.ffn_gain   = f32(cp + "ffn_gain");
                 p.ffn_forget = f32(cp + "ffn_forget");
             }
-            build_experts(p, lp + "/moe/experts/");
+            build_experts(p, lp + "/moe/");
 
             // The artifact ships residual_query pre-tiled to [3][hidden] for full
             // layers with three DISTINCT rows (measured 2026-11-25, weight/000170);
@@ -1002,6 +1019,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
         rt.router = p.router; rt.bias = p.router_bias;
         rt.experts = experts; rt.top_k = top_k; rt.scale = config.moe.router_scale;
         rt.logits = rl; rt.ids = rid; rt.weights = rw; rt.pair_scale = ps;
+        rt.gate_up_scale = p.gate_up_scale; rt.down_scale = p.down_scale;
         rt.sorted = {const_cast<std::int32_t*>(moe_routes.bounds),
                      const_cast<std::int32_t*>(moe_routes.sorted),
                      const_cast<std::int32_t*>(moe_routes.active),
