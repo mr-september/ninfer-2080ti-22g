@@ -1,7 +1,7 @@
 // Inkling-2 decode executor: the 48-visit loop, one token at a time.
 //
 // Mirrors the reference executor's visit() call-for-call (port/m3/visit-flow.md is the
-// authoritative transcription); GGUF-side storage plumbing is replaced by engine linear and
+// authoritative transcription); GGUF-side storage plumbing is replaced by
 // per-session planes. Prompt chunks come later; this path is T=1 decode.
 #include "models/inkling2/execution/executor.h"
 
@@ -15,9 +15,8 @@
 #include "core/weight_view.h"
 #include "models/common/bindings.h"
 #include "ninfer/ops/embedding.h"
-#include "ninfer/ops/linear.h"
 #include "ninfer/ops/weight_input.h"
-#include "ops/linear/gguf/gguf_linear.h"  // graft: vendored donor GGUF reader backend (M5)
+#include "ops/linear/gguf/gguf_linear.h"  // graft: vendored donor GGUF reader backend
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -57,46 +56,41 @@ constexpr int kSplitsSliding = 16;  // a sliding visit's key splits (donor decod
     return p;
 }
 
-// One prepared matrix: engine linear admission (the binder's recorded policy) for the port's
-// row-split formats, or — for GGUF block-format parents (M5) — a donor-shaped Weight read
-// through the vendored ggml reader backend. Fill recipe mirrors the donor's
-// calibration/device_calibration.cu (block geometry from gguf_block_shape).
+// One prepared matrix: a donor-shaped Weight over a GGUF block-format parent, read through the
+// vendored ggml vector kernels. Fill recipe mirrors the donor's calibration/device_calibration.cu
+// (block geometry from gguf_block_shape).
 struct Mat {
-    ops::SingleProjectionWeight w;
-    Weight block{};             // valid iff is_block
-    bool   is_block = false;
+    Weight block{};
 
     Mat() = default;
     explicit Mat(const ops::WeightInput& input) {
         const auto& wv = input.weight;
-        if (wv.parts.size() == 1 &&
-            wv.parts[0].parent->geometry.layout == QuantLayout::GgufBlocks) {
-            const auto& g   = wv.parts[0].parent->geometry;
-            const auto  blk = gguf_block_shape(g.format);
-            is_block              = true;
-            block.device          = wv.parts[0].parent->device;
-            block.qtype           = g.format;
-            block.shape[0]        = static_cast<std::int32_t>(wv.shape[0]);
-            block.shape[1]        = static_cast<std::int32_t>(wv.shape[1]);
-            block.padded_shape[0] = block.shape[0];
-            block.padded_shape[1] = block.shape[1];
-            block.ndim            = 2;
-            // Part ranges are logical element spans; block bytes scale linearly with whole
-            // blocks, so the device byte offset is (elements / block.elements) * block.bytes.
-            // Row-aligned expert slices (1152 rows = 72 q4_k blocks) are exact.
-            if (wv.parts[0].begin % blk.elements || wv.parts[0].end % blk.elements) {
-                throw std::invalid_argument("GgufBlocks part is not block-aligned");
-            }
-            block.qdata = wv.parts[0].parent->data +
-                          (wv.parts[0].begin / blk.elements) * std::uint64_t(blk.bytes);
-            block.n               = block.shape[0];
-            block.k               = block.shape[1];
-            block.group           = static_cast<std::int32_t>(blk.elements);
-            block.layout          = QuantLayout::GgufBlocks;
-            block.scale_dtype     = DType::FP16;
-            return;
+        if (wv.parts.size() != 1 ||
+            wv.parts[0].parent->geometry.layout != QuantLayout::GgufBlocks) {
+            throw std::invalid_argument("inkling2: a matrix must be one GGUF block weight");
         }
-        w = ops::prepare_linear_weight(input);
+        const auto& g   = wv.parts[0].parent->geometry;
+        const auto  blk = gguf_block_shape(g.format);
+        block.device          = wv.parts[0].parent->device;
+        block.qtype           = g.format;
+        block.shape[0]        = static_cast<std::int32_t>(wv.shape[0]);
+        block.shape[1]        = static_cast<std::int32_t>(wv.shape[1]);
+        block.padded_shape[0] = block.shape[0];
+        block.padded_shape[1] = block.shape[1];
+        block.ndim            = 2;
+        // Part ranges are logical element spans; block bytes scale linearly with whole
+        // blocks, so the device byte offset is (elements / block.elements) * block.bytes.
+        // Row-aligned expert slices (1152 rows = 72 q4_k blocks) are exact.
+        if (wv.parts[0].begin % blk.elements || wv.parts[0].end % blk.elements) {
+            throw std::invalid_argument("GgufBlocks part is not block-aligned");
+        }
+        block.qdata = wv.parts[0].parent->data +
+                      (wv.parts[0].begin / blk.elements) * std::uint64_t(blk.bytes);
+        block.n               = block.shape[0];
+        block.k               = block.shape[1];
+        block.group           = static_cast<std::int32_t>(blk.elements);
+        block.layout          = QuantLayout::GgufBlocks;
+        block.scale_dtype     = DType::FP16;
     }
 };
 
@@ -295,12 +289,6 @@ struct Executor::Impl {
     int  step_calls     = 0;
     std::vector<DeviceBuffer> expert_tables;  // owned; LPlan::gate_up_tab / down_tab view them
 
-    // M5: GGUF block Mats read through the vendored donor backend. gguf_shapes holds the distinct
-    // (qtype, k) of every block product (the workspace formula is per-K); gguf_ws is the plan-owned
-    // scratch the donor reader quantizes activations into. Fixed address => CUDA-graph capture-safe.
-    std::vector<ops::detail::GgufShape> gguf_shapes;
-    std::unique_ptr<WorkspaceArena>     gguf_ws;
-
     bool inputs_ready = false;              // reference Session::inputs_ready
 
     struct StateBook {
@@ -415,33 +403,10 @@ struct Executor::Impl {
 
         build_plans();
         embed_table  = native_weight(find("text/token_embedding").view);
-        head_mat     = mat("text/output_head");  // via mat(): its geometry must join gguf_shapes
+        head_mat     = mat("text/output_head");
         f_embed_norm = f32("text/embedding_norm");
         f_final_query = f32("text/final_residual_query");
         f_final_norm  = f32("text/final_norm");
-        // M5: size the donor reader's scratch LAST — over every block product registered by
-        // build_plans() AND by the globals above (embed_table/head_mat join gguf_shapes here).
-        // Every gguf_linear call is a single product carving the arena from its base, so the
-        // arena must cover the WORST single product at any width this path reaches. This
-        // executor is T=1 decode (prompt chunks come later); the 1..8 band covers decode plus
-        // the graph-verify path. When the prompt-chunk path lands, raise the cap accordingly.
-        if (!gguf_shapes.empty()) {
-            const std::int32_t width_cap = 8;
-            std::size_t bytes = 0;
-            for (const auto& s : gguf_shapes) {
-                const ops::detail::GgufShape single[] = {s};
-                bytes = std::max(bytes, ops::detail::gguf_project_workspace_bytes(
-                    std::span<const ops::detail::GgufShape>{single, 1}, 1, width_cap));
-            }
-            gguf_ws = std::make_unique<WorkspaceArena>(bytes);
-            if (std::getenv("INK2_EXEC_DEBUG") != nullptr) {
-                printf("ws bytes=%zu shapes=%zu\n", bytes, gguf_shapes.size());
-                for (const auto& s : gguf_shapes) {
-                    printf("shape qt=%d rows=%d k=%d\n", int(s.qtype), s.rows, s.k);
-                }
-                fflush(stdout);
-            }
-        }
         st.cur = 0;  // the embedding lands in buffer 0 (reference embed)
     }
 
@@ -473,19 +438,7 @@ struct Executor::Impl {
         return static_cast<const float*>(t.data);
     }
 
-    Mat mat(std::string_view name) {
-        Mat m{winput(find(name))};
-        if (m.is_block) {
-            for (auto& s : gguf_shapes) {
-                if (s.qtype == m.block.qtype && s.k == m.block.k) {
-                    s.rows = std::max(s.rows, m.block.n);
-                    return m;
-                }
-            }
-            gguf_shapes.push_back(ops::detail::GgufShape{m.block.qtype, m.block.n, m.block.k});
-        }
-        return m;
-    }
+    Mat mat(std::string_view name) { return Mat{winput(find(name))}; }
 
     // The layer's routed experts for the fused decode path: every expert's gate rows are followed
     // by its up rows in one block run, so a single table entry per expert addresses both.
@@ -497,9 +450,6 @@ struct Executor::Impl {
             const std::string base = ep + std::to_string(x);
             const Mat g{winput(find(base + "/gate"))}, u{winput(find(base + "/up"))},
                       d{winput(find(base + "/down"))};
-            if (!g.is_block || !u.is_block || !d.is_block) {
-                throw std::invalid_argument("inkling2: routed experts must be GGUF block weights");
-            }
             if (x == 0) {
                 p.gate_up_type      = ops::detail::gguf_type(g.block.qtype);
                 p.down_type         = ops::detail::gguf_type(d.block.qtype);
@@ -624,39 +574,12 @@ struct Executor::Impl {
 
     // out = W x for the q8_1 activation xq (one column), FP32, `rows` rows of the matrix (0: all).
     void project(const Mat& m, const void* xq, float* out, int rows = 0) {
-        if (!m.is_block) { throw std::logic_error("inkling2: projection is not a GGUF block weight"); }
         const int n = rows != 0 ? rows : m.block.n;
         ops::gguf::VectorOutput o;
         o.f32           = out;
         o.column_stride = n;
         ops::gguf::vector_product(ops::detail::gguf_type(m.block.qtype), m.block.qdata,
                                   block_row_bytes(m.block), n, m.block.k, xq, 1, o, stream);
-    }
-
-    [[nodiscard]] Tensor vbf16(void* p, std::initializer_list<std::int32_t> s) const {
-        return Tensor(p, dev, DType::BF16, s);
-    }
-
-    void linear(const Mat& m, const Tensor& x, Tensor& y, MemoryArena& a) {
-        static const bool lin_debug = std::getenv("INK2_EXEC_DEBUG") != nullptr;
-        if (lin_debug) {
-            printf("lin blk=%d qt=%d n=%d k=%d out=[%d,%d] x=%p y=%p qd=%p ws=%p\n",
-                   int(m.is_block), int(m.block.qtype), m.block.n, m.block.k,
-                   y.ne[0], y.ne[1], x.data, y.data, m.block.qdata, gguf_ws.get());
-            fflush(stdout);
-        }
-        if (m.is_block) {
-            // M5: donor ggml reader backend (vec kernels at decode width). Scratch is the
-            // plan-owned, fixed-address workspace — capture-safe inside the decode graph.
-            ops::detail::gguf_linear(x, m.block, y, *gguf_ws, stream);
-            if (lin_debug) {
-                cudaError_t e = cudaStreamSynchronize(stream);
-                printf("lin ret err=%d %s\n", int(e), cudaGetErrorString(e));
-                fflush(stdout);
-            }
-            return;
-        }
-        ops::linear(x, m.w.weight, y, m.w.policy, a, view);
     }
 
     // Convert one bf16 row (k wide) into f32 at out (row distance out_stride).

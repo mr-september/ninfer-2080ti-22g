@@ -2,8 +2,8 @@
 
 // Inkling-2-Mini single-sequence executor (M3 numerical core).
 //
-// Drives the vendored donor kernel API (execution/vendor/models/inkling2/kernels.h) with
-// engine ops::linear for quantized projections and the native artifact store for weights.
+// Drives the vendored donor kernel API (execution/vendor/models/inkling2/kernels.h) with the
+// vendored ggml vector kernels for projections and the native artifact store for weights.
 // Visit flow mirrors the donor executor 1:1 (port/m3/visit-flow.md); the GGUF table and
 // expert-delivery paths are intentionally replaced, not ported.
 //
