@@ -24,12 +24,12 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
     pending.reference = binder.parameter(name, std::move(shape), exact_format);
     for (const auto& input : inputs) {
         const auto& use = binder.use(name, input);
-        // No usable policy annotation (row absent, as donor artifacts record for routers, or
-        // row without the field) => conservative A16 activations; never silently A8.
-        const auto policy = use.activation_policy.value_or(artifact::ActivationPolicy::A16Only);
+        if (!use.activation_policy) {
+            throw artifact::ArtifactError(name + "@" + input + ": missing activation policy");
+        }
         WeightUse result;
         result.input = input;
-        switch (policy) {
+        switch (*use.activation_policy) {
         case artifact::ActivationPolicy::A16Only:
             result.policy = ops::LinearPolicy::A16Only;
             break;
@@ -54,37 +54,6 @@ WeightId Bindings::parameter(std::string name, artifact::Shape shape,
         pending.source_objects.push_back(
             artifact::object_id(binder.reader().directory().object(part.object)));
     }
-    const WeightId id{weights.size()};
-    parameters_.emplace(std::move(name), id);
-    weights.push_back(std::move(pending));
-    return id;
-}
-
-WeightId Bindings::slice(std::string name, artifact::Shape shape, WeightId base,
-                         std::uint64_t row_begin, std::uint64_t row_count) {
-    if (parameters_.contains(name)) {
-        throw artifact::ArtifactError(name + ": duplicate model parameter declaration");
-    }
-    const auto& source = at(base);
-    const auto& src_binding = source.reference.binding;
-    if (src_binding.parts.size() != 1) {
-        throw artifact::ArtifactError(name + ": fused source must be one stored region");
-    }
-    // Rows index the base parameter's row space; a GgufBlocks part range is an element span
-    // (block bytes scale linearly with rows), validated downstream against the object geometry.
-    const auto k     = shape[1];
-    const auto begin = src_binding.parts[0].begin + row_begin * k;
-    const auto end   = begin + row_count * k;
-    if (end > src_binding.parts[0].end) {
-        throw artifact::ArtifactError(name + ": fused slice exceeds its source region");
-    }
-    artifact::Binding binding;
-    binding.elements = end - begin;
-    binding.parts.push_back({src_binding.parts[0].object, begin, end});
-    PendingWeight pending;
-    pending.reference      = binder.binding(name, binding, std::move(shape), {});
-    pending.uses           = source.uses;  // same producer inputs and policy as the fused bank
-    pending.source_objects = source.source_objects;
     const WeightId id{weights.size()};
     parameters_.emplace(std::move(name), id);
     weights.push_back(std::move(pending));

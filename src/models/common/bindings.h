@@ -22,9 +22,6 @@ public:
     [[nodiscard]] WeightId parameter(std::string name, artifact::Shape shape,
                                      std::vector<std::string> inputs   = {},
                                      std::optional<QType> exact_format = {});
-    // Row slice of an already-bound single-region parameter (donor fused MoE banks).
-    [[nodiscard]] WeightId slice(std::string name, artifact::Shape shape, WeightId base,
-                                 std::uint64_t row_begin, std::uint64_t row_count);
     [[nodiscard]] WeightId direct(std::string name, artifact::Shape shape,
                                   QType format = QType::BF16);
 

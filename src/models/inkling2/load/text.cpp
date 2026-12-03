@@ -74,34 +74,8 @@ AttentionLayerWeights bind_layer(Bindings& b, const Config& cfg, std::uint32_t i
     w.moe.router      = matrix("moe/router", {moe.num_experts, h}, ffn);
     w.moe.router_bias = direct(p + "moe/router_bias", {moe.num_experts});
     w.moe.experts.reserve(moe.num_experts);
-    // Donor artifacts store each layer's expert banks fused: moe/gate_up is
-    // [experts x (gate rows + up rows), hidden] and moe/down is [experts x hidden,
-    // intermediate], row-interleaved per expert (the donor's expert_blobs reads one
-    // contiguous per-expert blob). Per-expert logical names bind as row slices of the
-    // fused region; our own converter's per-expert parameters bind directly.
-    const bool fused_moe = b.binder.contains(p + "moe/gate_up");
-    WeightId gate_up{}, down{};
-    if (fused_moe) {
-        gate_up = b.parameter(p + "moe/gate_up",
-                              {std::uint64_t(moe.num_experts) * 2 * moe.intermediate_size, h},
-                              {ffn});
-        down = b.parameter(p + "moe/down",
-                           {std::uint64_t(moe.num_experts) * h, moe.intermediate_size},
-                           {p + "moe/activated"});
-    }
     for (std::uint32_t e = 0; e < moe.num_experts; ++e) {
         const auto ep = p + "moe/experts/" + std::to_string(e) + "/";
-        if (fused_moe) {
-            const auto per = 2 * moe.intermediate_size;  // fused rows per expert
-            w.moe.experts.push_back(
-                {b.slice(ep + "gate", {moe.intermediate_size, h}, gate_up, e * per,
-                         moe.intermediate_size),
-                 b.slice(ep + "up", {moe.intermediate_size, h}, gate_up,
-                         e * per + moe.intermediate_size, moe.intermediate_size),
-                 b.slice(ep + "down", {h, moe.intermediate_size}, down,
-                         std::uint64_t(e) * h, h)});
-            continue;
-        }
         w.moe.experts.push_back(
             {b.parameter(ep + "gate", {moe.intermediate_size, h}, {ffn}),
              b.parameter(ep + "up", {moe.intermediate_size, h}, {ffn}),
@@ -112,24 +86,15 @@ AttentionLayerWeights bind_layer(Bindings& b, const Config& cfg, std::uint32_t i
         const auto rank = std::uint64_t(cfg.loop.controller_rank);
         const auto ctrl = p + "controller/";
         AttentionLayerWeights::Controller out;
-        const auto cm = [&](const std::string& full_name, artifact::Shape shape,
-                            std::string input) {
-            return b.parameter(full_name, shape, {std::move(input)});
+        const auto cm = [&](const std::string& name, artifact::Shape shape, std::string input) {
+            return b.parameter(ctrl + name, shape, {std::move(input)});
         };
         // Measured from the artifact `uses` table (2026-11-25): *_down reads the
         // [message; state] concatenation, which the artifact names controller_input
         // (q_down is {rank, 2h}); gains/forgets carry input controller_state;
         // message_query has NO use entry (direct GEMV on the block input).
-        // Donor artifacts name the controller differently: <layer>/loop/queries is the
-        // fused [4, hidden] message-query block and loop/<stream>/{gain,forget,down}
-        // mirrors controller/{q,k,v,ffn}_{gain,forget,down} (measured on the donor
-        // conversion manifest: fp32, identical shapes; no donor `uses` rows for these).
-        const auto dloop = p + "loop/";
-        const bool donor_loop = b.binder.contains(dloop + "queries");
-        const std::string streams[]  = {"q", "k", "v", "ffn"};
-        const std::string dstreams[] = {"query", "key", "value", "ffn"};
-        out.message_query = donor_loop ? b.direct(dloop + "queries", {4, h}, kDirect)
-                                       : b.direct(ctrl + "message_query", {4, h}, kDirect);
+        out.message_query = b.direct(ctrl + "message_query", {4, h}, kDirect);
+        const std::string streams[] = {"q", "k", "v", "ffn"};
         WeightId AttentionLayerWeights::Controller::*const gains[]  = {&AttentionLayerWeights::Controller::q_gain,
                                                 &AttentionLayerWeights::Controller::k_gain,
                                                 &AttentionLayerWeights::Controller::v_gain,
@@ -143,14 +108,9 @@ AttentionLayerWeights bind_layer(Bindings& b, const Config& cfg, std::uint32_t i
                                                 &AttentionLayerWeights::Controller::v_down,
                                                 &AttentionLayerWeights::Controller::ffn_down};
         for (std::size_t s = 0; s < 4; ++s) {
-            const auto cbase = donor_loop ? dloop : ctrl;
-            const auto pick = [&](const char* suffix) {
-                return cbase + (donor_loop ? dstreams[s] + std::string("/") + suffix
-                                           : streams[s] + "_" + suffix);
-            };
-            out.*gains[s]   = cm(pick("gain"), {h, rank}, p + "controller_state");
-            out.*forgets[s] = cm(pick("forget"), {h, rank}, p + "controller_state");
-            out.*downs[s]   = cm(pick("down"), {rank, 2 * h}, p + "controller_input");
+            out.*gains[s]   = cm(streams[s] + "_gain", {h, rank}, p + "controller_state");
+            out.*forgets[s] = cm(streams[s] + "_forget", {h, rank}, p + "controller_state");
+            out.*downs[s]   = cm(streams[s] + "_down", {rank, 2 * h}, p + "controller_input");
         }
         w.controller = std::move(out);
     }
@@ -164,13 +124,7 @@ TextWeights bind_text(Bindings& b, const Config& cfg) {
     w.token_embedding     = b.parameter("text/token_embedding", {c.vocab_size, h});
     w.embedding_norm      = b.direct("text/embedding_norm", {h}, kDirect);
     w.final_norm          = b.direct("text/final_norm", {h}, kDirect);
-    // Same [hidden] vector, two converter names: the port artifact writes
-    // text/final_residual_query; donor artifacts store it as text/output_mix
-    // (from output_res_query.weight). Accept either so donor artifacts load as-is.
-    w.final_residual_query = b.direct(
-        b.binder.contains("text/final_residual_query") ? "text/final_residual_query"
-                                                       : "text/output_mix",
-        {h}, kDirect);
+    w.final_residual_query = b.direct("text/final_residual_query", {h}, kDirect);
     w.output_head         = b.parameter("text/output_head", {c.vocab_size, h},
                                 {"text/final_hidden"});
     w.layers.reserve(c.num_hidden_layers);
