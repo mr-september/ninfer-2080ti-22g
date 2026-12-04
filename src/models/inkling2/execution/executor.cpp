@@ -14,6 +14,7 @@
 #include "core/tensor.h"
 #include "core/weight_view.h"
 #include "models/common/bindings.h"
+#include "ninfer/ops/argmax.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/linear/gguf/gguf_linear.h"  // graft: vendored donor GGUF reader backend
@@ -348,12 +349,13 @@ struct Executor::Impl {
     const float *f_embed_norm = nullptr, *f_final_query = nullptr, *f_final_norm = nullptr;
 
     DeviceBuffer identity;                  // i32[max(8, max_rows)] 0, 1, 2, ... (bf16_rows_f32 row ids)
-    // The last decode call's logits, rows [kVerifyRows][unpadded] (row stride `unpadded`).
-    DeviceBuffer logits_f32, logits_bf16;
+    // The last decode or verification call's logits, rows [kVerifyRows][unpadded] (row stride
+    // `unpadded`), and its rows' greedy tokens.
+    DeviceBuffer logits_f32, logits_bf16, argmax_rows;
     int splits_full = 1;                    // a full visit's key splits
 
-    // CUDA-graph decode path: a decode call of a session (by its rows) is captured once and replayed
-    // for that session's later calls. Routing and expert
+    // CUDA-graph decode path: a decode step (one row) or a verification (rows, with the greedy tokens)
+    // of a session is captured once and replayed for that session's later calls. Routing and expert
     // selection are device-side, so a call contains no host sync, and its tokens and positions come
     // from the fixed chunk_rows staging. A graph bakes the session's planes, so another session
     // re-captures.
@@ -364,11 +366,15 @@ struct Executor::Impl {
         std::uint64_t session = 0;
         int calls = 0;
     };
-    std::array<Graph, kVerifyRows> graphs;  // by rows 1..kVerifyRows
+    std::array<Graph, 2 * kVerifyRows> graphs;  // decode rows 1..kVerifyRows, then verification rows
     bool graphs_enabled = false;
     std::vector<DeviceBuffer> expert_tables;  // owned; LPlan::gate_up_tab / down_tab view them
 
     bool inputs_ready = false;              // reference Session::inputs_ready
+
+    // The rows of the last verification, not yet committed (0: none), and its session.
+    std::uint32_t verified_rows = 0;
+    std::uint64_t verified_session = 0;
 
     // ---- the workspace of every call: scratch owned for the executor's life, sized for max_rows ----
     DeviceBuffer chunk_backing;             // the arena's storage
@@ -445,6 +451,7 @@ struct Executor::Impl {
 
         logits_f32  = DeviceBuffer(dev, std::size_t(kVerifyRows) * unpadded * 4);
         logits_bf16 = DeviceBuffer(dev, std::size_t(kVerifyRows) * unpadded * 2);
+        argmax_rows = DeviceBuffer(dev, std::size_t(kVerifyRows) * 4);
         // A full visit's decode row splits its keys so that its blocks number about 32 per
         // multiprocessor, at most 512 (the combine's capacity); the kernel uses fewer while the
         // keys are short. A sliding visit's window is short: 16 (donor decode_splits_*). A call of
@@ -455,7 +462,7 @@ struct Executor::Impl {
         }
         // Garbage in any buffer a kernel may read (partial fills, slot rings) leaks nondeterministically
         // into logits; zero the persistent scratch.
-        for (DeviceBuffer* b : {&logits_f32, &logits_bf16}) {
+        for (DeviceBuffer* b : {&logits_f32, &logits_bf16, &argmax_rows}) {
             cudaMemset(b->data(), 0, b->size());
         }
 
@@ -1301,15 +1308,16 @@ struct Executor::Impl {
     void experts_chunk(const LPlan& p, const Call& c, kern::ResidualArgs& ra);
     void head_chunk(const Call& c, int from, std::size_t base_row, bool last_chunk,
                     const LogitSink& sink);
-    void head_rows(const Call& c);
+    void head_rows(const Call& c, bool with_argmax);
     void begin_call(Call& c, int t, bool chunk, int first);
     void stage_rows(std::span<const std::uint32_t> tokens, std::int64_t first);
     void run_call(Session& session, Call& c);
     void run_chunk(Session& session, std::span<const std::uint32_t> tokens, std::int64_t first,
                    std::size_t logits_from, std::size_t base_row, bool last_chunk,
                    const LogitSink& sink);
-    void decode_body(Session& session, int t);
-    void run_rows(Session& session, std::span<const std::uint32_t> tokens, std::int64_t first);
+    void decode_body(Session& session, int t, bool with_argmax);
+    void run_rows(Session& session, std::span<const std::uint32_t> tokens, std::int64_t first,
+                  bool with_argmax);
 };
 
 // ---- visit: the 18 steps, in the reference order ----------------------------------------------
@@ -1725,14 +1733,19 @@ void Executor::Impl::head_chunk(const Call& c, int from, std::size_t base_row, b
     }
 }
 
-// The head of decode rows: the final mix landed in c.ffn_q as q8_1 columns.
+// The head of decode and verification rows: the final mix landed in c.ffn_q as q8_1 columns.
 // Donor semantics: the head is cut to the unpadded vocabulary, padded rows are never scored, so
 // they cannot enter the softmax denominator or win an argmax.
-void Executor::Impl::head_rows(const Call& c) {
+void Executor::Impl::head_rows(const Call& c, bool with_argmax) {
     vector_f32(head_mat, c.ffn_q, c.t, static_cast<float*>(logits_f32.data()), unpadded, 0, unpadded);
     kern::softcap_bf16(static_cast<const float*>(logits_f32.data()),
                        static_cast<__nv_bfloat16*>(logits_bf16.data()),
                        std::int64_t(c.t) * unpadded, softcap, stream);
+    if (with_argmax) {
+        const Tensor logits(logits_bf16.data(), dev, DType::BF16, {unpadded, c.t});
+        Tensor out(argmax_rows.data(), dev, DType::I32, {c.t});
+        ops::argmax(logits, out, unpadded, view);
+    }
 }
 
 // A call's rows and buffers from the workspace (the caller holds the scope).
@@ -1832,23 +1845,24 @@ void Executor::Impl::run_chunk(Session& session, std::span<const std::uint32_t> 
     }
 }
 
-// One call of decode rows over the staged tokens: their logits.
-void Executor::Impl::decode_body(Session& session, int t) {
+// One call of decode or verification rows over the staged tokens: logits rows (and, for a
+// verification, each row's greedy token).
+void Executor::Impl::decode_body(Session& session, int t, bool with_argmax) {
     auto scope = chunk_ws->scope();
     Call c;
     begin_call(c, t, false, 0);
     run_call(session, c);
-    head_rows(c);
+    head_rows(c, with_argmax);
 }
 
-// A graph per row count: captured by the second call of its rows (the first warms the allocator,
-// routes and scratch), replayed after; capture does not execute, so the launch that follows it runs
-// that call.
+// A graph per row count and kind: captured by the second call of its kind (the first warms the
+// allocator, routes and scratch), replayed after; capture does not execute, so the launch that
+// follows it runs that call.
 void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> tokens,
-                              std::int64_t first) {
+                              std::int64_t first, bool with_argmax) {
     const int t = int(tokens.size());
     stage_rows(tokens, first);
-    Graph& graph = graphs[std::size_t(t - 1)];
+    Graph& graph = graphs[std::size_t(t - 1) + (with_argmax ? kVerifyRows : 0)];
     ++graph.calls;
     if (graph.ready && graph.session != session.id()) { graph.ready = false; }
     if (graph.ready) {
@@ -1858,7 +1872,7 @@ void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> t
     if (graphs_enabled && graph.calls >= 2) {
         {
             DecodeGraphCapture capture(stream);
-            decode_body(session, t);
+            decode_body(session, t, with_argmax);
             graph.definition = capture.finish();
         }
         graph.executable.instantiate(graph.definition);
@@ -1867,7 +1881,7 @@ void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> t
         graph.executable.launch(stream);
         return;
     }
-    decode_body(session, t);
+    decode_body(session, t, with_argmax);
 }
 
 // ---- public API ------------------------------------------------------------------------------
@@ -1895,12 +1909,55 @@ void Executor::reset(Session& session) {
         }
     }
     session.length_ = 0;
+    impl->verified_rows = 0;
 }
 
 void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t position) {
+    impl->verified_rows = 0;
     const std::uint32_t tokens[1] = {token};
-    impl->run_rows(session, tokens, position);
+    impl->run_rows(session, tokens, position, false);
     session.advance(1);
+}
+
+void Executor::verify(Session& session, std::span<const std::uint32_t> tokens, std::int64_t start_pos,
+                      std::span<std::int32_t> greedy) {
+    Impl& im            = *impl;
+    const std::size_t n = tokens.size();
+    if (n == 0 || n > std::min<std::size_t>(kVerifyRows, im.max_rows)) {
+        throw std::invalid_argument("inkling2 verify: 1 to kVerifyRows rows (within max_rows)");
+    }
+    if (greedy.size() != n) { throw std::invalid_argument("inkling2 verify: one greedy slot per row"); }
+    if (start_pos != std::int64_t(session.length())) {
+        throw std::invalid_argument("inkling2 verify: start_pos must equal the session length");
+    }
+    if (std::uint64_t(start_pos) + n > im.max_ctx) {
+        throw std::invalid_argument("inkling2 verify: context capacity exceeded");
+    }
+    for (const std::uint32_t token : tokens) {
+        if (token >= std::uint32_t(im.unpadded)) {
+            throw std::invalid_argument("inkling2 verify: a token outside the vocabulary");
+        }
+    }
+    im.run_rows(session, tokens, start_pos, true);
+    cudaMemcpyAsync(greedy.data(), im.argmax_rows.data(), n * 4, cudaMemcpyDeviceToHost, im.stream);
+    cudaStreamSynchronize(im.stream);
+    im.verified_rows    = std::uint32_t(n);
+    im.verified_session = session.id();
+}
+
+void Executor::commit(Session& session, std::size_t accepted_rows) {
+    Impl& im = *impl;
+    if (im.verified_rows == 0 || im.verified_session != session.id()) {
+        throw std::logic_error("inkling2 commit: no verification of this session to commit");
+    }
+    if (accepted_rows < 1 || accepted_rows > im.verified_rows) {
+        throw std::invalid_argument("inkling2 commit: 1 to the verified rows");
+    }
+    // Everything a call writes is indexed by position and overwritten by the next call over those
+    // positions: the committed rows are already where decode steps would have left them, the rest
+    // are rewritten by the rounds that follow. The commit is the length.
+    session.advance(std::uint32_t(accepted_rows));
+    im.verified_rows = 0;
 }
 
 void Executor::prefill(Session& session, std::span<const std::uint32_t> tokens,
@@ -1921,6 +1978,7 @@ void Executor::prefill(Session& session, std::span<const std::uint32_t> tokens,
     if (logits_from > n || (logits_from + 1 < n && !sink)) {
         throw std::invalid_argument("inkling2 prefill: rows beyond the last need a sink");
     }
+    im.verified_rows = 0;
     for (std::size_t at = 0; at < n; at += im.max_rows) {
         const std::size_t rows = std::min<std::size_t>(im.max_rows, n - at);
         im.run_chunk(session, tokens.subspan(at, rows), start_pos + std::int64_t(at), logits_from, at,
@@ -1929,7 +1987,9 @@ void Executor::prefill(Session& session, std::span<const std::uint32_t> tokens,
     }
 }
 
-const void* Executor::logits() const noexcept { return impl->logits_bf16.data(); }
+const void* Executor::logits(std::size_t row) const noexcept {
+    return static_cast<const char*>(impl->logits_bf16.data()) + row * std::size_t(impl->unpadded) * 2;
+}
 
 std::uint32_t Executor::draft_width() const noexcept {
     return impl->spark ? std::uint32_t(impl->spark->block - 1) : 0;

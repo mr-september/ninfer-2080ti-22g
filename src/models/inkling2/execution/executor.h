@@ -73,9 +73,27 @@ public:
     void prefill(Session&, std::span<const std::uint32_t> tokens, std::int64_t start_pos,
                  std::size_t logits_from = kLastRow, const LogitSink& sink = {});
 
-    // The last decode step's logits (bf16; the first unpadded_vocab_size rows are the scored
-    // vocabulary — the donor head is cut there, padded rows are stale bytes).
-    [[nodiscard]] const void* logits() const noexcept;
+    // Verifies tokens.size() (1 to kVerifyRows, at most the executor's max_rows) rows of one sequence: the
+    // anchor (the token at position start_pos, which no call has run yet) and the draft tokens after it,
+    // as decode rows in one graph-captured pass (the vector kernels, which compute each row as a decode
+    // step does: row i's logits equal those of the decode step at start_pos + i after the rows before it).
+    // start_pos must equal session.length(). Fills greedy[i], the first maximum of row i's logits, and
+    // returns when it is on the host; the rows' logits stay on the device (logits(i)). Writes only
+    // position-indexed state (K/V planes and rings, convolution histories, the drafter's caches at the
+    // rows' positions) and leaves the session's length: commit() sets it.
+    void verify(Session&, std::span<const std::uint32_t> tokens, std::int64_t start_pos,
+                std::span<std::int32_t> greedy);
+
+    // Accepts the first `accepted_rows` (1 to the verified rows) of the last verification: the session is
+    // then exactly as after that many decode steps, with no restore, because everything a call writes is
+    // indexed by position and rewritten by the next call over those positions (the rejected rows' K/V,
+    // histories and drafter context lie past the new length and are never read before then). Rows that
+    // are not committed are simply verified again by the next round.
+    void commit(Session&, std::size_t accepted_rows);
+
+    // The last decode step's (or prefill's last row's) logits, or with `row` the last verification's row (bf16,
+    // unpadded_vocab_size values, the scored vocabulary: the donor head is cut there).
+    [[nodiscard]] const void* logits(std::size_t row = 0) const noexcept;
 
     // The DSpark drafter (Config::dspark; with it, every prefill and decode_step also extends the
     // Session's drafter caches from the tapped states of its rows). The most drafts a call proposes,
