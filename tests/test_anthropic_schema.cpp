@@ -393,8 +393,9 @@ int test_tools() {
     body["tools"][0]["defer_loading"] = true;
     body["tools"][0]["allowed_callers"] = Json::array({"code_execution"});
     const GenerationRequest disabled    = parse(body).generation;
-    failures += check(!disabled.uses_tools() && prompt(disabled).options.tool_jsons.size() == 1,
-                      "tool_choice:none keeps prompt declarations");
+    failures += check(!disabled.uses_tools() && prompt(disabled).options.tool_jsons.size() == 1 &&
+                          prompt(disabled).options.tool_choice_none,
+                      "tool_choice:none keeps prompt declarations and marks the choice");
 
     body                = base_request();
     body["tools"]       = Json::array({ordinary_tool()});
@@ -651,6 +652,16 @@ int test_aggregate_and_errors() {
     failures += check(schema_response["error"]["message"] ==
                           schema_error.param + ": " + schema_error.message,
                       "Anthropic schema error lost its request field location");
+    ApiError unsupported;
+    unsupported.status         = 400;
+    unsupported.code           = "unsupported_parameter";
+    unsupported.param          = "parallel_tool_calls";
+    unsupported.message        = "cannot limit a turn to one tool call";
+    const Json unsupported_body = Json::parse(make_anthropic_error_body(unsupported, "req_error"));
+    failures += check(unsupported_body["error"]["type"] == "invalid_request_error" &&
+                          unsupported_body["error"]["message"] ==
+                              "tool_choice.disable_parallel_tool_use: " + unsupported.message,
+                      "Anthropic unsupported-parameter error does not name its own field");
     return failures;
 }
 

@@ -48,6 +48,11 @@ ByteSpan trim_utf8(std::string_view text, bool left, bool right, Matches&& match
 std::vector<CodepointSpan> utf8_codepoints(std::string_view text, std::string_view context);
 std::string codepoint_to_utf8(std::int32_t codepoint);
 
+// Case class of a letter by general category: Upper is Lu or Lt, Lower is Ll, Other is Lm or Lo,
+// and None is every non-letter.
+enum class LetterCase : std::uint8_t { None, Upper, Lower, Other };
+LetterCase letter_case(std::int32_t codepoint) noexcept;
+
 bool is_letter(std::int32_t codepoint) noexcept;
 bool is_mark(std::int32_t codepoint) noexcept;
 bool is_number(std::int32_t codepoint) noexcept;

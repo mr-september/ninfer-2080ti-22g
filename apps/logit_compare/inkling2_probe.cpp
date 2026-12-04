@@ -3,15 +3,10 @@
 // Usage: inkling2_probe <artifact-dir> <prompt-file> <steps> [--tie <file>]
 // <prompt-file> holds whitespace-separated token ids; the last `steps` outputs (plus the
 // first generated id) print one per line with the top logit. Oracle parity compares these ids.
-#include "artifact/binder.h"
-#include "artifact/materializer.h"
 #include "artifact/reader.h"
-#include "artifact/schema.h"
 #include "core/device.h"
-#include "models/common/bindings.h"
 #include "models/inkling2/execution/executor.h"
-#include "models/inkling2/load/bindings.h"
-#include "models/inkling2/port_config.h"
+#include "models/inkling2/load.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -66,26 +61,15 @@ int main(int argc, char** argv) {
         device.bind_to_current_thread();
         stage("reader");
         artifact::Reader reader(artifact);
-        const models::inkling2::Config config = models::inkling2::config_from_directory(reader.directory());
         stage("binder/bind");
-        artifact::Binder binder(reader);
-        models::Bindings bindings(binder);
-        const auto weights = models::inkling2::loading::bind_text(bindings, config);
-        (void)weights;
+        auto load = models::inkling2::plan_load(reader);
+        const models::inkling2::Config config = load.config();
         stage("materialize");
-        std::vector<artifact::PlacementRequest> requests;
-        for (const auto& pending : bindings.weights) {
-            for (const auto& part : pending.reference.binding.parts) {
-                requests.push_back({part.object, device.device(), artifact::HostAccess::CpuOnly});
-            }
-        }
-        auto plan = artifact::plan_materialization(reader, requests);
-        auto materialized =
-            artifact::materialize(reader, std::move(plan), device.transfer_view(), nullptr);
-        std::vector<Device> devices(bindings.weights.size(), device.device());
-        auto bound = models::resolve_weights(std::move(bindings.weights), materialized, devices);
+        const auto model = models::inkling2::materialize_model(
+            models::inkling2::resolve_load(std::move(load), device.device()), device);
         stage("executor");
-        models::inkling2::execution::Executor executor(config, bound, device, device.stream(), 4096);
+        models::inkling2::execution::Executor executor(config, model->weight_data(), device,
+                                                       device.stream(), 4096);
 
         std::vector<__nv_bfloat16> logits(std::size_t(config.unpadded_vocab_size));
         for (const auto& job : jobs) {
@@ -125,32 +109,22 @@ int main(int argc, char** argv) {
 
     stage("reader");
     artifact::Reader reader(artifact);
-    const models::inkling2::Config config = models::inkling2::config_from_directory(reader.directory());
 
     stage("binder/bind");
-    artifact::Binder binder(reader);
-    models::Bindings bindings(binder);
-    const auto weights = models::inkling2::loading::bind_text(bindings, config);
-    (void)weights;  // the bind is the artifact-shape check; the executor resolves by name
+    auto load = models::inkling2::plan_load(reader);
+    const models::inkling2::Config config = load.config();
 
     stage("materialize");
-    std::vector<artifact::PlacementRequest> requests;
-    for (const auto& pending : bindings.weights) {
-        for (const auto& part : pending.reference.binding.parts) {
-            requests.push_back({part.object, device.device(), artifact::HostAccess::CpuOnly});
-        }
-    }
-    auto plan = artifact::plan_materialization(reader, requests);
-    auto materialized =
-        artifact::materialize(reader, std::move(plan), device.transfer_view(), nullptr);
-    std::vector<Device> devices(bindings.weights.size(), device.device());
-    auto bound = models::resolve_weights(std::move(bindings.weights), materialized, devices);
+    const auto model = models::inkling2::materialize_model(
+        models::inkling2::resolve_load(std::move(load), device.device()), device);
 
     stage("executor");
-    models::inkling2::execution::Executor executor(config, bound, device, device.stream(), 4096);
+    models::inkling2::execution::Executor executor(config, model->weight_data(), device,
+                                                   device.stream(), 4096);
     auto session = executor.make_session();
 
-    std::printf("loaded %zu weights; %zu prompt tokens\n", bound.size(), prompt.size());
+    std::printf("loaded %zu weights; %zu prompt tokens\n", model->weight_data().size(),
+                prompt.size());
 
     stage("prefill");
     for (std::size_t i = 0; i < prompt.size(); ++i) {

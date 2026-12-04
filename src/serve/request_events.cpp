@@ -28,6 +28,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
         prepared.reasoning_effort ? parse_requested_reasoning_effort(
                                         ninfer::reasoning_effort_name(*prepared.reasoning_effort))
                                   : std::nullopt;
+    context.reasoning_effort_level            = prepared.reasoning_effort_level;
     context.preserve_thinking                 = prepared.preserve_thinking;
     context.preserve_thinking_semantic_change = metadata.preserve_thinking_semantic_change;
     context.sampling                          = prepared.sampling;

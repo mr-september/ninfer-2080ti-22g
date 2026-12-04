@@ -8,6 +8,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/request_record.h"
+#include "runtime/engine/context_cache/policy.h"
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
@@ -43,10 +44,11 @@ public:
     static constexpr EnginePurpose purpose = EnginePurpose::Generation;
 
     using ModelContract      = typename Instance::ModelContract;
+    using CacheTypes         = ContextCacheTypes<ModelContract>;
     using ContextResources   = typename ModelContract::Program::ContextResources;
     using ExecutionUnit      = typename ModelContract::ExecutionUnit;
     using UnitKind           = typename ModelContract::ExecutionUnitKind;
-    using Checkpoint         = typename ModelContract::CheckpointHandle;
+    using Checkpoint         = typename CacheTypes::Checkpoint;
     using SequenceHandle     = typename ModelContract::SequenceHandle;
     using PendingBatch       = typename ModelContract::PendingBatch;
     using PreparedPrompt     = typename ModelContract::PreparedPrompt;
@@ -55,8 +57,10 @@ public:
     using Scheduling         = Scheduler<Request>;
     using RoundMembership    = typename Scheduling::RoundMembership;
     using ControlMembership  = typename Scheduling::ControlMembership;
-    using ResourceManagement = ResourceManager<ModelContract>;
+    using ResourceManagement = typename CacheTypes::Resources;
     using Clock              = std::chrono::steady_clock;
+
+    static constexpr bool kContextCache = ModelContract::kContextCache;
 
     class RoundMasks final : public TokenMaskProvider {
     public:
@@ -348,8 +352,8 @@ private:
     void finish_program_call(const HostPhaseMeasurement& measurement,
                              runtime::ExecutionTiming timing) noexcept;
 
-    void record_detail(std::uint64_t RuntimeHostWorkStats::*elapsed_member,
-                       std::uint64_t RuntimeHostWorkStats::*invocation_member,
+    void record_detail(std::uint64_t RuntimeHostWorkStats::* elapsed_member,
+                       std::uint64_t RuntimeHostWorkStats::* invocation_member,
                        Clock::time_point started) noexcept;
 
     class EnginePhaseScope {
@@ -726,14 +730,16 @@ private:
         if (admission_decision_ && admission_decision_->request == request) {
             admission_decision_.reset();
         }
-        if (!request->admitted_at) {
-            request->admission.revoked_checkpoints = resources_.source_revocations(request->id);
-            finish_source_wait(request, Clock::now());
-        }
-        resources_.release_source(*instance_.program, request->id);
-        if (request->continuation_owner) {
-            resources_.abandon(*instance_.program, request->continuation_owner);
-            request->continuation_owner = 0;
+        if constexpr (kContextCache) {
+            if (!request->admitted_at) {
+                request->admission.revoked_checkpoints = resources_.source_revocations(request->id);
+                finish_source_wait(request, Clock::now());
+            }
+            resources_.release_source(*instance_.program, request->id);
+            if (request->continuation_owner) {
+                resources_.abandon(*instance_.program, request->continuation_owner);
+                request->continuation_owner = 0;
+            }
         }
         request->suspended.reset();
         request->base_plan.reset();
@@ -877,8 +883,42 @@ private:
         return cancelled;
     }
 
+    // Program queries and operations that exist only with a context cache. A family without one
+    // has no asynchronous context operation, never blocks a sequence and never offers a capture.
+    [[nodiscard]] bool context_operation_active() {
+        if constexpr (kContextCache) {
+            return instance_.program->has_context_operation();
+        } else {
+            return false;
+        }
+    }
+
+    [[nodiscard]] bool context_blocked(const SequenceHandle& sequence) {
+        if constexpr (kContextCache) {
+            return instance_.program->context_blocks(sequence);
+        } else {
+            return false;
+        }
+    }
+
+    [[nodiscard]] bool sequence_recovering(const SequenceHandle& sequence) {
+        if constexpr (kContextCache) {
+            return instance_.program->recovery_pending(sequence);
+        } else {
+            return false;
+        }
+    }
+
+    void skip_capture(SequenceHandle& sequence) {
+        if constexpr (kContextCache) {
+            instance_.program->skip_capture(sequence);
+        } else {
+            throw std::logic_error("a family without a context cache offered a capture");
+        }
+    }
+
     bool settle_terminal_requests(HostPhaseMeasurement& boundary) {
-        if (instance_.program->has_context_operation()) { return false; }
+        if (context_operation_active()) { return false; }
 
         bool changed = false;
         for (;;) {
@@ -904,13 +944,15 @@ private:
             if (finished.status != ConsumeStatus::Consumed) {
                 throw std::logic_error("terminal native sequence could not finish");
             }
-            if (finished.checkpoint) {
-                resources_.publish(*instance_.program, request->continuation_owner,
-                                   *finished.checkpoint);
+            if constexpr (kContextCache) {
+                if (finished.checkpoint) {
+                    resources_.publish(*instance_.program, request->continuation_owner,
+                                       *finished.checkpoint);
+                }
+                resources_.finish(*instance_.program, request->continuation_owner,
+                                  *request->base_plan, request->publication_order);
+                request->continuation_owner = 0;
             }
-            resources_.finish(*instance_.program, request->continuation_owner, *request->base_plan,
-                              request->publication_order);
-            request->continuation_owner = 0;
             request->generation_timings = finished.timings;
             request->speculative_stats  = std::move(finished.speculative);
             request->terminal_reason.reset();
@@ -927,7 +969,7 @@ private:
 
     void cancel_active_requests(const std::array<bool, kMaximumConcurrency>& cancelled_at_boundary,
                                 HostPhaseMeasurement& boundary) {
-        if (instance_.program->has_context_operation()) { return; }
+        if (context_operation_active()) { return; }
         bool changed = false;
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             const auto& request = slots_[lane];
@@ -1191,7 +1233,7 @@ private:
                 append_output(request, std::move(published), std::move(timing), &phase);
                 if (request->output.output_error()) {
                     if (committed.capture_ready[row]) {
-                        instance_.program->skip_capture(*request->sequence);
+                        skip_capture(*request->sequence);
                         committed.capture_ready[row] = false;
                     }
                     if (fail_output(request, lane)) continue;
@@ -1215,7 +1257,7 @@ private:
                             ? EngineRequestState::ControlReady
                             : EngineRequestState::DecodeReady;
                     if (terminal_in_batch) {
-                        instance_.program->skip_capture(*request->sequence);
+                        skip_capture(*request->sequence);
                         request->model_state = post_capture_state;
                     } else {
                         reserve_active_capture(request, post_capture_state);
@@ -1249,11 +1291,19 @@ private:
         }
     }
 
-    void reserve_active_capture(const std::shared_ptr<Request>& request, EngineRequestState next) {
+    void reserve_active_capture(const std::shared_ptr<Request>&, EngineRequestState)
+        requires(!kContextCache)
+    {
+        throw std::logic_error("a family without a context cache offered a capture");
+    }
+
+    void reserve_active_capture(const std::shared_ptr<Request>& request, EngineRequestState next)
+        requires(kContextCache)
+    {
         request->model_state        = next;
         request->capture_pending    = true;
         request->post_capture_state = next;
-        if (instance_.program->has_context_operation()) { return; }
+        if (context_operation_active()) { return; }
         bool started = instance_.program->start_capture(*request->sequence);
         if (!started) {
             instance_.program->skip_capture(*request->sequence);
@@ -1263,7 +1313,15 @@ private:
         context_owner_ = request;
     }
 
-    bool prepare_semantic_capture(const std::shared_ptr<Request>& request) {
+    bool prepare_semantic_capture(const std::shared_ptr<Request>&)
+        requires(!kContextCache)
+    {
+        return true;
+    }
+
+    bool prepare_semantic_capture(const std::shared_ptr<Request>& request)
+        requires(kContextCache)
+    {
         auto& decision = capture_decisions_[request->lane->value];
         if (decision && decision->sequence != *request->sequence) { decision.reset(); }
         if (instance_.program->capture_is_input(*request->sequence) && !decision) {
@@ -1274,7 +1332,7 @@ private:
                 decision.reset();
                 return true;
             }
-            if (instance_.program->has_context_operation()) { return false; }
+            if (context_operation_active()) { return false; }
             const auto admission = resources_.capture_admission(
                 *instance_.program, request->continuation_owner, *request->base_plan,
                 capture->frontier,
@@ -1335,9 +1393,11 @@ private:
         }
         const auto computed_begin = begin.reused_prompt_tokens + request->computed_prompt_tokens;
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
-        if (!request->cancelled.load(std::memory_order_acquire)) {
-            resources_.observe_committed(*request->base_plan, request->id, computed_begin,
-                                         computed_begin + progress.processed_prompt_tokens);
+        if constexpr (kContextCache) {
+            if (!request->cancelled.load(std::memory_order_acquire)) {
+                resources_.observe_committed(*request->base_plan, request->id, computed_begin,
+                                             computed_begin + progress.processed_prompt_tokens);
+            }
         }
         if (progress.complete && request->computed_prompt_tokens != suffix_tokens) {
             throw std::logic_error("completed prefill did not reach the admitted prompt frontier");
@@ -1422,11 +1482,19 @@ private:
         });
     }
 
-    void record_context_work(const typename ModelContract::ContextProgress& progress,
+    void record_context_work(const typename CacheTypes::ContextProgress& progress,
                              const std::shared_ptr<Request>& owner);
 
-    bool progress_context_operation(HostPhaseMeasurement& boundary) {
-        if (!instance_.program->has_context_operation()) { return false; }
+    bool progress_context_operation(HostPhaseMeasurement&)
+        requires(!kContextCache)
+    {
+        return false;
+    }
+
+    bool progress_context_operation(HostPhaseMeasurement& boundary)
+        requires(kContextCache)
+    {
+        if (!context_operation_active()) { return false; }
         const auto owner = materializing_ ? materializing_->request : context_owner_;
         const auto cancellation =
             owner ? CancellationFlagView{&owner->cancelled} : CancellationFlagView{};
@@ -1599,7 +1667,7 @@ private:
     }
 
     bool pause_resident(std::uint32_t lane) {
-        if (instance_.program->has_context_operation()) { return false; }
+        if (context_operation_active()) { return false; }
         auto request       = slots_[lane];
         bool save_snapshot = false;
         if (const auto bytes = instance_.program->pause_host_bytes(*request->sequence)) {
@@ -1675,8 +1743,61 @@ private:
         }
     }
 
-    bool try_admit_one(bool restoring) {
-        if (instance_.program->has_context_operation()) { return false; }
+    // Without a context cache nothing is paused, shared or reclaimed. A candidate takes the free
+    // lane, or waits for the next admission scan; Program::bind returns its sequence, or nothing
+    // when the request cannot be held.
+    bool try_admit_one(bool restoring)
+        requires(!kContextCache)
+    {
+        if (restoring) { return false; }
+        const auto lane = free_lane();
+        std::vector<std::shared_ptr<Request>> candidates;
+        {
+            std::lock_guard lock(queue_mutex_);
+            candidates = scheduler_.fresh_candidates(pending_, max_concurrency_);
+        }
+        for (const auto& request : candidates) {
+            scheduler_.admission_candidate_checked(request->id);
+            if (request->admission_generation == admission_generation_) { continue; }
+            request->admission_generation = admission_generation_;
+            if (!lane) { continue; }
+            ensure_base_plan(request);
+            const auto binding_started = Clock::now();
+            auto sequence = instance_.program->bind(*request->base_plan, LaneId{*lane});
+            if (!sequence) {
+                request->admission.fallback_reason = AdmissionFallbackReason::CapacityLimit;
+                continue;
+            }
+            const BeginSummary begin{.prompt_tokens = request->base_plan->summary().prompt_tokens,
+                                     .reused_prompt_tokens = 0,
+                                     .prefix_reuse_path    = PrefixReusePath::Root};
+            {
+                std::lock_guard lock(queue_mutex_);
+                scheduler_.admitted(pending_, *request, max_concurrency_);
+                std::erase(pending_, request);
+            }
+            request->admitted_at = binding_started;
+            request->host_timing.queue_wait_ns =
+                elapsed_ns(request->submitted, *request->admitted_at);
+            request->queue_wait_recorded = true;
+            publish_generation_start(request, begin);
+            request->lane               = LaneId{*lane};
+            request->sequence           = std::move(*sequence);
+            request->model_state        = EngineRequestState::Prefill;
+            request->initial_binding_ns = elapsed_ns(*request->admitted_at, Clock::now());
+            ++cumulative_stats_.root_selections;
+            cumulative_stats_.prompt_tokens += begin.prompt_tokens;
+            cumulative_stats_.last_selected_frontier_tokens = 0;
+            slots_[*lane]                                   = request;
+            return true;
+        }
+        return false;
+    }
+
+    bool try_admit_one(bool restoring)
+        requires(kContextCache)
+    {
+        if (context_operation_active()) { return false; }
         const auto lane = free_lane();
         if (!lane && restoring) {
             if (!paused_.empty() && !has_older_resident(paused_.front()->id)) {
@@ -1819,7 +1940,7 @@ private:
                     if (reclaim(shortage, restoring && !has_older_resident(request->id), excluded,
                                 &decision.reclaim,
                                 restoring ? std::optional(request->id) : std::nullopt)) {
-                        if (instance_.program->has_context_operation()) { return true; }
+                        if (context_operation_active()) { return true; }
                         continue;
                     }
                     // Another waiting reference may be the only obstacle to a Move.
@@ -1947,8 +2068,8 @@ private:
 
     void update_recovery(const std::shared_ptr<Request>& request, bool released = false) {
         if (!request->recovery_pending) { return; }
-        request->recovery_pending = !released && request->sequence &&
-                                    instance_.program->recovery_pending(*request->sequence);
+        request->recovery_pending =
+            !released && request->sequence && sequence_recovering(*request->sequence);
         if (!request->recovery_pending) {
             if (!released) {
                 observe_scheduling(request, GenerationSchedulingTransition::RecoveryComplete);
@@ -1982,7 +2103,7 @@ private:
             const auto& request = slots_[lane];
             if (!request || request->capture_pending || !request->sequence ||
                 request->cancelled.load(std::memory_order_acquire) ||
-                instance_.program->context_blocks(*request->sequence)) {
+                context_blocked(*request->sequence)) {
                 continue;
             }
             if (prefill == lane || (scope == ReservationScope::Round &&
@@ -2001,7 +2122,7 @@ private:
             // Reclaiming for an earlier row may already have paused this candidate.
             if (!request || !request->sequence || request->capture_pending ||
                 request->cancelled.load(std::memory_order_acquire) ||
-                instance_.program->context_blocks(*request->sequence) ||
+                context_blocked(*request->sequence) ||
                 !(request->is_control_ready() || request->is_decode_ready() ||
                   request->is_prefilling() || request->is_replaying())) {
                 continue;
@@ -2026,30 +2147,37 @@ private:
                     runnable_units_[lane] = true;
                     break;
                 }
-                if (instance_.program->has_context_operation()) { break; }
-                if (!cursor) { cursor.emplace(resources_.begin_reclaim(*instance_.program)); }
-                if (reclaim(result.shortage, false, {}, &*cursor)) {
-                    if (!instance_.program->has_context_operation()) { continue; }
+                if constexpr (kContextCache) {
+                    if (context_operation_active()) { break; }
+                    if (!cursor) { cursor.emplace(resources_.begin_reclaim(*instance_.program)); }
+                    if (reclaim(result.shortage, false, {}, &*cursor)) {
+                        if (!context_operation_active()) { continue; }
+                        break;
+                    }
+                    if (recovering == lane) {
+                        throw std::logic_error(
+                            "protected recovery exceeded its Native reservation");
+                    }
+                    if (!recovering && oldest == lane) {
+                        // Only the oldest required unit can displace younger residents. Other
+                        // failed rows wait or yield their own lane; they cannot block ready rows.
+                        // The same shortage has already exhausted cache and paused snapshots.
+                        if (pause_reclaim_victim(request->id)) { break; }
+                        throw std::logic_error("oldest resident cannot obtain its legal unit");
+                    }
+                    if (oldest != lane && (!blocked || request->id > slots_[*blocked]->id)) {
+                        blocked = lane;
+                    }
                     break;
+                } else {
+                    throw std::logic_error(
+                        "resident unit exceeded the fixed reservation of a family without a "
+                        "context cache");
                 }
-                if (recovering == lane) {
-                    throw std::logic_error("protected recovery exceeded its Native reservation");
-                }
-                if (!recovering && oldest == lane) {
-                    // Only the oldest required unit can displace younger residents. Other
-                    // failed rows wait or yield their own lane; they cannot block ready rows.
-                    // The same shortage has already exhausted cache and paused snapshots.
-                    if (pause_reclaim_victim(request->id)) { break; }
-                    throw std::logic_error("oldest resident cannot obtain its legal unit");
-                }
-                if (oldest != lane && (!blocked || request->id > slots_[*blocked]->id)) {
-                    blocked = lane;
-                }
-                break;
             }
         }
-        if (blocked && !instance_.program->has_context_operation()) {
-            (void)pause_resident(*blocked);
+        if constexpr (kContextCache) {
+            if (blocked && !context_operation_active()) { (void)pause_resident(*blocked); }
         }
         if (prefill && runnable_units_[*prefill] && !prepare_semantic_capture(slots_[*prefill])) {
             runnable_units_[*prefill] = false;
@@ -2058,10 +2186,36 @@ private:
         // to Native cleanup, and it must not enter this cycle's compact execution batch.
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (!slots_[lane] || slots_[lane]->model_state == EngineRequestState::Pausing ||
-                (slots_[lane]->sequence &&
-                 instance_.program->context_blocks(*slots_[lane]->sequence))) {
+                (slots_[lane]->sequence && context_blocked(*slots_[lane]->sequence))) {
                 runnable_units_[lane] = false;
             }
+        }
+    }
+
+    void run_replay_step(const std::shared_ptr<Request>&)
+        requires(!kContextCache)
+    {
+        throw std::logic_error("a family without a context cache has no replay");
+    }
+
+    void run_replay_step(const std::shared_ptr<Request>& request)
+        requires(kContextCache)
+    {
+        ProgramCallScope call(*this);
+        auto progress =
+            instance_.program->advance_replay(*request->sequence, &call.failed_timing());
+        call.finish(progress.timing);
+        if (!request->first_output_timing) {
+            record_execution_work(request->replay_work, progress.timing);
+        }
+        request->replayed_tokens += progress.processed_tokens;
+        cumulative_stats_.replayed_tokens += progress.processed_tokens;
+        if (progress.capture_ready) { reserve_active_capture(request, EngineRequestState::Replay); }
+        if (progress.complete) {
+            ++cumulative_stats_.replay_restores;
+            ++request->replay_restores;
+            request->model_state = request->resume_phase;
+            observe_scheduling(request, GenerationSchedulingTransition::ReplayComplete);
         }
     }
 
@@ -2204,7 +2358,7 @@ private:
             complete_error(request, error);
         }
         paused_.clear();
-        resources_.release_all(*instance_.program);
+        if constexpr (kContextCache) { resources_.release_all(*instance_.program); }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
             if (slots_[lane] != nullptr) {
                 complete_error(slots_[lane], error);
@@ -2221,7 +2375,7 @@ private:
             {
                 std::unique_lock lock(queue_mutex_);
                 if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
-                    !instance_.program->has_context_operation()) {
+                    !context_operation_active()) {
                     queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
                 }
                 if (stopping_) {
@@ -2239,18 +2393,20 @@ private:
                 auto boundary = begin_host_phase();
                 (void)expire_pending_requests();
                 executed = progress_context_operation(boundary);
-                if (!instance_.program->has_context_operation()) {
-                    for (const auto& request : slots_) {
-                        if (request && request->capture_pending) {
-                            reserve_active_capture(request, request->post_capture_state);
-                            break;
+                if constexpr (kContextCache) {
+                    if (!context_operation_active()) {
+                        for (const auto& request : slots_) {
+                            if (request && request->capture_pending) {
+                                reserve_active_capture(request, request->post_capture_state);
+                                break;
+                            }
                         }
                     }
                 }
                 (void)settle_terminal_requests(boundary);
                 cancel_active_requests(snapshot_cancellations(), boundary);
                 for (auto it = paused_.begin();
-                     !instance_.program->has_context_operation() && it != paused_.end();) {
+                     !context_operation_active() && it != paused_.end();) {
                     const auto request = *it;
                     if (!request->cancelled.load(std::memory_order_acquire)) {
                         ++it;
@@ -2286,9 +2442,9 @@ private:
                         (void)try_admit_one(false);
                     }
                 }
-                if (instance_.program->has_context_operation()) {
+                if (context_operation_active()) {
                     executed |= progress_context_operation(boundary);
-                    if (!instance_.program->has_context_operation()) { reserve_resident_units(); }
+                    if (!context_operation_active()) { reserve_resident_units(); }
                 }
                 const auto cancelled = snapshot_cancellations();
                 auto controls = scheduler_.build_control_membership(slots_, max_concurrency_);
@@ -2336,11 +2492,11 @@ private:
                     run_decode_round(decode, cancelled);
                     executed = true;
                 }
-                if (instance_.program->has_context_operation()) {
+                if (context_operation_active()) {
                     set_host_work_class(HostWorkClass::Control);
                     auto progress_boundary = begin_host_phase();
                     executed |= progress_context_operation(progress_boundary);
-                    if (!instance_.program->has_context_operation()) {
+                    if (!context_operation_active()) {
                         // Control/Decode permits were consumed. Only the still-unexecuted
                         // Prefill/Replay turn can receive a new permit in this round.
                         reserve_resident_units(ReservationScope::Prefill);
@@ -2359,25 +2515,7 @@ private:
                     const auto request = slots_[*lane];
                     set_host_work_class(HostWorkClass::Prefill);
                     if (request->is_replaying()) {
-                        ProgramCallScope call(*this);
-                        auto progress = instance_.program->advance_replay(*request->sequence,
-                                                                          &call.failed_timing());
-                        call.finish(progress.timing);
-                        if (!request->first_output_timing) {
-                            record_execution_work(request->replay_work, progress.timing);
-                        }
-                        request->replayed_tokens += progress.processed_tokens;
-                        cumulative_stats_.replayed_tokens += progress.processed_tokens;
-                        if (progress.capture_ready) {
-                            reserve_active_capture(request, EngineRequestState::Replay);
-                        }
-                        if (progress.complete) {
-                            ++cumulative_stats_.replay_restores;
-                            ++request->replay_restores;
-                            request->model_state = request->resume_phase;
-                            observe_scheduling(request,
-                                               GenerationSchedulingTransition::ReplayComplete);
-                        }
+                        run_replay_step(request);
                     } else {
                         run_prefill_step(*lane, snapshot_cancellations());
                     }

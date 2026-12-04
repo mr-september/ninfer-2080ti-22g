@@ -39,3 +39,9 @@ add_test(NAME ninfer_json_schema_oracle_test
   COMMAND ${CMAKE_COMMAND} -E env
     "NINFER_SCHEMA_PROBE=$<TARGET_FILE:ninfer_json_schema_test>"
     ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_json_schema.py)
+
+# Compile-only: EngineCore must instantiate for a model contract without a context cache.
+add_library(ninfer_engine_core_contract_check OBJECT
+  "${CMAKE_CURRENT_LIST_DIR}/../runtime/engine_core_contract_check.cpp")
+ninfer_test_includes(ninfer_engine_core_contract_check)
+target_link_libraries(ninfer_engine_core_contract_check PRIVATE ninfer_engine ninfer_core ninfer::json)

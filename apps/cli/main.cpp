@@ -1,10 +1,12 @@
 #include "core/os.h"
 #include "options.h"
+#include "product/artifact_family.h"
 #include "product/context_fit.h"
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
 #include "product/prompt_input/prompt_input.h"
+#include "product/reasoning_effort.h"
 #include "product/speculative_options.h"
 
 #include "ninfer/engine.h"
@@ -87,6 +89,8 @@ std::string format_kv_cache(ninfer::KvCacheStorage storage) {
         return "int8-group64";
     case ninfer::KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
+    case ninfer::KvCacheStorage::Mxfp8:
+        return "mxfp8";
     }
     return "unknown";
 }
@@ -298,6 +302,8 @@ int main(int argc, char** argv) {
     ninfer::product::StartupLogRenderer startup_log(logging);
 
     try {
+        const bool inkling2 = ninfer::product::artifact_architecture(cli.artifact_path) ==
+                              ninfer::models::Architecture::Inkling2;
 
         ninfer::PromptInput input =
             cli.messages_path.empty()
@@ -305,6 +311,18 @@ int main(int argc, char** argv) {
                 : ninfer::product::prompt_from_messages(cli.messages_path, cli.enable_thinking,
                                                         cli.enable_vision);
         input.options.reasoning_effort = cli.reasoning_effort;
+        if (cli.reasoning_effort_number && *cli.reasoning_effort_number != 0.0) {
+            if (!inkling2) {
+                throw std::invalid_argument(
+                    "a numeric --reasoning-effort applies to Inkling-2-Mini artifacts only");
+            }
+            std::ostringstream kwargs;
+            kwargs << "{\"reasoning_effort\":" << std::setprecision(15)
+                   << *cli.reasoning_effort_number << '}';
+            input.options.chat_template_kwargs_json = kwargs.str();
+        } else if (inkling2 && !cli.reasoning_effort && cli.enable_thinking != false) {
+            input.options.reasoning_effort = ninfer::product::kDefaultInklingReasoningEffort;
+        }
 
         ninfer::RequestOptions request;
         if (cli.json_object)
@@ -332,14 +350,18 @@ int main(int argc, char** argv) {
 
         ninfer::EngineOptions engine_options;
         engine_options.artifact_path      = cli.artifact_path;
-        ninfer::product::select_chat_template(engine_options, cli.chat_template_path,
-                                      cli.artifact_chat_template);
+        // Inkling-2 has its own chat template and no speculative decoding: unless a flag chose
+        // otherwise, it takes the artifact's template and runs without a draft.
+        ninfer::product::select_chat_template(
+            engine_options, cli.chat_template_path,
+            cli.artifact_chat_template || (inkling2 && cli.chat_template_path.empty()));
         engine_options.device             = cli.device;
         engine_options.max_context        = cli.max_context;
         engine_options.kv_capacity        = cli.kv_capacity;
         engine_options.prefill_chunk      = cli.prefill_chunk;
         engine_options.kv_cache           = cli.kv_cache;
-        engine_options.speculative        = cli.speculative;
+        engine_options.speculative =
+            inkling2 && !cli.speculative_explicit ? ninfer::SpeculativeOptions{} : cli.speculative;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_max_item_tokens = cli.vision_max_item_tokens;
         engine_options.use_cuda_graph     = cli.use_cuda_graph;

@@ -7,6 +7,7 @@
 #include "models/common/qwen/frontend/media_cache.h"
 #include "models/common/qwen/frontend/processor.h"
 #include "models/common/qwen/frontend/test_access.h"
+#include "models/common/qwen/frontend/thinking_guidance.h"
 #include "models/common/qwen/frontend/tokenizer.h"
 #include "models/common/qwen/frontend/tool_contract.h"
 #include "models/common/qwen/frontend/tool_grammar.h"
@@ -45,6 +46,7 @@ constexpr std::string_view kThinkingControl =
     "\n\n Considering the limited time by the user, I have to give the solution based on the "
     "thinking directly now.\n</think>\n\n";
 static_assert(kThinkingControl.ends_with(fi::kCanonicalReasoningCloseSerialization));
+static_assert(kThinkingControl.starts_with(fi::kEarlyCloseGuidance));
 constexpr double kRescaleFactor = 1.0 / 255.0;
 constexpr double kVideoFps      = 2.0;
 constexpr int kVideoMinFrames   = 4;
@@ -624,9 +626,10 @@ PreparedPrompt& PreparedPrompt::operator=(PreparedPrompt&&) noexcept = default;
 
 PromptSummary PreparedPrompt::summary() const {
     if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
-    return PromptSummary{.starts_in_reasoning = data_->starts_in_reasoning,
-                         .prompt_tokens       = checked_token_count(data_->token_ids.size()),
-                         .has_media           = data_->has_media()};
+    return PromptSummary{.starts_in_reasoning     = data_->starts_in_reasoning,
+                         .thinking_budget_applies = data_->starts_in_reasoning,
+                         .prompt_tokens           = checked_token_count(data_->token_ids.size()),
+                         .has_media               = data_->has_media()};
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {

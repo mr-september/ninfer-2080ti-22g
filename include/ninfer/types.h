@@ -498,6 +498,10 @@ struct PromptOptions {
     std::string chat_template_kwargs_json;
     bool add_vision_id = false;
     std::vector<std::string> tool_jsons;
+    // The request's tool choice is none. A family whose template can leave the declarations out
+    // (Inkling-2-Mini, as vLLM does) renders no tools and declares none to the output session;
+    // Qwen renders the declarations regardless and suppresses calls when output is parsed.
+    bool tool_choice_none = false;
 };
 
 enum class PromptCacheMarkerKind : std::uint8_t {
@@ -584,6 +588,7 @@ enum class RequestErrorKind : std::uint8_t {
     ThinkingBudgetCapacityInsufficient,
     MediaBudgetExceeded,
     InvalidMedia,
+    UnsupportedParameter,
     Overloaded,
     QueueTimeout,
     Cancelled,
@@ -599,7 +604,20 @@ public:
         : std::invalid_argument(std::move(message)), kind_(kind), pointer_(std::move(pointer)),
           source_(source) {}
 
+    // The model family does not support the request parameter `parameter`, named in the neutral
+    // vocabulary of the OpenAI Chat request (response_format, tool_choice, parallel_tool_calls,
+    // preserve_thinking, messages); the protocol adapter maps it to its own field.
+    [[nodiscard]] static RequestError unsupported_parameter(std::string parameter,
+                                                            std::string detail) {
+        RequestError error(RequestErrorKind::UnsupportedParameter, std::move(detail));
+        error.parameter_ = std::move(parameter);
+        return error;
+    }
+
     [[nodiscard]] RequestErrorKind kind() const noexcept { return kind_; }
+
+    // Non-empty for UnsupportedParameter.
+    [[nodiscard]] const std::string& parameter() const noexcept { return parameter_; }
 
     [[nodiscard]] RequestErrorSource source() const noexcept { return source_; }
 
@@ -609,10 +627,14 @@ private:
     RequestErrorKind kind_;
     std::string pointer_;
     RequestErrorSource source_;
+    std::string parameter_;
 };
 
 struct PromptSummary {
     bool starts_in_reasoning    = false;
+    // A thinking budget set on the request is enforced. Qwen: the prompt opens a thinking block.
+    // Inkling-2-Mini: always, because the model opens its own thinking message.
+    bool thinking_budget_applies = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
 };

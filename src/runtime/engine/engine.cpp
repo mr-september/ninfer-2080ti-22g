@@ -58,14 +58,14 @@ std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_
 class PreparedPrompt::Impl {
 public:
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
-         models::qwen::PreparedPrompt prepared)
+         runtime::ActivePrompt prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    models::qwen::PreparedPrompt value;
+    runtime::ActivePrompt value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -155,10 +155,12 @@ public:
     using GenerationCore = runtime::EngineCore<Qwen35>;
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
     using Qwen4          = runtime::ModelInstance<models::qwen4_exp::RuntimeTypes>;
+    using Inkling2       = runtime::ModelInstance<models::inkling2::RuntimeTypes>;
     using Core =
         std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                      std::unique_ptr<runtime::EngineCore<Qwen4>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Qwen4>>>;
+                     std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
+                     std::unique_ptr<runtime::EngineCore<Inkling2>>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))),
@@ -168,13 +170,21 @@ public:
         active              = std::move(constructed.instance);
         load                = std::move(constructed.load);
         load.cuda_sync_mode = device.sync_mode();
-        sampling_defaults   = frontend().sampling_defaults();
+        sampling_defaults   = with_frontend([](const auto& frontend) -> ModelSamplingDefaults {
+            return frontend.sampling_defaults();
+        });
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         std::visit(
             [&](auto& instance) {
                 using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
                 if (options.purpose == EnginePurpose::CausalScoring) {
-                    core = std::make_unique<runtime::CausalScoreCore<Instance>>(*instance, device);
+                    if constexpr (Instance::ModelContract::kCausalScoring) {
+                        core = std::make_unique<runtime::CausalScoreCore<Instance>>(*instance,
+                                                                                    device);
+                    } else {
+                        throw std::invalid_argument(
+                            "the model family does not support causal scoring");
+                    }
                 } else {
                     core = std::make_unique<runtime::EngineCore<Instance>>(
                         *instance, device, options, std::move(constructed.context_cost));
@@ -195,11 +205,11 @@ public:
         } catch (...) {}
     }
 
-    [[nodiscard]] const models::qwen::Frontend& frontend() const {
+    // Calls `use` with the active family's Frontend; every alternative must return one type.
+    template <class Use>
+    decltype(auto) with_frontend(Use&& use) const {
         return std::visit(
-            [](const auto& instance) -> const models::qwen::Frontend& {
-                return instance->frontend;
-            },
+            [&](const auto& instance) -> decltype(auto) { return use(instance->frontend); },
             active);
     }
 
@@ -225,16 +235,18 @@ Engine& Engine::operator=(Engine&&) noexcept = default;
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime);
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    auto prepared      = impl_->frontend().prepare(std::move(input), control);
-    PromptSummary info = prepared.summary();
-    const SamplingMode sampling_mode =
-        info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
-    if (info.prompt_tokens > impl_->options.max_context) {
-        throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
-    }
-    const PromptPreparationStats preparation = prepared.preparation_stats();
-    return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(info, preparation, sampling_mode,
-                                                                 std::move(prepared)));
+    return impl_->with_frontend([&](const auto& frontend) {
+        auto prepared      = frontend.prepare(std::move(input), control);
+        PromptSummary info = prepared.summary();
+        const SamplingMode sampling_mode =
+            info.starts_in_reasoning ? SamplingMode::Thinking : SamplingMode::NonThinking;
+        if (info.prompt_tokens > impl_->options.max_context) {
+            throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
+        }
+        const PromptPreparationStats preparation = prepared.preparation_stats();
+        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+            info, preparation, sampling_mode, std::move(prepared)));
+    });
 }
 
 PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
@@ -246,19 +258,22 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
                            context_capacity_error(token_ids.size(), impl_->options.max_context));
     }
-    auto prepared = impl_->frontend().prepare_tokens(std::move(token_ids), allow_prefix_identity);
-    PromptSummary info = prepared.summary();
-    if (info.prompt_tokens > impl_->options.max_context) {
-        throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
-    }
-    const PromptPreparationStats preparation = prepared.preparation_stats();
-    return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-        info, preparation, SamplingMode::Thinking, std::move(prepared)));
+    return impl_->with_frontend([&](const auto& frontend) {
+        auto prepared      = frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
+        PromptSummary info = prepared.summary();
+        if (info.prompt_tokens > impl_->options.max_context) {
+            throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
+        }
+        const PromptPreparationStats preparation = prepared.preparation_stats();
+        return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+            info, preparation, SamplingMode::Thinking, std::move(prepared)));
+    });
 }
 
 std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->frontend().tokenize_text(text);
+    return impl_->with_frontend(
+        [&](const auto& frontend) -> std::vector<TokenId> { return frontend.tokenize_text(text); });
 }
 
 std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target) {
@@ -282,7 +297,8 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
             if constexpr (std::is_same_v<CoreState, std::monostate>) {
                 throw std::logic_error("Engine core is unavailable");
             } else if constexpr (CoreState::element_type::purpose == EnginePurpose::CausalScoring) {
-                return core->score(std::move(prompt.impl_->value), first_target);
+                using Prompt = typename CoreState::element_type::PreparedPrompt;
+                return core->score(std::get<Prompt>(std::move(prompt.impl_->value)), first_target);
             } else {
                 throw std::logic_error("Engine scoring core is unavailable");
             }
@@ -296,7 +312,9 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
 
 std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->frontend().count_tokens(std::move(input), control);
+    return impl_->with_frontend([&](const auto& frontend) -> std::uint32_t {
+        return frontend.count_tokens(std::move(input), control);
+    });
 }
 
 ModelSamplingDefaults Engine::sampling_defaults() const {
@@ -364,10 +382,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             } else if constexpr (CoreState::element_type::purpose == EnginePurpose::CausalScoring) {
                 throw std::logic_error("Engine generation core is unavailable");
             } else {
+                using Prompt = typename CoreState::element_type::PreparedPrompt;
                 auto submission =
-                    core->submit(std::move(prompt.impl_->value), prompt_summary, prepare_seconds,
-                                 std::move(resolved_options), consumer_mode, std::move(observation),
-                                 pending_deadline);
+                    core->submit(std::get<Prompt>(std::move(prompt.impl_->value)), prompt_summary,
+                                 prepare_seconds, std::move(resolved_options), consumer_mode,
+                                 std::move(observation), pending_deadline);
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                     impl_, std::move(submission), resolved_sampling));
             }
@@ -409,7 +428,8 @@ MemorySummary Engine::memory_summary() const {
 
 MediaCacheSummary Engine::media_cache_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return impl_->frontend().media_cache_summary();
+    return impl_->with_frontend(
+        [](const auto& frontend) -> MediaCacheSummary { return frontend.media_cache_summary(); });
 }
 
 RuntimeStats Engine::runtime_stats() const {

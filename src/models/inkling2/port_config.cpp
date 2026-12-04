@@ -110,7 +110,7 @@ Config config_from_directory(const artifact::Directory& directory) {
     const auto& config = directory.component("text").config;
     // Lenient on unknown members: artifact config objects may carry extra fields.
     for (std::string_view name :
-         {"hidden_size", "vocab_size", "num_hidden_layers", "max_position_embeddings",
+         {"hidden_size", "vocab_size", "unpadded_vocab_size", "num_hidden_layers", "max_position_embeddings",
           "num_attention_heads", "num_key_value_heads", "head_dim", "layer_types",
           "rms_norm_eps", "loop", "final_logit_softcapping", "eos_token_id"}) {
         if (!config.contains(name)) {
@@ -122,11 +122,7 @@ Config config_from_directory(const artifact::Directory& directory) {
     out.architecture            = Architecture::Inkling2;
     out.hidden_size             = dimension(config, "hidden_size");
     out.vocab_size              = dimension(config, "vocab_size");
-    // Artifacts converted before the head-cut fix carry no unpadded member: fall back to the
-    // padded vocab (uncut head — the historical behavior), never to zero.
-    out.unpadded_vocab_size     = config.contains("unpadded_vocab_size")
-                                      ? dimension(config, "unpadded_vocab_size")
-                                      : out.vocab_size;
+    out.unpadded_vocab_size     = dimension(config, "unpadded_vocab_size");
     if (out.unpadded_vocab_size == 0 || out.unpadded_vocab_size > out.vocab_size) {
         throw ArtifactError("text config: unpadded_vocab_size must be in [1, vocab_size]");
     }

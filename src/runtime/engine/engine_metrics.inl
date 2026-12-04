@@ -205,7 +205,7 @@ void EngineCore<Instance>::publish_runtime_stats() {
 
 template <class Instance>
 void EngineCore<Instance>::record_context_work(
-    const typename ModelContract::ContextProgress& progress,
+    const typename ContextCacheTypes<ModelContract>::ContextProgress& progress,
     const std::shared_ptr<Request>& owner) {
     const auto& op = progress.operations;
     cumulative_stats_.state_moves += op.state_moves;

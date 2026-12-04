@@ -37,6 +37,7 @@ struct Options {
 
     KvCacheStorage kv_cache        = product::default_kv_cache();
     SpeculativeOptions speculative = product::default_speculative();
+    bool speculative_explicit = false; // --spec, --draft-tokens or --lm-head-draft was given
     bool enable_vision  = false;
     std::uint32_t vision_max_item_tokens = kMaximumVisionItemTokens;
     bool use_cuda_graph = true;
@@ -46,6 +47,8 @@ struct Options {
     std::optional<bool> enable_thinking;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<ReasoningEffort> reasoning_effort;
+    // A numeric effort (Inkling-2-Mini only); exclusive with reasoning_effort.
+    std::optional<double> reasoning_effort_number;
 
     std::vector<TokenId> stop_token_ids;
     std::vector<StopString> stop_strings;

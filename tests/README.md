@@ -22,6 +22,8 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
 - `models/qwen4_exp/` — native bank binding, state/page-group layouts and transfers, plus PLE
   disk binding, exact hash/NF4 reconstruction, incremental windows,
   cancellation and Host/CUDA buffer lifetimes;
+- `models/inkling2/` — Inkling-2-Mini tokenizer ids and decodes against goldens from the HF
+  tokenizers library (`fixtures/inkling2/`); needs `NINFER_INKLING2_PACK` and is skipped without it;
 - `bench/ttft/` — HTTP measurements, campaign orchestration and workload construction;
 - root C++ tests — core storage, public API, serving protocols, logging, benchmark reports and
   causal-scoring evaluation;

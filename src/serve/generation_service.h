@@ -112,6 +112,8 @@ struct PreparedRequest {
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
+    // Inkling-2-Mini: the effort level the prompt carries; unset for other families.
+    std::optional<double> reasoning_effort_level;
     std::optional<bool> preserve_thinking;
     std::shared_ptr<RequestLifetime> lifetime;
 };
@@ -180,9 +182,13 @@ private:
                  CacheParticipation cache_participation, DeadlinePolicy deadline_policy) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
     acquire_request_lifetime(DeadlinePolicy deadline_policy) const;
+    // Media in a request this process cannot serve: unsupported by the family, or Vision was not
+    // enabled at startup.
+    void refuse_unavailable_media(bool request_has_media) const;
 
     ServeOptions options_;
     std::size_t host_context_default_bytes_ = 0;
+    bool inkling2_                          = false;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
 };

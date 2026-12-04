@@ -63,6 +63,18 @@ and prefill remain outside speculative acceleration. A later request cannot enab
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
 
+## Inkling-2-Mini
+
+`ninfer-serve out/inkling2/inkling_2_mini_official.ninfer` serves `Inkling2LoopForCausalLM` artifacts as text-only chat through all three protocols. Without flags it renders with the artifact's chat template and runs without speculative decoding; the family serves one sequence at a time, so concurrent requests queue behind `--max-concurrency 1` and the pending-queue limits apply as for any family. The KV cache is the family's fixed layout (see [CLI](cli.md#inkling-2-mini)): `--kv-capacity` can only equal `--max-context`, `--kv-dtype` and `--no-cuda-graph` are accepted and ignored, there is no prefix reuse, and `--vision`, `--spec`, `--max-concurrency` above 1 and `--prefill-chunk` above 512 fail at startup with the family's own message.
+
+The family's refusals return HTTP 400 `invalid_request_error` with code `unsupported_parameter` and `param` naming the request field (Anthropic names the field in the message), before any generation: output constraints (`response_format` `json_schema`/`json_object`, `structured_outputs`, Responses `text.format`, Anthropic `output_config.format`; `param` is the field the request used), a required or named tool choice and `allowed_tools` (`tool_choice`), a single-call limit (`parallel_tool_calls`, Anthropic `tool_choice.disable_parallel_tool_use`), assistant continuation (a trailing Anthropic assistant message) and media (`messages`, Responses `input`), and `preserve_thinking`. Tool calls (`tools` with automatic choice) stream and aggregate in all three protocols. `tool_choice` `none` (OpenAI Chat and Responses `"none"`, Anthropic `{"type":"none"}`) renders the chat template without the tool definitions, as vLLM does; assistant tool calls and tool results from earlier turns still render, and a call the model writes anyway comes back as text.
+
+Thinking cannot be turned off. The chat template carries a thinking effort level in [0, 0.99]: `none` 0, `minimal` 0.1, `low` 0.2, `medium` 0.7, `high` 0.9, `xhigh` and `max` 0.99, or any number in that range; the template's own default is 0.9. A request names its level with `reasoning_effort` (Chat), `reasoning.effort` (Responses), `output_config.effort` (Anthropic) or `chat_template_kwargs`; when it names none, the server's `--reasoning-effort NAME|NUMBER` applies, default `medium` (0.7), chosen to cut verbosity against the template's 0.9 pending a measured effort ladder. `enable_thinking:false`, effort `none` and Anthropic `thinking:{"type":"disabled"}` select level 0, which does not suppress reasoning: the model still usually writes a short thought of tens to hundreds of tokens, returned as `reasoning_content`, a Responses `reasoning` Item or an Anthropic `thinking` block, and counted against the request's output limit (`max_tokens`). A numeric effort is accepted by `--reasoning-effort` only; request fields take the names.
+
+A thinking budget (Anthropic `thinking.budget_tokens`, `--default-thinking-budget`; the OpenAI protocols have no per-request field) is enforced: the model's tokens inside thinking messages are counted, the closing `<|end_message|>` included. When the budget is spent the Engine appends a short closing text and `<|end_message|>` (the same wording Qwen gets), `<|content_thinking|>` is masked for the rest of the response, and the model continues in the text channel. The appended tokens count in `reasoning_tokens` and the output limit, not in the budget; the output limit must leave room for them and one more token, or the request is refused (`thinking_budget_capacity_insufficient`). The budget is cumulative across thinking messages, so once spent a later thinking message is closed as soon as it opens. It applies at every effort level except a request that disabled thinking, which carries no budget. Tool calls and stop strings: only thinking messages are budgeted, and stop strings are not matched in the appended text.
+
+For this family the `req# started` line reports `thinking effort medium (0.7)` (the level the prompt carries, with the budget when set) rather than on/off, the JSONL request record adds `reasoning_effort_level` and `server_start` adds `server.default_reasoning_effort`; `engine.kv_cache` is `mxfp8` (full-attention visits; sliding visits keep F16 rings) and `engine.cuda_graph` is the executor's own decode graph, whatever `--kv-dtype` and `--no-cuda-graph` say.
+
 ## Endpoints
 
 | Method and path | Behavior |
@@ -609,7 +621,8 @@ The table lists executable defaults. The startup example selects a two-lane 64K 
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--device-state-slots N` | extra Device StateImages beyond `max-concurrency` | `max-concurrency` |
 | `--host-context-mib N` | shared pinned Host budget for StateImages, KV and pause snapshots, including in-flight destinations | `2048 MiB + 8 native StateImages`; the default is halved, down to `256 MiB`, when the available RAM is too small for it, and the reduction is logged; an explicit value is never changed |
-| `--no-thinking` | disable thinking by default | thinking on |
+| `--no-thinking` | disable thinking by default (Inkling-2-Mini: effort level 0) | thinking on |
+| `--reasoning-effort NAME|NUMBER` | Inkling-2-Mini only: effort of requests that name none | `medium` |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
 | `--cors` | permissive browser CORS headers | off |
 | `--temperature F` | process-level temperature override | unset |

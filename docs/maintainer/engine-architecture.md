@@ -110,6 +110,20 @@ Model 拥有 config、绑定、Use、权重 backing 和只读资源。ModelInsta
 和 Program 类型；Engine 在构建入口按架构作有限分派，执行循环继续静态调用原生 Program。
 公共 PreparedPrompt 承载共享 Qwen 输入合同，不引用具体 Text 架构。
 
+模型合同 `RuntimeTypes` 的 `kContextCache` 声明 Program 是否拥有 checkpoint、reclaim、pause/snapshot、
+capture 与 replay。为 false 的合同不声明这些 Program 方法和类型：EngineCore 以 `if constexpr` 编译掉
+对应调用，用 `Program::bind(base, lane)` 同步绑定请求，ResourceManager 不存在，Engine 从不暂停或回收。
+它仍须提供 `ContextResources`、`reserve_units` 与 `physical_usage`，`commit`/`advance_prefill` 的结果
+不得报告 capture。`tests/runtime/engine_core_contract_check.cpp` 以最小 Program 声明编译这一合同。
+PreparedPrompt 的内部类型是各 ActiveModel 备选项的 PreparedPrompt 去重后的 variant。
+
+`kCausalScoring` 为 false 的合同没有 CausalScoreCore，Engine 在 CausalScoring 目的下拒绝它。Inkling-2-Mini
+（`src/models/inkling2/program`）是第一个 `kContextCache=false` 的家族：单 lane、单序列，KV 是 Executor
+Session 持有的固定线性曲线（最小与最大页数相等，`Startup::plan` 只接受 `max_context` 对应的点）。
+`Startup::supports_graph=false`，Executor 自带解码图，Engine 的 CUDA Graph 选项对它无效。
+`construct_model` 在该路径把 `context_cache` 选项清零（normalize 阶段尚不知架构，已按并发数设置的槽位
+与 Host 容量在此作废），因此不为它分配任何缓存资源。
+
 `models/common` 只提供明确的可复用能力：权重 ID/Use 与绑定、Qwen Frontend/Vision、逻辑上下文
 存储和 MoE 执行。Vision 编码器接收自己的 config、参数、workspace 和 CUDA 执行视图；特征交接
 按请求建立，资源由 Program 持有。架构声明 StateImage 的字段、dtype、形状与层数；Core

@@ -114,6 +114,8 @@ def test_official_pack_maps_completely_with_scales_on_nvfp4_layers_only():
     scaled = {int(n.split("/")[2]) for n in model.parameters if n.endswith("/moe/gate_up_scale")}
     assert scaled == set(range(20))
     assert model.parameters["text/token_embedding"].shape == (200058, 2304)
+    # the cut is the pack's own unpadded_vocab_size (config.json vocab_size is the padded 201024)
+    assert model.config["unpadded_vocab_size"] == 200058 == model.config["vocab_size"]
 
 
 def test_tier_table_defaults_are_the_baseline_and_bad_choices_raise():

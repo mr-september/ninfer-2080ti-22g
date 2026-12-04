@@ -80,6 +80,26 @@ std::string codepoint_to_utf8(std::int32_t codepoint) {
     return {reinterpret_cast<const char*>(buffer), static_cast<std::size_t>(length)};
 }
 
+LetterCase letter_case(std::int32_t codepoint) noexcept {
+    if (static_cast<std::uint32_t>(codepoint) < 0x80U) {
+        if (codepoint >= 'A' && codepoint <= 'Z') { return LetterCase::Upper; }
+        if (codepoint >= 'a' && codepoint <= 'z') { return LetterCase::Lower; }
+        return LetterCase::None;
+    }
+    switch (utf8proc_category(codepoint)) {
+    case UTF8PROC_CATEGORY_LU:
+    case UTF8PROC_CATEGORY_LT:
+        return LetterCase::Upper;
+    case UTF8PROC_CATEGORY_LL:
+        return LetterCase::Lower;
+    case UTF8PROC_CATEGORY_LM:
+    case UTF8PROC_CATEGORY_LO:
+        return LetterCase::Other;
+    default:
+        return LetterCase::None;
+    }
+}
+
 bool is_letter(std::int32_t codepoint) noexcept {
     if (static_cast<std::uint32_t>(codepoint) < 0x80U) {
         return (codepoint >= 'A' && codepoint <= 'Z') || (codepoint >= 'a' && codepoint <= 'z');
@@ -123,6 +143,8 @@ bool is_number(std::int32_t codepoint) noexcept {
 }
 
 bool is_whitespace(std::int32_t codepoint) noexcept {
+    // The Unicode White_Space property: the Z categories plus U+0085, which is category Cc.
+    if (codepoint == 0x85) { return true; }
     if (static_cast<std::uint32_t>(codepoint) < 0x80U) { return is_ascii_whitespace(codepoint); }
     switch (utf8proc_category(codepoint)) {
     case UTF8PROC_CATEGORY_ZS:

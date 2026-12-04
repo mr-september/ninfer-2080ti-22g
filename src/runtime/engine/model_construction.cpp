@@ -1,6 +1,7 @@
 #include "runtime/engine/model_construction.h"
 #include "core/platform.h"
 #include "runtime/engine/model_startup.h"
+#include "models/inkling2/startup.h"
 #include "models/qwen3_5/startup.h"
 #include "models/qwen3_5/measurement.h"
 #include "models/qwen4_exp/startup.h"
@@ -131,6 +132,22 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     case models::Architecture::Qwen4Exp: {
         auto built =
             detail::build_model<models::qwen4_exp::Startup>(reader, options, device, budget, start);
+        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+    }
+    case models::Architecture::Inkling2: {
+        // The family has no context cache: its Program binds one sequence synchronously and keeps
+        // no history, snapshot or Host context. The cache capacities normalized above are for
+        // families that own one, so they are cleared here, before anything is sized from them.
+        options.context_cache =
+            ContextCacheOptions{.enabled = false, .device_state_slots = 0, .host_capacity_bytes = 0};
+        // Full-attention visits keep MXFP8 KV whatever --kv-dtype says, and the decode graph is the
+        // executor's own (off only under its INK2_NO_GRAPHS / INK2_EXEC_DEBUG): the normalized
+        // options state what runs.
+        options.kv_cache       = KvCacheStorage::Mxfp8;
+        options.use_cuda_graph = std::getenv("INK2_NO_GRAPHS") == nullptr &&
+                                 std::getenv("INK2_EXEC_DEBUG") == nullptr;
+        auto built =
+            detail::build_model<models::inkling2::Startup>(reader, options, device, budget, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
     }
     case models::Architecture::Qwen3_5:

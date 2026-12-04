@@ -117,6 +117,8 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) {
         return "int8-group64";
     case ninfer::KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
+    case ninfer::KvCacheStorage::Mxfp8:
+        return "mxfp8";
     }
     return "unknown";
 }
@@ -222,7 +224,7 @@ Json overrides_json(const ninfer::SamplingOverrides& overrides) {
 Json request_json(const RequestLogContext& context) {
     Json thinking_budget = nullptr;
     if (context.thinking_budget) { thinking_budget = *context.thinking_budget; }
-    return Json{{"request_id", context.id},
+    Json record{{"request_id", context.id},
                 {"http_request_id", context.http_request_id},
                 {"response_id", context.response_id},
                 {"protocol", context.protocol},
@@ -244,6 +246,10 @@ Json request_json(const RequestLogContext& context) {
                  context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
                 {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
                 {"sampling", sampler_json(context.sampling)}};
+    if (context.reasoning_effort_level) {
+        record["reasoning_effort_level"] = *context.reasoning_effort_level;
+    }
+    return record;
 }
 
 Json preparation_json(const RequestLogContext& context) {
@@ -535,6 +541,12 @@ std::string format_server_start_json(
              {"default_thinking_budget", std::move(default_thinking_budget)},
              {"default_preserve_thinking",
               options.preserve_thinking ? Json(*options.preserve_thinking) : Json(nullptr)}};
+    if (options.default_reasoning_effort) {
+        const auto& effort = *options.default_reasoning_effort;
+        record["server"]["default_reasoning_effort"] =
+            effort.name ? Json(std::string(ninfer::reasoning_effort_name(*effort.name)))
+                        : Json(effort.number);
+    }
     record["artifact"]                             = Json{{"path", options.artifact_path},
                                                           {"size_bytes", std::move(artifact_size)},
                                                           {"architecture", load.architecture},

@@ -140,6 +140,9 @@ AnthropicResponseIdentity make_anthropic_response_identity(std::string request_i
 
 ApiError normalize_anthropic_error(ApiError error) {
     if (error.param == "reasoning_effort") { error.param = "output_config.effort"; }
+    if (error.param == "parallel_tool_calls") {
+        error.param = "tool_choice.disable_parallel_tool_use";
+    }
     if (error.code == "server_overloaded" || error.status == 429) {
         error.status = 529;
         error.type   = "overloaded_error";

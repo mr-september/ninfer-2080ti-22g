@@ -3,6 +3,7 @@
 #include "ninfer/types.h"
 #include "product/defaults.h"
 #include "product/logging/logging.h"
+#include "product/reasoning_effort.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,7 @@ struct ServeOptions {
     int device                             = 0;
     KvCacheStorage kv_cache                = product::default_kv_cache();
     SpeculativeOptions speculative         = product::default_speculative();
+    bool speculative_explicit              = false; // --spec, --draft-tokens or --lm-head-draft given
     ContextCacheOptions context_cache;
     bool enable_vision      = false;
     std::uint32_t vision_max_item_tokens = kMaximumVisionItemTokens;
@@ -58,6 +60,9 @@ struct ServeOptions {
     std::optional<bool> enable_thinking;
     std::optional<bool> preserve_thinking;
     std::optional<std::uint32_t> default_thinking_budget;
+    // Inkling-2-Mini: the effort of a request that names none (--reasoning-effort). The service
+    // fills in medium for that family when unset; other families refuse the flag.
+    std::optional<product::ReasoningEffortSetting> default_reasoning_effort;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
     // Process-level explicit overrides layered between registered model/mode defaults and request

@@ -46,6 +46,22 @@ struct TokenizerResources {
     std::string_view generation_config_json;
 };
 
+// The tokenizer.json pipeline a Tokenizer implements. The loader accepts a file only when it
+// describes exactly this pipeline: the pre-tokenizer must be Split(split_pattern, Isolated)
+// followed by ByteLevel without prefix space or regex, the normalizer must be NFC when nfc is
+// set and absent or null otherwise, and model.ignore_merges must equal ignore_merges. When
+// ignore_merges is set a pre-token that is a vocabulary entry is emitted as that entry before
+// any merge is applied. pre_token_end is the hand-written equivalent of split_pattern: given the
+// normalized text and the offset of a pre-token start, it returns the offset one past the end.
+struct TokenizerSpec {
+    std::string_view split_pattern;
+    std::size_t (*pre_token_end)(std::string_view text, std::size_t begin) = nullptr;
+    bool nfc                                                               = true;
+    bool ignore_merges                                                     = false;
+};
+
+[[nodiscard]] const TokenizerSpec& qwen_tokenizer_spec() noexcept;
+
 struct BpeMergeRule {
     int rank   = 0;
     int result = -1;
@@ -129,7 +145,8 @@ struct BoundaryEncodedText {
 
 class Tokenizer {
 public:
-    explicit Tokenizer(TokenizerResources resources);
+    explicit Tokenizer(TokenizerResources resources,
+                       const TokenizerSpec& spec = qwen_tokenizer_spec());
 
     std::vector<int> encode(std::string_view text, EncodeOptions options = {}) const;
     // Literal spans suppress added-token recognition without splitting ordinary NFC/BPE runs.
@@ -153,6 +170,7 @@ public:
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
 
 private:
+    TokenizerSpec spec_;
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
     std::vector<bool> special_token_ids_;

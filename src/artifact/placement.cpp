@@ -37,6 +37,7 @@ MaterializationPlan plan_materialization(const Reader& reader,
     out.resources    = std::move(resources);
     std::vector<bool> host(out.object_count), registered(out.object_count),
         device(out.object_count), in_place(out.object_count);
+    std::vector<std::size_t> tail(out.object_count);
     bool has_device = false;
     for (const auto& request : requests) {
         (void)reader.geometry(request.object);
@@ -59,6 +60,8 @@ MaterializationPlan plan_materialization(const Reader& reader,
                 in_place.at(request.object.index)   = true;
             } else {
                 device.at(request.object.index) = true;
+                tail.at(request.object.index) =
+                    std::max(tail.at(request.object.index), request.device_tail);
             }
         }
     }
@@ -79,7 +82,9 @@ MaterializationPlan plan_materialization(const Reader& reader,
                           static_cast<std::size_t>(kPayloadAlignment)});
         }
         if (device[i]) {
-            out.device_objects.push_back({handle, device_layout.add(g.bytes, g.alignment, name)});
+            out.device_objects.push_back(
+                {handle, device_layout.add(g.bytes, g.alignment, name), tail[i]});
+            if (tail[i]) { (void)device_layout.add(tail[i], 1, "device tail"); }
         }
     }
     if (!out.registered_host_objects.empty()) {
