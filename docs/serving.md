@@ -63,6 +63,14 @@ and prefill remain outside speculative acceleration. A later request cannot enab
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
 
+## Inkling-2-Mini
+
+`ninfer-serve out/inkling2/inkling_2_mini_official.ninfer` serves `Inkling2LoopForCausalLM` artifacts as text-only chat through all three protocols. Without flags it renders with the artifact's chat template and runs without speculative decoding; the family serves one sequence at a time, so concurrent requests queue behind `--max-concurrency 1` and the pending-queue limits apply as for any family. The KV cache is the family's fixed layout (see [CLI](cli.md#inkling-2-mini)): `--kv-capacity` can only equal `--max-context`, `--kv-dtype` and `--no-cuda-graph` are accepted and ignored, there is no prefix reuse, and `--vision`, `--spec`, `--max-concurrency` above 1 and `--prefill-chunk` above 512 fail at startup with the family's own message.
+
+The Frontend's refusals return HTTP 400 `invalid_request_error` (code `invalid_prompt`, or `vision_disabled` for media) before any generation: output constraints (`response_format` `json_schema`/`json_object`, `structured_outputs`, Responses `text.format`, Anthropic `output_config`), any tool choice other than automatic (including `"none"`), assistant continuation (a trailing Anthropic assistant message), `preserve_thinking`, and media. Tool calls (`tools` with automatic choice) stream and aggregate in all three protocols.
+
+Thinking is chosen by the model. `enable_thinking:false`, `reasoning_effort:"none"` and Anthropic `thinking:{"type":"disabled"}` select the template's lowest effort level, which does not suppress reasoning; reasoning is still returned as `reasoning_content`, a Responses `reasoning` Item or an Anthropic `thinking` block. A thinking budget (Anthropic `budget_tokens`, `--default-thinking-budget`) is not enforced and is ignored rather than refused, because the family cannot force a close of its reasoning; reasoning spends the request's output limit.
+
 ## Endpoints
 
 | Method and path | Behavior |
