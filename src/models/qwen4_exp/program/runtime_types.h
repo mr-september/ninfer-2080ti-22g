@@ -5,7 +5,8 @@
 
 namespace ninfer::models::qwen4_exp {
 struct RuntimeTypes {
-    static constexpr bool kContextCache = true;
+    static constexpr bool kContextCache  = true;
+    static constexpr bool kCausalScoring = true;
 
     using Model             = qwen4_exp::Model;
     using Parameters        = execution::Parameters;

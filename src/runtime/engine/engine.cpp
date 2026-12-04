@@ -155,10 +155,12 @@ public:
     using GenerationCore = runtime::EngineCore<Qwen35>;
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
     using Qwen4          = runtime::ModelInstance<models::qwen4_exp::RuntimeTypes>;
+    using Inkling2       = runtime::ModelInstance<models::inkling2::RuntimeTypes>;
     using Core =
         std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                      std::unique_ptr<runtime::EngineCore<Qwen4>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Qwen4>>>;
+                     std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
+                     std::unique_ptr<runtime::EngineCore<Inkling2>>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))),
@@ -176,7 +178,13 @@ public:
             [&](auto& instance) {
                 using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
                 if (options.purpose == EnginePurpose::CausalScoring) {
-                    core = std::make_unique<runtime::CausalScoreCore<Instance>>(*instance, device);
+                    if constexpr (Instance::ModelContract::kCausalScoring) {
+                        core = std::make_unique<runtime::CausalScoreCore<Instance>>(*instance,
+                                                                                    device);
+                    } else {
+                        throw std::invalid_argument(
+                            "the model family does not support causal scoring");
+                    }
                 } else {
                     core = std::make_unique<runtime::EngineCore<Instance>>(
                         *instance, device, options, std::move(constructed.context_cost));

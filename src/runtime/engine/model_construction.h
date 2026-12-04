@@ -2,6 +2,7 @@
 
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/context_cache/context_cost.h"
+#include "models/inkling2/program/runtime_types.h"
 #include "models/qwen3_5/program/runtime_types.h"
 #include "models/qwen4_exp/program/runtime_types.h"
 
@@ -14,7 +15,8 @@ namespace ninfer::runtime {
 
 // Finite architecture dispatch ends at Engine startup; inner execution remains statically typed.
 using ActiveModel = std::variant<std::unique_ptr<ModelInstance<models::qwen3_5::RuntimeTypes>>,
-                                 std::unique_ptr<ModelInstance<models::qwen4_exp::RuntimeTypes>>>;
+                                 std::unique_ptr<ModelInstance<models::qwen4_exp::RuntimeTypes>>,
+                                 std::unique_ptr<ModelInstance<models::inkling2::RuntimeTypes>>>;
 
 namespace detail {
 
