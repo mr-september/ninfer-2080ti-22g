@@ -7,15 +7,10 @@
 // first window scores tokens[1..context), later windows score only their stride-new suffix,
 // each window is an independent sequence scored at LOCAL positions (donor engine.score_tokens
 // semantics, ninfer-all apps/perplexity/main.cpp:607).
-#include "artifact/binder.h"
-#include "artifact/materializer.h"
 #include "artifact/reader.h"
-#include "artifact/schema.h"
 #include "core/device.h"
-#include "models/common/bindings.h"
 #include "models/inkling2/execution/executor.h"
-#include "models/inkling2/load/bindings.h"
-#include "models/inkling2/port_config.h"
+#include "models/inkling2/load.h"
 #include "../perplexity/evaluation.h"
 
 #include <cuda_runtime.h>
@@ -86,29 +81,17 @@ int main(int argc, char** argv) {
     device.bind_to_current_thread();
     stage("reader");
     artifact::Reader reader(artifact);
+    stage("binder/bind");
     // Transient shim: the v3 artifacts predate the converter's unpadded_vocab_size member, so
     // the PPL gate may supply the cut until the artifact is re-converted.
-    models::inkling2::Config config = models::inkling2::config_from_directory(reader.directory());
-    if (unpadded_override != 0) { config.unpadded_vocab_size = unpadded_override; }
-    stage("binder/bind");
-    artifact::Binder binder(reader);
-    models::Bindings bindings(binder);
-    const auto weights = models::inkling2::loading::bind_text(bindings, config);
-    (void)weights;
+    auto plan = models::inkling2::plan_load(reader, {}, unpadded_override);
+    const models::inkling2::Config config = plan.config();
     stage("materialize");
-    std::vector<artifact::PlacementRequest> requests;
-    for (const auto& pending : bindings.weights) {
-        for (const auto& part : pending.reference.binding.parts) {
-            requests.push_back({part.object, device.device(), artifact::HostAccess::CpuOnly});
-        }
-    }
-    auto plan       = artifact::plan_materialization(reader, requests);
-    auto materialized =
-        artifact::materialize(reader, std::move(plan), device.transfer_view(), nullptr);
-    std::vector<Device> devices(bindings.weights.size(), device.device());
-    auto bound = models::resolve_weights(std::move(bindings.weights), materialized, devices);
+    const auto model = models::inkling2::materialize_model(
+        models::inkling2::resolve_load(std::move(plan), device.device()), device);
     stage("executor");
-    models::inkling2::execution::Executor executor(config, bound, device, device.stream(), context, mxfp8_kv);
+    models::inkling2::execution::Executor executor(config, model->weight_data(), device,
+                                                   device.stream(), context, mxfp8_kv);
 
     // The donor head is cut to the unpadded vocabulary; executor.logits() honors that cut.
     std::vector<__nv_bfloat16> logits(std::size_t(config.unpadded_vocab_size));
