@@ -25,6 +25,7 @@ _GGUF_TYPES = {
     0: ("F32", 1, 4),
     1: ("F16", 1, 2),
     2: ("BF16", 1, 2),
+    30: ("BF16", 1, 2),  # the llama.cpp id; the Unbound file-local space uses 2
     6: ("Q5_0", 32, 22),
     8: ("Q8_0", 32, 34),
     12: ("Q4_K", 256, 144),
@@ -120,7 +121,7 @@ def decode_block(type_id: int, raw: torch.Tensor) -> torch.Tensor:
         return raw.view(torch.float32).clone()
     if type_id == 1:
         return _f16(raw)
-    if type_id == 2:
+    if type_id in (2, 30):
         return raw.view(torch.bfloat16).to(torch.float32)
     return _DECODERS[type_id](raw)
 
@@ -225,7 +226,7 @@ class GGUFSource:
         label = f"{self.path.name}:{name}"
 
         def read(begin: int, end: int) -> torch.Tensor:
-            if type_id in (0, 1, 2):
+            if type_id in (0, 1, 2, 30):
                 self._file.seek(self._data_start + offset + block_bytes * begin)
                 raw = torch.frombuffer(
                     bytearray(self._file.read(block_bytes * (end - begin))), dtype=torch.uint8
