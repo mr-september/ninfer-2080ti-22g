@@ -362,6 +362,7 @@ int main(int argc, char** argv) {
         engine_options.kv_cache           = cli.kv_cache;
         engine_options.speculative = ninfer::product::resolve_speculative(
             cli.artifact_path, cli.speculative, cli.speculative_explicit);
+        engine_options.residual_edit      = cli.residual_edit;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_max_item_tokens = cli.vision_max_item_tokens;
         engine_options.use_cuda_graph     = cli.use_cuda_graph;

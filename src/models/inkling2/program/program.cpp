@@ -87,7 +87,8 @@ struct ProgramImpl {
           logit_rows(source.model.config().unpadded_vocab_size),
           layout(sampling_layout(token_domain)), view(device_context.execution_view()),
           executor(source.model.config(), source.model.weight_data(), device_context,
-                   device_context.stream(), plan.kv_capacity, kMxfp8Kv, plan.chunk),
+                   device_context.stream(), plan.kv_capacity, kMxfp8Kv, plan.chunk,
+                   plan.residual_edit),
           sampling_backing(device_context.device(), layout.total_bytes),
           sampling_workspace(MemorySpan{static_cast<char*>(sampling_backing.data()) +
                                             layout.workspace_offset,

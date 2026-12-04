@@ -128,7 +128,11 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
             available ? ProposalHead::Optimized : ProposalHead::Full;
     }
     inspect.complete();
-    switch (models::resolve_architecture(reader.directory())) {
+    const auto architecture = models::resolve_architecture(reader.directory());
+    if (!options.residual_edit.empty() && architecture != models::Architecture::Inkling2) {
+        throw std::invalid_argument("--residual-edit applies to Inkling-2-Mini artifacts only");
+    }
+    switch (architecture) {
     case models::Architecture::Qwen4Exp: {
         auto built =
             detail::build_model<models::qwen4_exp::Startup>(reader, options, device, budget, start);

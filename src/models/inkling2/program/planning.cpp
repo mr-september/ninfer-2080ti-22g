@@ -95,6 +95,10 @@ SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProf
     impl->draft_tokens = options.speculative.backend == SpeculativeBackend::DSpark
                              ? options.speculative.draft_tokens
                              : 0;
+    if (!options.residual_edit.empty()) {
+        impl->residual_edit = std::make_shared<const ResidualEdit>(
+            read_residual_edit(options.residual_edit, impl->profile->config));
+    }
     impl->session_bytes = execution::session_device_bytes(impl->profile->config, impl->kv_capacity,
                                                           kMxfp8Kv, chunk);
     impl->scratch_bytes = detail::kExecutorScratchEstimateBytes +

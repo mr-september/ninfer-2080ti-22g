@@ -37,6 +37,7 @@ struct Options {
 
     KvCacheStorage kv_cache        = product::default_kv_cache();
     SpeculativeOptions speculative = product::default_speculative();
+    std::filesystem::path residual_edit; // --residual-edit FILE (Inkling-2-Mini)
     bool speculative_explicit = false; // --spec, --draft-tokens or --lm-head-draft was given
     bool enable_vision  = false;
     std::uint32_t vision_max_item_tokens = kMaximumVisionItemTokens;
