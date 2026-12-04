@@ -13,3 +13,10 @@ The artifact already stores tokenizer.json, tokenizer_config.json, chat_template
 
 ## Decisions (recommendation first)
 Separate `inkling2::Frontend`, sharing only Tokenizer internals, Jinja engine and public types; `if constexpr` cache gating over ~30 stub methods; fixed-size linear KV with small default max_context (32k); token-by-token prefill first; map the public thinking option to `reasoning_effort`; keep the executor's private graph and ignore engine graph calibration.
+
+## Findings from the DSpark probe (2026-12-04) that change the plan
+Measured on the donor engine with its Unbound artifact (the official donor artifact has no DSpark component), greedy, 300 tokens, 4 prompts: plain 64.3 t/s mean; default adaptive width 3 gives 80.1 t/s at 1.8–2.5 tokens per round; fixed width 7 is slower than plain (49.1). Outputs are byte-identical to plain decoding. Derived (assumes the donor's round-cost ratio transfers): about 87 t/s on our engine, so DSpark is parity with the donor's 85.0, not a clear win, and prompt-dependent (65–107).
+
+The executor is single-column everywhere (`decode_step`, `tokens=1` in mix, controller, query, route and the vector products; `kHistory=4`; window rings exactly `window` slots). DSpark needs a multi-column verify (up to 8 rows) with `kHistory` ≥ width+3, rings of window+8 slots, tap capture at visits 5/23/41/48, and no rollback machinery (everything is position-indexed and overwritten). Batched prefill needs the same multi-row executor. Token-by-token prefill runs at decode speed (about 68 t/s), against the donor's 1173 t/s at pp512: a 2k-token prompt would take about 30 s. That makes the multi-row executor a prerequisite of a usable serve route, not a later perf project.
+
+Revised order: (a) multi-row executor (rows, positions, per-row state indexing; prefill first, verify second); (b) tokenizer, Frontend, OutputSession; (c) Engine genericization; (d) Program on the multi-row executor; (e) serve smoke; (f) DSpark inside Program.
