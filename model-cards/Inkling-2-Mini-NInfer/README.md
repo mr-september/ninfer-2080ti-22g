@@ -46,6 +46,10 @@ Corpus: first 60,000 tokens of wikitext-2-raw, context 4096, stride 2048, 29 win
 
 Decode is 128 steps after 16 warm-up, batch 1, graph, including a host argmax copy of about 0.5 ms (launch+sync alone is 14.06 ms for the released set, 14.72 ms for the baseline). The reference figure comes from the reference engine's own benchmark and a different harness. Single run each; step standard deviation 0.09–0.19 ms.
 
+## Speculative decoding
+
+Converting with `--components text,dspark` adds the release's DSpark drafter (Q8_0 matrices, 0.40 GB; file 15.65 GB), which `ninfer` and `ninfer-serve` then use by default with 2 drafts per round. Output equals plain decoding token for token for greedy and seeded sampling, including stop tokens, stop strings and the thinking budget; requests with a presence or frequency penalty decode plainly. Decode speed on the 2080 Ti, context 4096, 256 generated tokens, four prompts (reasoning puzzle, Python function, factual explanation, itinerary): 92.8 tokens/s against 70.8 without the drafter (per prompt 84.8 to 105.0 against 70.7 to 70.8; 1.95 to 2.44 tokens per round). Three drafts measure alike (92.4); a verification of five or more rows costs 7 ms more, so wider drafts lose.
+
 ## Per-tier ablation
 
 Each row changes one tier of the 17.65 GB baseline. Δnll is the mean over windows of variant minus baseline nll, SE = sd/√29 (windows share 2048 tokens of context, so the SE is optimistic); "worse" counts windows with higher nll than baseline.
