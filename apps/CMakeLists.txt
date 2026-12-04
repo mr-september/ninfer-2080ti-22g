@@ -63,3 +63,9 @@ add_executable(ninfer-inkling2-engine-check logit_compare/inkling2_engine_check.
 ninfer_internal_includes(ninfer-inkling2-engine-check)
 target_link_libraries(ninfer-inkling2-engine-check PRIVATE ninfer_engine ninfer::json CUDA::cudart)
 ninfer_windows_utf8(ninfer-inkling2-engine-check)
+
+# Derivation and refusal check of a rank-1 residual edit (--residual-edit).
+add_executable(ninfer-inkling2-direction logit_compare/inkling2_direction.cpp)
+ninfer_internal_includes(ninfer-inkling2-direction)
+target_link_libraries(ninfer-inkling2-direction PRIVATE ninfer_engine ninfer::json CUDA::cudart)
+ninfer_windows_utf8(ninfer-inkling2-direction)

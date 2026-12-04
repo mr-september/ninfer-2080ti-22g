@@ -29,6 +29,7 @@
 // --rows N sets the executor's max_rows (default kPrefillChunk).
 // --decode-prompt runs the oracle's prompt through decode steps rather than a prefill.
 // --no-dspark loads the artifact without the drafter (the decode timing of --bench only).
+// --residual-edit FILE runs the executor with that rank-1 residual edit.
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "models/inkling2/execution/executor.h"
@@ -112,6 +113,7 @@ int main(int argc, char** argv) {
         std::uint32_t context = 4096, rounds_limit = 16, width = 3, tokens_limit = 300,
                       prompt_round = 0, rows = exec::kPrefillChunk, prefix = 0, seed = 1;
         std::string oracle, acceptance, bench, verify_check, verify_bench;
+        std::filesystem::path edit_path;
         bool dspark = true, decode_prompt = false, poison = false;
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
@@ -132,6 +134,7 @@ int main(int argc, char** argv) {
             else if (option == "--width") { width = std::stoul(value()); }
             else if (option == "--tokens") { tokens_limit = std::stoul(value()); }
             else if (option == "--prompt-round") { prompt_round = std::stoul(value()); }
+            else if (option == "--residual-edit") { edit_path = value(); }
             else if (option == "--no-dspark") { dspark = false; }
             else if (option == "--poison") { poison = true; }
             else if (option == "--decode-prompt") { decode_prompt = true; }
@@ -147,8 +150,13 @@ int main(int argc, char** argv) {
         const models::inkling2::Config config = plan.config();
         const auto model = models::inkling2::materialize_model(
             models::inkling2::resolve_load(std::move(plan), device.device()), device);
+        std::shared_ptr<const models::inkling2::ResidualEdit> edit;
+        if (!edit_path.empty()) {
+            edit = std::make_shared<const models::inkling2::ResidualEdit>(
+                models::inkling2::read_residual_edit(edit_path, config));
+        }
         exec::Executor executor(config, model->weight_data(), device, device.stream(), context,
-                                true, rows);
+                                true, rows, edit);
         const std::size_t vocab = config.unpadded_vocab_size;
         std::vector<__nv_bfloat16> logits(vocab);
         const auto greedy = [&] {

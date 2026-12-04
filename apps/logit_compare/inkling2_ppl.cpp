@@ -7,6 +7,7 @@
 //        [--fingerprint-mixed P D] FNV hash of the logits of a P-row prefill (every row), then D decode steps
 //        [--compare N] [--reference-rows M]   prefill vs decode (or vs M-row prefill calls) logits
 //        [--bench N]               prefill timing of N tokens
+//        [--residual-edit FILE]    run with the rank-1 residual edit of FILE
 // <ids-file> holds whitespace-separated token ids (no text tokenization here: the pinned
 // parity corpus ids are fed directly, so port and donor runs score the identical stream).
 // Windowing and scoring mirror apps/perplexity/evaluation.cpp exactly (shared source):
@@ -61,6 +62,7 @@ int main(int argc, char** argv) {
     std::uint64_t bench_rows        = 0;  // --bench N: time prefill of the first N tokens (no scoring), then exit
     bool prefill = false;                 // --prefill: score each window through Executor::prefill
     std::uint32_t chunk = 0;              // --chunk N: rows per call (kPrefillChunk with --prefill/--compare)
+    std::filesystem::path edit_path;      // --residual-edit FILE
     std::uint32_t reference_rows = 0;     // --reference-rows M: --compare against prefill calls of M rows, not decode
     for (int i = 3; i < argc; ++i) {
         const std::string option = argv[i];
@@ -87,6 +89,7 @@ int main(int argc, char** argv) {
         else if (option == "--bench") { bench_rows = std::stoull(value()); }
         else if (option == "--chunk") { chunk = std::stoul(value()); }
         else if (option == "--reference-rows") { reference_rows = std::stoul(value()); }
+        else if (option == "--residual-edit") { edit_path = value(); }
         else if (option == "--output") { output = value(); }
         else { throw std::invalid_argument("unknown option: " + option); }
     }
@@ -118,8 +121,14 @@ int main(int argc, char** argv) {
                              : models::inkling2::execution::kVerifyRows;
     }
     if (prefill && cap_targets != 0) { throw std::invalid_argument("--prefill does not take --cap-targets"); }
+    std::shared_ptr<const models::inkling2::ResidualEdit> edit;
+    if (!edit_path.empty()) {
+        edit = std::make_shared<const models::inkling2::ResidualEdit>(
+            models::inkling2::read_residual_edit(edit_path, config));
+    }
     models::inkling2::execution::Executor executor(config, model->weight_data(), device,
-                                                   device.stream(), context, mxfp8_kv, chunk);
+                                                   device.stream(), context, mxfp8_kv, chunk,
+                                                   edit);
 
     // The donor head is cut to the unpadded vocabulary; executor.logits() honors that cut.
     std::vector<__nv_bfloat16> logits(std::size_t(config.unpadded_vocab_size));
