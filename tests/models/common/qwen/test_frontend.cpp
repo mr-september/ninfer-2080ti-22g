@@ -454,6 +454,9 @@ int test_declared_frontend_semantics() {
                 !unicode::is_mark(value.value),
             "ASCII decoding or Unicode classification differs from classic character semantics");
     }
+    failures += check(ninfer::text::unicode_internal::is_whitespace(0x85) &&
+                          !ninfer::text::unicode_internal::is_whitespace(0x200B),
+                      "U+0085 is White_Space (regex \s); U+200B is not");
     for (const auto& [path, value] : std::vector<std::pair<const char*, nlohmann::json>>{
              {"/normalizer/type", "Lowercase"},
              {"/pre_tokenizer/pretokenizers/0/pattern/Regex", "\\w+"},

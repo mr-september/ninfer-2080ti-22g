@@ -60,8 +60,7 @@ Class classify(std::int32_t cp) noexcept {
             return std::prev(after)->value;
         }
     }
-    // \s is the Unicode White_Space property; U+0085 is the one member outside the Z categories.
-    if (uni::is_whitespace(cp) || cp == 0x85) { return Class::Space; }
+    if (uni::is_whitespace(cp)) { return Class::Space; }
     switch (uni::letter_case(cp)) {
     case uni::LetterCase::Upper:
         return Class::Upper;
