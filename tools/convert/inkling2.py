@@ -1,7 +1,8 @@
-"""Inkling-2-Mini (inkling2_loop GGUF) architecture adapter.
+"""Inkling-2-Mini (inkling2_loop GGUF or official checkpoint) architecture adapter.
 
 Maps the nokeepai Unbound GGUF tensor inventory and `inkling2_loop.*` metadata into
-the repository's logical parameters. The GGUF stores tensors column-major; GGUFSource
+the repository's logical parameters; the official checkpoint enters through
+sources.inkling2_pack.Inkling2Pack, which presents the same names. The GGUF stores tensors column-major; GGUFSource
 already presents them in the repository's C-order (out, in) convention. The 24 stored
 blocks run as 48 visits (prelude 0-5, core 6-17 x3, coda 18-23); the loop schedule is
 represented in the component config, while bindings address the 24 stored parameter
@@ -279,11 +280,19 @@ class _Builder:
         )
         gate_up = self.store.tensor(f"blk.{block}.ffn_gate_up_exps.weight")
         gate_up_rows = LogicalSource(
-            (experts * 2 * intermediate, h), gate_up.label, gate_up.read_values
+            (experts * 2 * intermediate, h),
+            gate_up.label,
+            gate_up.read_values,
+            gate_up.read_encoded,
+            encoded_format=gate_up.encoded_format,
         )
         down = self.store.tensor(f"blk.{block}.ffn_down_exps.weight")
         down_rows = LogicalSource(
-            (experts * h, intermediate), down.label, down.read_values
+            (experts * h, intermediate),
+            down.label,
+            down.read_values,
+            down.read_encoded,
+            encoded_format=down.encoded_format,
         )
         gate_up_names, down_names = [], []
         for expert in range(experts):
@@ -318,6 +327,15 @@ class _Builder:
             down_names.append(ep + "down")
         self.group(*gate_up_names)
         self.group(*down_names)
+        # NVFP4 experts carry one FP32 scale per expert beside their blocks.
+        for role, tensor in (("gate_up", "ffn_gate_up_exps"), ("down", "ffn_down_exps")):
+            if f"blk.{block}.{tensor}.scale" in self.store.tensors:
+                self.add(
+                    prefix + f"moe/{role}_scale",
+                    f"blk.{block}.{tensor}.scale",
+                    (experts,),
+                    direct="fp32",
+                )
 
     def controllers(self, prefix, block, config):
         # Rank-64 low-rank controller: *_down carries the hidden pair (2h) into the

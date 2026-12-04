@@ -17,6 +17,7 @@ import torch
 
 from tools.artifact.formats import (
     DirectFormat,
+    GgufBlockFormat,
     QuantFormat,
     get_format,
     valid_positive_fp32_word,
@@ -238,15 +239,22 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
 
 
 def import_encoded(request: PrepareRequest) -> PreparedMethod:
-    """Preserve FP8 words, including banks of independently scaled matrices."""
+    """Preserve FP8 or GGML block words, including banks of independently scaled matrices."""
     block_fp8 = request.target.format == "fp8_e4m3fn_block128x128_bf16"
+    gguf_blocks = isinstance(get_format(request.target.format), GgufBlockFormat)
     if (
-        request.target.format
-        not in ("fp8_e4m3fn_row_bf16", "fp8_e4m3fn_block128x128_bf16")
-        or len(request.target.shape) not in (2, 3)
-        or (
-            len(request.target.shape) == 3
-            and request.target.format == "fp8_e4m3fn_row_bf16"
+        gguf_blocks
+        and len(request.target.shape) not in (2, 3)
+    ) or (
+        not gguf_blocks
+        and (
+            request.target.format
+            not in ("fp8_e4m3fn_row_bf16", "fp8_e4m3fn_block128x128_bf16")
+            or len(request.target.shape) not in (2, 3)
+            or (
+                len(request.target.shape) == 3
+                and request.target.format == "fp8_e4m3fn_row_bf16"
+            )
         )
     ):
         raise ValueError("import_encoded requires an encoded matrix or bank target")

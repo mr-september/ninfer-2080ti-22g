@@ -73,6 +73,8 @@ AttentionLayerWeights bind_layer(Bindings& b, const Config& cfg, std::uint32_t i
 
     w.moe.router      = matrix("moe/router", {moe.num_experts, h}, ffn);
     w.moe.router_bias = direct(p + "moe/router_bias", {moe.num_experts});
+    w.moe.gate_up_scale = direct(p + "moe/gate_up_scale", {moe.num_experts});
+    w.moe.down_scale    = direct(p + "moe/down_scale", {moe.num_experts});
     w.moe.experts.reserve(moe.num_experts);
     for (std::uint32_t e = 0; e < moe.num_experts; ++e) {
         const auto ep = p + "moe/experts/" + std::to_string(e) + "/";

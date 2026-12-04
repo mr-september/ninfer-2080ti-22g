@@ -51,7 +51,15 @@ target_sources(ninfer_inkling2_execution PRIVATE
 target_include_directories(ninfer_inkling2_execution PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/execution/vendor)
 ninfer_internal_includes(ninfer_inkling2_execution)
-target_link_libraries(ninfer_inkling2_execution PUBLIC ninfer_ops ninfer_runtime_support ninfer::json CUDA::cublas)
+# M5: the graft gguf interface header (ops/linear/gguf/gguf_linear.h). Placed AFTER the internal
+# includes so every engine-owned core header (arena, tensor, weight, qtype) still resolves to
+# src/core; graft/include contributes only paths the engine does not provide.
+target_include_directories(ninfer_inkling2_execution PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/include)
+# The ggml archive also carries donor/arena.cu (moved from the graft target): the executor owns
+# a WorkspaceArena, and graft links execution — keeping arena.cu on the engine side of that edge
+# avoids a static-library cycle.
+target_link_libraries(ninfer_inkling2_execution PUBLIC ninfer_ops ninfer_runtime_support ninfer::json CUDA::cublas ninfer_inkling2_ggml)
 target_link_libraries(ninfer_model_runtime PUBLIC ninfer_inkling2_execution)
 
 # Inkling-2 donor graft: the donor executor compiled verbatim against the vendored kernel
@@ -66,8 +74,6 @@ target_compile_definitions(ninfer_inkling2_graft PRIVATE "NINFER_CUDA_ARCHITECTU
 target_sources(ninfer_inkling2_graft PRIVATE
   inkling2/graft/include/models/inkling2/executor.cpp
   inkling2/graft/include/models/inkling2/kv_format.cpp
-  # graft bridge: destination-side definitions (joins, Tensor ctor) + disabled-feature stubs.
-  inkling2/graft/src/graft_bridge.cpp
   # donor core implementations, compiled against the graft/include shim tree (destination owns
   # the shared types; see graft-checklist §7-§8).
   # device.cu NOT compiled: the port engine already owns the device-layer objects
@@ -75,15 +81,11 @@ target_sources(ninfer_inkling2_graft PRIVATE
   # mangled names collide 38x (LNK2005). Grafted code reads rank facts through the graft
   # CudaExecutionView; promoting donor DeviceContext into the port device layer is a pre-serve
   # task (graft-checklist §8 ledger).
-  inkling2/graft/donor/arena.cu
-  inkling2/graft/donor/device_wait.cu
   inkling2/graft/donor/growable_region.cu
   inkling2/graft/donor/vmm.cu
   inkling2/graft/donor/kv_planes.cu
-  inkling2/graft/donor/device_route.cpp
   inkling2/graft/donor/device_tier.cu
   inkling2/graft/donor/cyclic_kv_cache.cpp
-  inkling2/graft/donor/layout.cpp
   inkling2/graft/donor/mapped_host_copy.cu
   inkling2/graft/donor/config.cpp)
   # model.cpp staged in graft/donor/ but NOT compiled: it is the donor LOAD layer (artifact
@@ -112,12 +114,29 @@ file(GLOB NINFER_INKLING2_GGML_KERNELS CONFIGURE_DEPENDS
      ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/sm70/*.cu)
 target_sources(ninfer_inkling2_ggml PRIVATE
   ${NINFER_INKLING2_GGML_KERNELS}
-  inkling2/graft/gguf/gguf_linear.cpp)
+  inkling2/graft/gguf/gguf_linear.cpp
+  # Donor support objects the ggml reader calls into. These live on the ggml/engine side (not in
+  # ninfer_inkling2_graft) because graft PUBLIC-links execution, which links ggml — a symbol the
+  # ggml archive needed to resolve inside graft would close a static-library cycle. Targets that
+  # link graft still see these definitions transitively via execution -> ggml.
+  inkling2/graft/donor/arena.cu
+  inkling2/graft/donor/device_route.cpp
+  inkling2/graft/donor/device_wait.cu
+  inkling2/graft/donor/layout.cpp
+  # graft bridge: destination-side definitions (Tensor device ctor, joins) + disabled-feature
+  # stubs. Lives here (not in the graft archive) because the ggml reader calls the Tensor ctor
+  # and graft links execution -> ggml; engine-side link targets (ninfer-serve) never pull graft.
+  inkling2/graft/src/graft_bridge.cpp)
 target_include_directories(ninfer_inkling2_ggml PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/include
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/gguf
+  # graft_bridge.cpp includes donor model.h -> models/inkling2/config.h, which the engine-side
+  # vendor forwarder provides (same path the graft target uses).
+  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/execution/vendor
   ${NINFER_GGML_QUANTS_ROOT}/include
   ${NINFER_GGML_QUANTS_ROOT}/src
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+# graft_bridge.cpp includes artifact/schema.h -> nlohmann/json.hpp
+target_link_libraries(ninfer_inkling2_ggml PRIVATE ninfer::json)
 ninfer_internal_includes(ninfer_inkling2_ggml)
 target_link_libraries(ninfer_inkling2_graft PUBLIC ninfer_inkling2_execution ninfer_ops ninfer_runtime_support ninfer::json CUDA::cublas CUDA::cuda_driver)

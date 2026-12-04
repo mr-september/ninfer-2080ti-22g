@@ -18,6 +18,7 @@ from .formats import (
     DirectFormat,
     Fp8BlockFormat,
     Fp8RowFormat,
+    GgufBlockFormat,
     Nf4Format,
     NumericFormat,
     QuantFormat,
@@ -95,6 +96,28 @@ class RowPagedGeometry:
         return page * 4096 + slot * self.row_bytes
 
 
+@dataclass(frozen=True, slots=True)
+class GgufBlockGeometry:
+    """Inline GGML block stream; scale planes are always empty.
+
+    Mirrors the engine's ``GgufBlocks`` framing in ``src/core/weight_view.cpp``:
+    one contiguous block stream per matrix, blocks along the contiguous (last)
+    axis, covering ``n`` rows of ``k`` values.
+    """
+
+    n: int
+    k: int
+    row_bytes: int
+    matrices: int
+    code_bytes: int
+    payload_bytes: int
+
+    def row_offset(self, matrix: int, row: int) -> int:
+        if not 0 <= matrix < self.matrices or not 0 <= row < self.n:
+            raise ValueError("row exceeds GGML block tensor")
+        return (matrix * self.n + row) * self.row_bytes
+
+
 CONTIGUOUS_LE_V1 = Layout("contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32")))
 ROW_SPLIT_K128_V1 = Layout(
     "row_split_k128_v1",
@@ -114,6 +137,25 @@ ROW_SCALE_V1 = Layout(
 ROW_PAGED_G16_4K_V1 = Layout(
     "row_paged_g16_4k_v1", 4096, frozenset(("nf4_g16_e4m3fn",))
 )
+GGUF_BLOCKS_V1 = Layout(
+    "gguf_blocks_v1",
+    256,
+    frozenset(
+        (
+            "gguf_q4_0",
+            "gguf_q5_0",
+            "gguf_q8_0",
+            "gguf_q2_0",
+            "gguf_q2_k",
+            "gguf_q3_k",
+            "gguf_q4_k",
+            "gguf_q5_k",
+            "gguf_q6_k",
+            "gguf_mxfp4",
+            "gguf_nvfp4",
+        )
+    ),
+)
 
 LAYOUTS = MappingProxyType(
     {
@@ -124,6 +166,7 @@ LAYOUTS = MappingProxyType(
             BLOCK_SCALE_M128_K128_V1,
             ROW_SCALE_V1,
             ROW_PAGED_G16_4K_V1,
+            GGUF_BLOCKS_V1,
         )
     }
 )
@@ -287,6 +330,26 @@ def row_paged_geometry(
     )
 
 
+def gguf_geometry(
+    format: str | GgufBlockFormat, shape: Sequence[int]
+) -> GgufBlockGeometry:
+    spec = _format(format)
+    if not isinstance(spec, GgufBlockFormat):
+        raise ValueError("gguf_blocks_v1 requires a GGML block format")
+    dims = _shape(shape)
+    if len(dims) not in (2, 3):
+        raise ValueError("GGML block layout requires [N,K] or [E,N,K]")
+    n, k = dims[-2:]
+    if k % spec.elements_per_block:
+        raise ValueError(
+            f"GGML {spec.name} requires K divisible by {spec.elements_per_block}"
+        )
+    row_bytes = (k // spec.elements_per_block) * spec.block_bytes
+    matrices = dims[0] if len(dims) == 3 else 1
+    code_bytes = matrices * n * row_bytes
+    return GgufBlockGeometry(n, k, row_bytes, matrices, code_bytes, code_bytes)
+
+
 def encoded_size(
     layout: str | Layout,
     format: str | NumericFormat,
@@ -317,4 +380,6 @@ def encoded_size(
         return row_scale_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is ROW_PAGED_G16_4K_V1:
         return row_paged_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is GGUF_BLOCKS_V1:
+        return gguf_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

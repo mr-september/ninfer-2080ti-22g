@@ -52,8 +52,27 @@ class Nf4Format:
     group_size: int = 16
 
 
+@dataclass(frozen=True, slots=True)
+class GgufBlockFormat:
+    """GGML block-coded weights: inline super-blocks along the contiguous axis.
+
+    Geometry mirrors ``gguf_block_shape()`` in ``src/core/qtype.h`` (the engine is
+    the source of truth): each block covers ``elements_per_block`` values in
+    ``block_bytes`` bytes with scales inline. Names match ``src/artifact/formats.cpp``.
+    """
+
+    name: str
+    elements_per_block: int
+    block_bytes: int
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Fp8RowFormat | Fp8BlockFormat | Nf4Format
+    DirectFormat
+    | QuantFormat
+    | Fp8RowFormat
+    | Fp8BlockFormat
+    | Nf4Format
+    | GgufBlockFormat
 )
 
 
@@ -100,6 +119,35 @@ FP8_BLOCK_FORMATS = MappingProxyType(
     {FP8_E4M3FN_BLOCK128X128_BF16.name: FP8_E4M3FN_BLOCK128X128_BF16}
 )
 NF4_FORMATS = MappingProxyType({NF4_G16_E4M3FN.name: NF4_G16_E4M3FN})
+GGUF_Q4_0 = GgufBlockFormat("gguf_q4_0", 32, 18)
+GGUF_Q5_0 = GgufBlockFormat("gguf_q5_0", 32, 22)
+GGUF_Q8_0 = GgufBlockFormat("gguf_q8_0", 32, 34)
+GGUF_Q2_0 = GgufBlockFormat("gguf_q2_0", 64, 18)
+GGUF_Q2_K = GgufBlockFormat("gguf_q2_k", 256, 84)
+GGUF_Q3_K = GgufBlockFormat("gguf_q3_k", 256, 110)
+GGUF_Q4_K = GgufBlockFormat("gguf_q4_k", 256, 144)
+GGUF_Q5_K = GgufBlockFormat("gguf_q5_k", 256, 176)
+GGUF_Q6_K = GgufBlockFormat("gguf_q6_k", 256, 210)
+GGUF_MXFP4 = GgufBlockFormat("gguf_mxfp4", 32, 17)
+GGUF_NVFP4 = GgufBlockFormat("gguf_nvfp4", 64, 36)
+GGUF_BLOCK_FORMATS = MappingProxyType(
+    {
+        item.name: item
+        for item in (
+            GGUF_Q4_0,
+            GGUF_Q5_0,
+            GGUF_Q8_0,
+            GGUF_Q2_0,
+            GGUF_Q2_K,
+            GGUF_Q3_K,
+            GGUF_Q4_K,
+            GGUF_Q5_K,
+            GGUF_Q6_K,
+            GGUF_MXFP4,
+            GGUF_NVFP4,
+        )
+    }
+)
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -107,6 +155,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **FP8_ROW_FORMATS,
         **FP8_BLOCK_FORMATS,
         **NF4_FORMATS,
+        **GGUF_BLOCK_FORMATS,
     }
 )
 

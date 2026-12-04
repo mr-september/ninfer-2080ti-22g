@@ -30,6 +30,10 @@ struct AttentionLayerWeights {
 
     struct Moe {
         WeightId router, router_bias;
+        // Per-expert FP32 [experts] scales of an NVFP4 bank pair (layers 0-19 of the official
+        // pack); absent exactly when the layer's banks are not NVFP4 (the executor checks both
+        // directions against the bank qtype).
+        WeightId gate_up_scale, down_scale;
         struct Expert { WeightId gate, up, down; };
         std::vector<Expert> experts;    // top-k sigmoid routing over all experts
     } moe;

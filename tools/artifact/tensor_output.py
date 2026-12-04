@@ -18,12 +18,14 @@ from .formats import (
     DirectFormat,
     Fp8BlockFormat,
     Fp8RowFormat,
+    GgufBlockFormat,
     Nf4Format,
     QuantFormat,
     get_format,
 )
 from .layouts import (
     fp8_block_geometry,
+    gguf_geometry,
     row_scale_geometry,
     row_split_geometry,
     row_paged_geometry,
@@ -133,6 +135,22 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_plane_offset + parent_row // 128 * g.scale_columns * 2,
                 block[local.scale_plane_offset :],
+            )
+        elif isinstance(self.format, GgufBlockFormat):
+            g = gguf_geometry(self.format, obj.shape)
+            if codes.dtype is not torch.uint8 or scales.numel() != 0:
+                raise TypeError(
+                    f"{obj.id}: GGML block output takes uint8 block bytes, no scales"
+                )
+            if weight_divisor is not None:
+                raise TypeError(f"{obj.id}: GGML block output has no weight divisor")
+            if codes.dim() != 2 or codes.shape[1] != g.row_bytes:
+                raise ValueError(
+                    f"{obj.id}: GGML block codes must be [rows, {g.row_bytes}] bytes"
+                )
+            self.write_bytes(
+                g.row_offset(matrix, row_begin),
+                memoryview(codes.contiguous().numpy()).cast("B"),
             )
         else:
             raise TypeError(f"{obj.id}: direct format does not accept quantized codes")

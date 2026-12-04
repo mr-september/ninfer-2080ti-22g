@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
     std::uint64_t cap_targets            = 0;  // 0 = no cap (all windows)
     std::uint64_t trace_targets          = 0;  // print per-target nll for the first N
     std::string output;
+    bool mxfp8_kv = false;  // --kv-dtype mxfp8: the release's KV format on full-attention visits
     for (int i = 3; i < argc; ++i) {
         const std::string option = argv[i];
         const auto value         = [&] {
@@ -62,6 +63,11 @@ int main(int argc, char** argv) {
         else if (option == "--unpadded-vocab") { unpadded_override = std::stoul(value()); }
         else if (option == "--cap-targets") { cap_targets = std::stoull(value()); }
         else if (option == "--trace") { trace_targets = std::stoull(value()); }
+        else if (option == "--kv-dtype") {
+            const std::string dtype = value();
+            if (dtype == "mxfp8") { mxfp8_kv = true; }
+            else if (dtype != "f16") { throw std::invalid_argument("--kv-dtype must be f16 or mxfp8"); }
+        }
         else if (option == "--output") { output = value(); }
         else { throw std::invalid_argument("unknown option: " + option); }
     }
@@ -102,7 +108,7 @@ int main(int argc, char** argv) {
     std::vector<Device> devices(bindings.weights.size(), device.device());
     auto bound = models::resolve_weights(std::move(bindings.weights), materialized, devices);
     stage("executor");
-    models::inkling2::execution::Executor executor(config, bound, device, device.stream(), context);
+    models::inkling2::execution::Executor executor(config, bound, device, device.stream(), context, mxfp8_kv);
 
     // The donor head is cut to the unpadded vocabulary; executor.logits() honors that cut.
     std::vector<__nv_bfloat16> logits(std::size_t(config.unpadded_vocab_size));

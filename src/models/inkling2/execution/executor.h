@@ -2,8 +2,8 @@
 
 // Inkling-2-Mini single-sequence executor (M3 numerical core).
 //
-// Drives the vendored donor kernel API (execution/vendor/models/inkling2/kernels.h) with
-// engine ops::linear for quantized projections and the native artifact store for weights.
+// Drives the vendored donor kernel API (execution/vendor/models/inkling2/kernels.h) with the
+// vendored ggml vector kernels for projections and the native artifact store for weights.
 // Visit flow mirrors the donor executor 1:1 (port/m3/visit-flow.md); the GGUF table and
 // expert-delivery paths are intentionally replaced, not ported.
 //
@@ -35,7 +35,7 @@ public:
     struct Impl;  // visible so Session can befriend it (Storage access)
 
     Executor(const Config&, std::span<const BoundWeight>, DeviceContext&, cudaStream_t,
-             std::uint32_t max_context);
+             std::uint32_t max_context, bool mxfp8_kv = false);
     ~Executor();
 
     [[nodiscard]] std::unique_ptr<Session> make_session() const;
@@ -54,14 +54,17 @@ private:
 // Owns the cross-token state of one sequence.
 class Session {
 public:
-    Session(const Config&, Device, std::size_t visits, std::uint32_t max_context);
+    Session(const Config&, Device, std::size_t visits, std::uint32_t max_context,
+            bool mxfp8_kv = false);
     ~Session();
     [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
+    [[nodiscard]] std::uint64_t id() const noexcept { return id_; }  // unique per Session
     void advance(std::uint32_t steps) noexcept { length_ += steps; }
 
 private:
     friend struct Executor::Impl;
     std::uint32_t length_ = 0;
+    std::uint64_t id_;
     struct Storage;
     std::unique_ptr<Storage> store;   // KV planes + conv histories (site-addressed)
 };
