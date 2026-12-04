@@ -15,11 +15,11 @@ tags:
 
 # Inkling-2-Mini-NInfer
 
-Text-only NInfer v3 artifact of `thinkingmachines/Inkling-2-Mini` for one Turing GPU (RTX 2080 Ti, 22 GB, `sm_75`): 15.25 GB, 14.5 ms/token batch-1 decode with CUDA graphs, corpus perplexity within 0.0011 nll of a Q4_K_M GGUF of the same checkpoint that is 3.4 GB larger. The conversion is training-free and starts from the release pack; nothing is requantized from an already-quantized copy where the pack stores a native 4-bit format.
+Text-only NInfer v3 artifact of `thinkingmachines/Inkling-2-Mini` for one Turing GPU (RTX 2080 Ti, 22 GB, `sm_75`): 15.25 GB, 14.5 ms/token batch-1 decode with CUDA graphs, corpus perplexity within 0.0011 nll of a Q4_K_M GGUF of the same checkpoint that is 3.4 GB larger. The conversion is training-free and starts from the release pack.
 
 ## Model structure that drives the recipe
 
-Looped MoE: 24 stored layers run as 48 visits (prelude 0–5, core 6–17 three times, coda 18–23). Width 2304; 24 query / 8 KV heads of 128; full attention at layers 5/11/17/23, window 1024 elsewhere; sigmoid top-8-of-128 experts of width 1152; vocabulary 200,058. The release pack stores experts of layers 0–19 as NVFP4 (E4M3 scale per 16 values, per-expert global scale `amax/2688`) and layers 20–23 as MXFP8 (E4M3 codes, UE8M0 scale per 32); all dense tensors are BF16. Experts hold the bulk of the bytes and, per visit, a small part of the traffic; attention, router, controller and head weights are read on every one of the 48 visits.
+Looped MoE: 24 stored layers run as 48 visits (prelude 0–5, core 6–17 three times, coda 18–23). Width 2304; 24 query / 8 KV heads of 128; full attention at layers 5/11/17/23, window 1024 elsewhere; sigmoid top-8-of-128 experts of width 1152; vocabulary 200,058. The release pack stores experts of layers 0–19 as NVFP4 (E4M3 scale per 16 values, per-expert global scale `amax/2688`) and layers 20–23 as MXFP8 (E4M3 codes, UE8M0 scale per 32); all dense tensors are BF16. Attention, router, controller and head weights are read on every one of the 48 visits.
 
 ## Formats
 
@@ -40,11 +40,11 @@ Corpus: first 60,000 tokens of wikitext-2-raw, context 4096, stride 2048, 29 win
 | | Size (GB) | ppl | nll | Decode (ms/token) |
 |---|---|---|---|---|
 | Q4_K_M GGUF reference | 18.67 | 6.3112 | 1.84232 | 14.3 |
-| NInfer, 8-bit coda baseline | 17.65 | 6.2972 | 1.84011 | 14.7 |
+| NInfer, 8-bit coda baseline | 17.65 | 6.2972 | 1.84011 | 15.2 |
 | **NInfer, released tier set** | **15.25** | **6.3168** | **1.84321** | **14.5** |
 | NInfer, plus Q4_K attention | 14.93 | 6.3566 | 1.84950 | 13.3 |
 
-Decode is 128 steps after 16 warm-up, batch 1, graph, including a host argmax copy of 0.5 ms (launch+sync alone is 14.06 ms for the released set). The reference figure comes from the reference engine's own benchmark and a different harness. Single run each; step standard deviation 0.09–0.19 ms.
+Decode is 128 steps after 16 warm-up, batch 1, graph, including a host argmax copy of about 0.5 ms (launch+sync alone is 14.06 ms for the released set, 14.72 ms for the baseline). The reference figure comes from the reference engine's own benchmark and a different harness. Single run each; step standard deviation 0.09–0.19 ms.
 
 ## Per-tier ablation
 
