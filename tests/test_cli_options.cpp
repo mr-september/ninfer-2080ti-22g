@@ -172,6 +172,24 @@ int main() {
                "--reasoning-effort", "medium"});
     failures += check(with_effort.thinking_budget == 8 && with_effort.reasoning_effort,
                       "thinking budget did not coexist with reasoning effort");
+    const ninfer::cli::Options numeric_effort =
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--reasoning-effort", "0.35"});
+    failures += check(!numeric_effort.reasoning_effort && numeric_effort.reasoning_effort_number == 0.35,
+                      "a numeric --reasoning-effort was not kept as a number");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                             "--reasoning-effort", "0"})
+                              .enable_thinking == false,
+                      "--reasoning-effort 0 did not select the thinking-off level");
+    failures += check(rejects([] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                       "--reasoning-effort", "1.5"});
+                      }),
+                      "--reasoning-effort above 0.99 was accepted");
+    failures += check(rejects([] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                       "--reasoning-effort", "0.5", "--no-thinking"});
+                      }),
+                      "a nonzero numeric effort was accepted with --no-thinking");
     const ninfer::cli::Options dflash_vision =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--vision", "--spec", "dflash",
                "--draft-tokens", "7"});

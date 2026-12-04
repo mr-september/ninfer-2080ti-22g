@@ -119,6 +119,8 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
         return "int8";
     case ninfer::KvCacheStorage::Fp8E4M3Row256:
         return "fp8";
+    case ninfer::KvCacheStorage::Mxfp8:
+        return "mxfp8";
     }
     return "unknown";
 }
@@ -175,7 +177,18 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
         << product::format_pretty_count(
                static_cast<std::uint64_t>(std::max(context.requested_output_tokens, 0)));
     out << " | thinking ";
-    if (context.enable_thinking) {
+    if (context.reasoning_effort_level) {
+        // The model reasons at every level; level 0 only shortens it.
+        out << "effort ";
+        if (context.requested_reasoning_effort) {
+            out << requested_effort_name(context) << " (" << *context.reasoning_effort_level << ')';
+        } else {
+            out << *context.reasoning_effort_level;
+        }
+        if (context.thinking_budget) {
+            out << ", budget " << product::format_pretty_count(*context.thinking_budget);
+        }
+    } else if (context.enable_thinking) {
         out << requested_effort_name(context);
         if (context.thinking_budget) {
             out << ", budget " << product::format_pretty_count(*context.thinking_budget);
@@ -454,10 +467,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     const ninfer::ContextCacheOptions& cache      = engine.context_cache;
     const ninfer::ContextCostSummary context_cost = service.load_summary().context_cost;
 
-    const char* kv_encoding = service.fixed_kv_encoding() != nullptr ? service.fixed_kv_encoding()
-                                                                     : kv_cache_name(memory.kv_cache);
     logger_->info("capacity | KV {} tokens, {}, {} | pages {}/{} | runtime {} | free {}",
-                  product::format_pretty_count(memory.kv_capacity), kv_encoding,
+                  product::format_pretty_count(memory.kv_capacity), kv_cache_name(memory.kv_cache),
                   kv_capacity_mode_name(memory.kv_capacity_mode),
                   product::format_pretty_count(memory.kv_capacity_page_groups),
                   product::format_pretty_count(memory.kv_capacity_max_page_groups),

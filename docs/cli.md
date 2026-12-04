@@ -191,9 +191,9 @@ Only one speculative backend can be enabled per Engine. The measured configurati
   --prompt "What is 17 * 23? Answer briefly." --greedy --max-new 400
 ```
 
-For this family the CLI renders prompts with the artifact's own chat template (unless `--chat-template` names a file) and runs without speculative decoding unless `--spec` is given, which the Engine then rejects: there is no MTP, DFlash or DSpark here. `--vision`, `--grammar-file`, `--json-object`, `--json-schema-file`, `--regex`, `--choice` and `--thinking-budget` are rejected with an error naming the missing support. Reasoning is controlled with `--reasoning-effort` and `--no-thinking`; it streams to stderr and the answer to stdout, as for the other families.
+For this family the CLI renders prompts with the artifact's own chat template (unless `--chat-template` names a file) and runs without speculative decoding unless `--spec` is given, which the Engine then rejects: there is no MTP, DFlash or DSpark here. `--vision`, `--grammar-file`, `--json-object`, `--json-schema-file`, `--regex` and `--choice` are rejected with an error naming the missing support. Thinking cannot be turned off: `--reasoning-effort none|minimal|low|medium|high|xhigh|max` (levels 0, 0.1, 0.2, 0.7, 0.9, 0.99, 0.99) or a number in [0, 0.99] sets the effort the chat template carries, default `medium` (0.7, against the template's 0.9); `--no-thinking` and effort 0 select level 0, after which the model still usually writes a short thought. Reasoning streams to stderr and counts toward `--max-new`. `--thinking-budget N` is enforced: after N model tokens inside thinking messages the Engine appends a short closing text and `<|end_message|>` and masks the thinking marker for the rest of the response, so the model answers.
 
-The KV cache has a fixed layout of one sequence of `--max-context` tokens, held in full-attention planes (MXFP8) and sliding-window rings (F16), so `--kv-capacity` can only equal `--max-context` (to the page of 128 tokens), `--kv-dtype` does not apply and the summary names the family's encoding. `--prefill-chunk` is at most 512 (default 512). The decode CUDA Graph belongs to the model's executor: `--no-cuda-graph` is ignored (set `INK2_NO_GRAPHS=1` to disable it).
+The KV cache has a fixed layout of one sequence of `--max-context` tokens, held in full-attention planes (MXFP8) and sliding-window rings (F16), so `--kv-capacity` can only equal `--max-context` (to the page of 128 tokens), `--kv-dtype` does not apply and the summary reports `mxfp8`. `--prefill-chunk` is at most 512 (default 512). The decode CUDA Graph belongs to the model's executor: `--no-cuda-graph` is ignored (set `INK2_NO_GRAPHS=1` to disable it).
 ## Common options
 
 The table lists the executable defaults of this build.
@@ -216,7 +216,7 @@ The table lists the executable defaults of this build.
 | `--artifact-chat-template` | use the template stored in the artifact | off |
 | `--no-thinking` | disable thinking | template default |
 | `--thinking-budget N` | positive model-origin thinking-token cap; omitted means unlimited | unset |
-| `--reasoning-effort none\|minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template | template default |
+| `--reasoning-effort none|minimal|low|medium|high|xhigh|max` | pass an effort value to the selected template; Inkling-2-Mini also takes a number in [0, 0.99] | template default (Inkling-2-Mini: `medium`) ||minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--temperature F` | sampling temperature override | registered model/mode default |
 | `--top-p F` | nucleus-threshold override | registered model/mode default |

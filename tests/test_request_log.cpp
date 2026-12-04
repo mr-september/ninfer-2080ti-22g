@@ -285,6 +285,27 @@ int main() {
         check(default_thinking_start.find("thinking template default") != std::string::npos &&
                   default_thinking_start.find("unresolved") == std::string::npos,
               "default thinking state leaks an internal resolution detail");
+    // A family that always reasons reports the level the prompt carries, never "off".
+    RequestLogContext always_reasons    = context;
+    always_reasons.enable_thinking      = true;
+    always_reasons.reasoning_effort_level = 0.0;
+    always_reasons.requested_reasoning_effort = RequestedReasoningEffort::None;
+    const std::string level_zero = render_request_start(always_reasons).message;
+    failures += check(level_zero.find("thinking effort none (0), budget 256") != std::string::npos &&
+                          level_zero.find("off") == std::string::npos,
+                      "level-zero request start must not claim thinking is off");
+    always_reasons.reasoning_effort_level = 0.7;
+    always_reasons.requested_reasoning_effort.reset();
+    failures += check(render_request_start(always_reasons).message.find(
+                          "thinking effort 0.7, budget 256") != std::string::npos,
+                      "numeric effort missing from the request-start record");
+    failures += check(Json::parse(format_request_start_json("serve-test", 2000, always_reasons))
+                              .at("request")
+                              .at("reasoning_effort_level") == 0.7 &&
+                          !Json::parse(format_request_start_json("serve-test", 2000, context))
+                               .at("request")
+                               .contains("reasoning_effort_level"),
+                      "reasoning_effort_level must appear only for a family that reports it");
     const Json started = Json::parse(format_request_start_json("serve-test", 2000, context));
     failures +=
         check(started.at("request").at("request_id") == 7, "request id missing from start record");

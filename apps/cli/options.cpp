@@ -1,4 +1,5 @@
 #include "options.h"
+#include "product/reasoning_effort.h"
 #include "product/speculative_options.h"
 
 #include <cerrno>
@@ -64,17 +65,6 @@ KvCapacityPolicy parse_kv_capacity(const char* text) {
     return KvCapacityPolicy::explicit_capacity(parse_u32(text, "kv-capacity"));
 }
 
-ReasoningEffort parse_reasoning_effort(std::string_view text) {
-    if (text == "none") { return ReasoningEffort::None; }
-    if (text == "minimal") { return ReasoningEffort::Minimal; }
-    if (text == "high") { return ReasoningEffort::High; }
-    if (text == "max") { return ReasoningEffort::Max; }
-    if (text == "low") { return ReasoningEffort::Low; }
-    if (text == "medium") { return ReasoningEffort::Medium; }
-    if (text == "xhigh") { return ReasoningEffort::XHigh; }
-    throw std::invalid_argument("invalid reasoning-effort: " + std::string(text));
-}
-
 } // namespace
 
 std::string usage_text(const char* argv0) {
@@ -93,7 +83,7 @@ std::string usage_text(const char* argv0) {
            "       [--grammar-file FILE | --json-object | --json-schema-file FILE |\n"
            "        --regex PATTERN | --choice TEXT ...]\n"
            "       [--raw-output] [--print-token-ids] [--no-thinking] [--thinking-budget N]\n"
-           "       [--reasoning-effort none|minimal|low|medium|high|xhigh|max] [--vision]\n"
+           "       [--reasoning-effort none|minimal|low|medium|high|xhigh|max|NUMBER] [--vision]\n"
            "       [--vision-max-item-tokens N]\n"
            "       [--no-cuda-graph]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
@@ -110,6 +100,10 @@ std::string usage_text(const char* argv0) {
            "larger media is downscaled, and a smaller N shrinks the Vision workspace.\n"
            "--thinking-budget caps model-origin thinking tokens; inserted control tokens count "
            "toward --max-new.\n"
+           "--reasoning-effort NUMBER (0..0.99) is for Inkling-2-Mini, whose default is medium "
+           "(0.7; none 0, minimal 0.1, low 0.2, high 0.9, xhigh and max 0.99). Level 0 (and "
+           "--no-thinking) does not stop that model from reasoning briefly; reasoning counts "
+           "toward --max-new, and --thinking-budget closes its thinking message early.\n"
            "Startup uses " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            " MiB of planning headroom.\n"
@@ -190,7 +184,10 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--thinking-budget") {
             options.thinking_budget = parse_u32(value(arg), "thinking-budget");
         } else if (arg == "--reasoning-effort") {
-            options.reasoning_effort = parse_reasoning_effort(value(arg));
+            const auto setting =
+                product::parse_reasoning_effort_setting(value(arg), "reasoning-effort");
+            options.reasoning_effort        = setting.name;
+            options.reasoning_effort_number = setting.name ? std::nullopt : std::optional<double>(setting.number);
         } else if (arg == "--vision") {
             options.enable_vision = true;
         } else if (arg == "--vision-max-item-tokens") {
@@ -270,7 +267,13 @@ Options parse_options(int argc, char** argv) {
         *options.reasoning_effort != ReasoningEffort::None) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
     }
-    if (options.reasoning_effort == ReasoningEffort::None) options.enable_thinking = false;
+    if (options.reasoning_effort == ReasoningEffort::None || options.reasoning_effort_number == 0.0) {
+        options.enable_thinking = false;
+    }
+    if (options.enable_thinking == false && options.reasoning_effort_number &&
+        *options.reasoning_effort_number != 0.0) {
+        throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
+    }
     if (options.enable_thinking == false && options.thinking_budget) {
         throw std::invalid_argument("--thinking-budget cannot be combined with --no-thinking");
     }

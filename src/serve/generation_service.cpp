@@ -339,7 +339,14 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     const bool inkling2 = product::artifact_architecture(options_.artifact_path) ==
                           models::Architecture::Inkling2;
     inkling2_ = inkling2;
-    if (inkling2) { fixed_kv_encoding_ = "mxfp8"; }
+    if (inkling2) {
+        if (!options_.default_reasoning_effort) {
+            options_.default_reasoning_effort =
+                product::ReasoningEffortSetting::named(product::kDefaultInklingReasoningEffort);
+        }
+    } else if (options_.default_reasoning_effort) {
+        throw std::invalid_argument("--reasoning-effort applies to Inkling-2-Mini artifacts only");
+    }
     product::select_chat_template(
         engine_options, options_.chat_template_path,
         options_.artifact_chat_template || (inkling2 && options_.chat_template_path.empty()));
@@ -453,6 +460,11 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     prepared.thinking_budget     = request_options.execution.thinking.budget;
     prepared.reasoning_effort    = semantics.reasoning_effort;
     prepared.preserve_thinking   = semantics.preserve_thinking;
+    if (inkling2_) {
+        // Thinking cannot be turned off: level 0 is only the template's lowest effort.
+        prepared.reasoning_effort_level = semantics.reasoning_effort_level.value_or(
+            semantics.enable_thinking == false ? 0.0 : 0.9);
+    }
     const bool request_has_media = request.media_item_count() != 0;
     refuse_unavailable_media(request_has_media);
     prepared.lifetime = acquire_request_lifetime(deadline_policy);
@@ -486,6 +498,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         ninfer::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         prepared.enable_thinking = prompt.summary().starts_in_reasoning;
+        if (inkling2_) { prepared.enable_thinking = true; }
         if (!prompt.summary().thinking_budget_applies) {
             request_options.execution.thinking.budget.reset();
             prepared.thinking_budget.reset();

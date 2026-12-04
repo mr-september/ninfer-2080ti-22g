@@ -177,6 +177,30 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
             result.reasoning_effort = ninfer::ReasoningEffort::Max;
             break;
         }
+        if (result.reasoning_effort) {
+            result.reasoning_effort_level = product::reasoning_effort_level(*result.reasoning_effort);
+        }
+    }
+    // The server default stands in for an effort the request does not name, unless thinking was
+    // turned off (or, for a zero default, explicitly turned on).
+    if (!effort && server.default_reasoning_effort && result.enable_thinking != false) {
+        const product::ReasoningEffortSetting& fallback = *server.default_reasoning_effort;
+        if (fallback.disables_thinking()) {
+            if (!thinking) {
+                result.enable_thinking        = false;
+                result.reasoning_effort       = ninfer::ReasoningEffort::None;
+                result.reasoning_effort_level = 0.0;
+            }
+        } else {
+            result.enable_thinking        = true;
+            result.reasoning_effort_level = fallback.level();
+            if (fallback.name) {
+                result.reasoning_effort = *fallback.name;
+            } else {
+                kwargs["reasoning_effort"]      = fallback.number;
+                result.chat_template_kwargs_json = kwargs.dump();
+            }
+        }
     }
     if (request.continuation == ninfer::PromptContinuationMode::ContinueFinalAssistant &&
         result.enable_thinking == true) {

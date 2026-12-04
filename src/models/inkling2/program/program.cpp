@@ -516,6 +516,7 @@ struct ProgramImpl {
         const std::size_t scratch = executor_bytes + layout.total_bytes;
         out.workspace             = ArenaMemorySummary{scratch, scratch, scratch};
         out.kv_payload_bytes      = session_bytes;
+        out.kv_cache              = KvCacheStorage::Mxfp8;
         return out;
     }
 };

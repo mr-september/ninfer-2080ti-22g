@@ -139,7 +139,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--default-max-tokens N] [--default-thinking-budget N] "
            "[--vision] [--vision-max-item-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
            "[--chat-template FILE | --artifact-chat-template] [--lm-head-draft|--no-lm-head-draft] "
-           "[--no-thinking] [--preserve-thinking] "
+           "[--no-thinking] [--reasoning-effort NAME|NUMBER] [--preserve-thinking] "
            "[--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
@@ -177,6 +177,13 @@ std::string serve_usage_text(const char* argv0) {
            "       --host-context-mib accepts decimal MiB values that resolve to whole bytes\n"
            "       --default-thinking-budget caps model-origin thinking for enabled requests; "
            "control tokens count toward the request output limit\n"
+           "       --reasoning-effort (Inkling-2-Mini only) is the thinking effort of requests that "
+           "name none: none, minimal, low, medium, high, xhigh, max (levels 0, 0.1, 0.2, 0.7, 0.9, "
+           "0.99, 0.99) or a number in [0,0.99]; default medium. A request's own effort or "
+           "chat_template_kwargs overrides it. Level 0 (also enable_thinking:false, effort none, "
+           "Anthropic thinking disabled) does not stop the model from reasoning briefly; "
+           "reasoning counts against the output limit, and a thinking budget is enforced by "
+           "closing the thinking message early.\n"
            "       --preserve-thinking retains closed-turn assistant reasoning in later prompts\n"
            "       sampler defaults come from the loaded model and resolved thinking mode; "
            "server flags and request fields override individual values.\n"
@@ -355,6 +362,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.artifact_chat_template = true;
         } else if (arg == "--no-thinking") {
             options.enable_thinking = false;
+        } else if (arg == "--reasoning-effort") {
+            options.default_reasoning_effort = product::parse_reasoning_effort_setting(
+                require_value("--reasoning-effort"), "--reasoning-effort");
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
         } else if (arg == "--cors") {

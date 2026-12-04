@@ -3,6 +3,7 @@
 
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,6 +31,55 @@ int main() {
     int failures = 0;
 
     const ServeOptions defaults = parse({"ninfer-serve", "model.ninfer"});
+    failures += check(!defaults.default_reasoning_effort,
+                      "serve has a default effort before the family is known");
+    {
+        const ServeOptions named = parse({"ninfer-serve", "model.ninfer", "--reasoning-effort", "high"});
+        const ServeOptions number = parse({"ninfer-serve", "model.ninfer", "--reasoning-effort", "0.3"});
+        failures += check(named.default_reasoning_effort && named.default_reasoning_effort->name ==
+                                                               ninfer::ReasoningEffort::High &&
+                              named.default_reasoning_effort->level() == 0.9,
+                          "--reasoning-effort high did not parse to level 0.9");
+        failures += check(number.default_reasoning_effort && !number.default_reasoning_effort->name &&
+                              number.default_reasoning_effort->level() == 0.3,
+                          "--reasoning-effort 0.3 did not parse as a number");
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--reasoning-effort", "1"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--reasoning-effort 1 was accepted");
+        // The server default stands in for a request that names no effort, except when thinking
+        // is off.
+        GenerationRequest request;
+        auto resolve = [&](const ServeOptions& server) {
+            return resolve_prompt_semantics(request, server);
+        };
+        auto semantics = resolve(named);
+        failures += check(semantics.reasoning_effort == ninfer::ReasoningEffort::High &&
+                              semantics.reasoning_effort_level == 0.9 &&
+                              semantics.enable_thinking == true,
+                          "the named server default was not applied");
+        semantics = resolve(number);
+        failures += check(!semantics.reasoning_effort && semantics.reasoning_effort_level == 0.3 &&
+                              semantics.chat_template_kwargs_json == "{\"reasoning_effort\":0.3}",
+                          "the numeric server default did not reach the template parameters");
+        request.reasoning_effort = RequestedReasoningEffort::Low;
+        semantics                = resolve(named);
+        failures += check(semantics.reasoning_effort == ninfer::ReasoningEffort::Low,
+                          "a request effort did not override the server default");
+        request.reasoning_effort = std::nullopt;
+        request.enable_thinking  = false;
+        semantics                = resolve(named);
+        failures += check(!semantics.reasoning_effort && semantics.enable_thinking == false,
+                          "the server default was applied to a thinking-off request");
+        request.enable_thinking = std::nullopt;
+        ServeOptions off        = named;
+        off.default_reasoning_effort = ninfer::product::ReasoningEffortSetting::named(ninfer::ReasoningEffort::None);
+        semantics = resolve(off);
+        failures += check(semantics.enable_thinking == false &&
+                              semantics.reasoning_effort == ninfer::ReasoningEffort::None,
+                          "a level-0 server default did not select thinking off");
+    }
     failures += check(defaults.allow_prefix_reuse, "prefix reuse is not enabled by default");
     failures +=
         check(!defaults.preserve_thinking, "thinking history is unexpectedly preserved by default");

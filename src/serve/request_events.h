@@ -27,6 +27,8 @@ struct RequestLogContext {
     bool enable_thinking  = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
+    // Set for a family whose reasoning cannot be turned off (Inkling-2-Mini).
+    std::optional<double> reasoning_effort_level;
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;
     ninfer::ResolvedSamplingParameters sampling;

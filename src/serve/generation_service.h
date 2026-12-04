@@ -112,6 +112,8 @@ struct PreparedRequest {
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
+    // Inkling-2-Mini: the effort level the prompt carries; unset for other families.
+    std::optional<double> reasoning_effort_level;
     std::optional<bool> preserve_thinking;
     std::shared_ptr<RequestLifetime> lifetime;
 };
@@ -139,10 +141,6 @@ public:
     [[nodiscard]] ninfer::RuntimeStats runtime_stats() const { return engine_->runtime_stats(); }
 
     [[nodiscard]] bool is_available() const { return engine_->is_available(); }
-
-    // The KV encoding of a family that fixes its own (Inkling-2), which the Engine's KvCacheStorage
-    // summary cannot name; null when the Engine option and its summary apply.
-    [[nodiscard]] const char* fixed_kv_encoding() const noexcept { return fixed_kv_encoding_; }
 
     [[nodiscard]] ninfer::MediaCacheSummary media_cache_summary() const {
         return engine_->media_cache_summary();
@@ -190,7 +188,6 @@ private:
 
     ServeOptions options_;
     std::size_t host_context_default_bytes_ = 0;
-    const char* fixed_kv_encoding_          = nullptr;
     bool inkling2_                          = false;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;

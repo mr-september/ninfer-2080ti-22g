@@ -18,6 +18,8 @@ using MediaAcquirer = std::function<ninfer::OwnedMedia(const ContentPart&)>;
 struct ResolvedPromptSemantics {
     std::optional<bool> enable_thinking;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
+    // The level the prompt asks for when the request or the server default names an effort.
+    std::optional<double> reasoning_effort_level;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
 };

@@ -6,6 +6,7 @@
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
 #include "product/prompt_input/prompt_input.h"
+#include "product/reasoning_effort.h"
 #include "product/speculative_options.h"
 
 #include "ninfer/engine.h"
@@ -88,6 +89,8 @@ std::string format_kv_cache(ninfer::KvCacheStorage storage) {
         return "int8-group64";
     case ninfer::KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
+    case ninfer::KvCacheStorage::Mxfp8:
+        return "mxfp8";
     }
     return "unknown";
 }
@@ -168,7 +171,7 @@ private:
 
 void print_generation_summary(const ninfer::GenerationResult& result,
                               const ninfer::ResolvedSamplingParameters& sampling,
-                              const ninfer::MemorySummary& memory, bool inkling2) {
+                              const ninfer::MemorySummary& memory) {
     print_stage("prepare", "request preparation", result.timings.prepare_seconds);
     print_stage("generate", "vision", result.timings.vision_seconds);
     print_stage("generate", "text prefill", result.timings.prefill_seconds);
@@ -224,9 +227,7 @@ void print_generation_summary(const ninfer::GenerationResult& result,
         print_metric("expert CPU workers", std::to_string(memory.moe->cpu_workers));
     }
     print_metric("gpu sequence used", format_arena_used(memory.sequence));
-    // Inkling-2 fixes its own KV encoding; the Engine option and its summary field do not apply.
-    print_metric("kv cache dtype", inkling2 ? "mxfp8 on full-attention visits (fixed by the family)"
-                                            : format_kv_cache(memory.kv_cache));
+    print_metric("kv cache dtype", format_kv_cache(memory.kv_cache));
     print_metric("kv cache payload", format_bytes(memory.kv_payload_bytes));
     print_metric("gpu workspace peak", format_arena_peak(memory.workspace));
     print_metric("runtime reservation", format_bytes(memory.runtime_reservation_bytes));
@@ -301,6 +302,8 @@ int main(int argc, char** argv) {
     ninfer::product::StartupLogRenderer startup_log(logging);
 
     try {
+        const bool inkling2 = ninfer::product::artifact_architecture(cli.artifact_path) ==
+                              ninfer::models::Architecture::Inkling2;
 
         ninfer::PromptInput input =
             cli.messages_path.empty()
@@ -308,6 +311,18 @@ int main(int argc, char** argv) {
                 : ninfer::product::prompt_from_messages(cli.messages_path, cli.enable_thinking,
                                                         cli.enable_vision);
         input.options.reasoning_effort = cli.reasoning_effort;
+        if (cli.reasoning_effort_number && *cli.reasoning_effort_number != 0.0) {
+            if (!inkling2) {
+                throw std::invalid_argument(
+                    "a numeric --reasoning-effort applies to Inkling-2-Mini artifacts only");
+            }
+            std::ostringstream kwargs;
+            kwargs << "{\"reasoning_effort\":" << std::setprecision(15)
+                   << *cli.reasoning_effort_number << '}';
+            input.options.chat_template_kwargs_json = kwargs.str();
+        } else if (inkling2 && !cli.reasoning_effort && cli.enable_thinking != false) {
+            input.options.reasoning_effort = ninfer::product::kDefaultInklingReasoningEffort;
+        }
 
         ninfer::RequestOptions request;
         if (cli.json_object)
@@ -337,8 +352,6 @@ int main(int argc, char** argv) {
         engine_options.artifact_path      = cli.artifact_path;
         // Inkling-2 has its own chat template and no speculative decoding: unless a flag chose
         // otherwise, it takes the artifact's template and runs without a draft.
-        const bool inkling2 = ninfer::product::artifact_architecture(cli.artifact_path) ==
-                              ninfer::models::Architecture::Inkling2;
         ninfer::product::select_chat_template(
             engine_options, cli.chat_template_path,
             cli.artifact_chat_template || (inkling2 && cli.chat_template_path.empty()));
@@ -395,7 +408,7 @@ int main(int argc, char** argv) {
             }
             std::cerr << '\n';
         }
-        print_generation_summary(result, sampling, engine.memory_summary(), inkling2);
+        print_generation_summary(result, sampling, engine.memory_summary());
         return 0;
     } catch (const std::exception& error) {
         logger->error("{}", ninfer::product::format_pretty_text(error.what()));

@@ -47,6 +47,8 @@ struct Options {
     std::optional<bool> enable_thinking;
     std::optional<std::uint32_t> thinking_budget;
     std::optional<ReasoningEffort> reasoning_effort;
+    // A numeric effort (Inkling-2-Mini only); exclusive with reasoning_effort.
+    std::optional<double> reasoning_effort_number;
 
     std::vector<TokenId> stop_token_ids;
     std::vector<StopString> stop_strings;
