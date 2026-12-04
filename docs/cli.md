@@ -182,6 +182,18 @@ For Qwen3.8-27B artifacts containing the DFlash2 companion weights, select `--sp
 
 Only one speculative backend can be enabled per Engine. The measured configuration in [Turing port](turing-port.md#current-performance) uses MTP with three draft tokens and the optimized proposal head. DFlash2 draft count seven forms block length eight; fifteen uses the maximum supported block length sixteen.
 
+## Inkling-2-Mini
+
+`ninfer` runs `Inkling2LoopForCausalLM` artifacts for text chat and generation, one request at a time:
+
+```bash
+./build/release/apps/ninfer out/inkling2/inkling_2_mini_official.ninfer \
+  --prompt "What is 17 * 23? Answer briefly." --greedy --max-new 400
+```
+
+For this family the CLI renders prompts with the artifact's own chat template (unless `--chat-template` names a file) and runs without speculative decoding unless `--spec` is given, which the Engine then rejects: there is no MTP, DFlash or DSpark here. `--vision`, `--grammar-file`, `--json-object`, `--json-schema-file`, `--regex`, `--choice` and `--thinking-budget` are rejected with an error naming the missing support. Reasoning is controlled with `--reasoning-effort` and `--no-thinking`; it streams to stderr and the answer to stdout, as for the other families.
+
+The KV cache has a fixed layout of one sequence of `--max-context` tokens, held in full-attention planes (MXFP8) and sliding-window rings (F16), so `--kv-capacity` can only equal `--max-context` (to the page of 128 tokens), `--kv-dtype` does not apply and the summary names the family's encoding. `--prefill-chunk` is at most 512 (default 512). The decode CUDA Graph belongs to the model's executor: `--no-cuda-graph` is ignored (set `INK2_NO_GRAPHS=1` to disable it).
 ## Common options
 
 The table lists the executable defaults of this build.
