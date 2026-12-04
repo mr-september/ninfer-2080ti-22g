@@ -349,6 +349,13 @@ def inkling_2_mini_gguf_blocks(model, recipe, sources):
                 "relative_projection",
             ):
                 _assign(recipe, name, Q8)
+    # The DSpark drafter's matrices arrive as GGML blocks (the source's tier); its vectors and the
+    # Markov embedding keep the direct formats the builder declares.
+    for name, parameter in model.parameters.items():
+        if name.startswith("dspark/") and parameter.projection:
+            recipe.assign(
+                name, format=parameter.source.encoded_format, method=import_encoded
+            )
 
 
 RECIPES = {

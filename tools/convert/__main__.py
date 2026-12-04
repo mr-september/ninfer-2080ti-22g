@@ -18,6 +18,7 @@ from .qwen3_5 import build_model as build_qwen3_5
 from .qwen4_exp import build_model as build_qwen4_exp
 from .recipe import Recipe
 from .sources.gguf import GGUFSource
+from .sources.inkling2_drafter import open_drafter
 from .sources.inkling2_pack import Inkling2Pack, TIERS
 from .sources.safetensors import SafetensorsSource
 
@@ -120,12 +121,13 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="NAME=PATH",
-        help="named source such as quantized, dflash or dflash2",
+        help="named source such as quantized, dflash or dflash2 (Inkling-2 dspark: the "
+        "release's mtp.safetensors or a llama.cpp dflash .gguf)",
     )
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2",
+        help="comma-separated text,vision,mtp,dflash,dflash2 (Inkling-2: text,dspark)",
     )
     parser.add_argument(
         "--resource",
@@ -145,7 +147,8 @@ def main(argv=None):
         default=[],
         metavar="ROLE=TYPE",
         help="official Inkling-2 pack tier override; roles and allowed types: "
-        + "; ".join(f"{role}: {'/'.join(allowed)} (default {default})" for role, (default, allowed) in TIERS.items()),
+        + "; ".join(f"{role}: {'/'.join(allowed)} (default {default})" for role, (default, allowed) in TIERS.items())
+        + "; drafter: the DSpark drafter's matrices from mtp.safetensors, any block type (default q8_0)",
     )
     parser.add_argument("--proposal-rows", type=int, default=131072)
     parser.add_argument("--ranking", type=Path, default=DEFAULT_RANKING)
@@ -182,13 +185,28 @@ def main(argv=None):
                 raise ValueError("a .gguf model requires --resources")
             if args.proposal:
                 raise ValueError("the Inkling-2 path has no indexed proposal head")
+            drafter_tier = tiers.pop("drafter", "q8_0")
             if tiers and not pack:
                 raise ValueError("--tier applies to the official Inkling-2 pack only")
+            if set(components) - {"text", "dspark"}:
+                raise ValueError("the Inkling-2 path has the components text and dspark")
+            if "dspark" in components and "dspark" not in paths:
+                raise ValueError("--components dspark requires --source dspark=PATH")
+            if "dspark" in paths and "dspark" not in components:
+                raise ValueError("--source dspark=PATH requires --components text,dspark")
             base = stack.enter_context(
                 Inkling2Pack(args.model, tiers) if pack else GGUFSource(args.model)
             )
+            drafter = (
+                stack.enter_context(open_drafter(paths["dspark"], drafter_tier))
+                if "dspark" in components
+                else None
+            )
             model = build_inkling2(
-                base, resource_dir=resources, resource_overrides=overrides
+                base,
+                resource_dir=resources,
+                resource_overrides=overrides,
+                drafter=drafter,
             )
             sources = {"tiers": base.tiers} if pack else {}
             recipe = Recipe(model)
@@ -196,6 +214,10 @@ def main(argv=None):
             if args.override:
                 _function(args.override)(model, recipe, sources)
             base_provenance = {"base": {"path": str(args.model)}}
+            if drafter is not None:
+                base_provenance["dspark"] = {"path": str(paths["dspark"])}
+                if not str(paths["dspark"]).endswith(".gguf"):
+                    base_provenance["dspark"]["tier"] = drafter_tier
         else:
             base = stack.enter_context(SafetensorsSource(args.model))
             sources = SourceInputs(base, paths, stack)

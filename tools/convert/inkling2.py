@@ -398,6 +398,7 @@ def build_model(
     *,
     resource_dir: str | Path,
     resource_overrides: Mapping[str, str | Path] | None = None,
+    drafter=None,
 ) -> Model:
     config = text_config(store.metadata)
     refs, resources, count, special = load_resources(
@@ -431,4 +432,88 @@ def build_model(
     )
     for block in range(config["num_hidden_layers"]):
         builder.block(f"text/layers/{block}/", block, config)
+    if drafter is not None:
+        _dspark(model, drafter, config)
     return model
+
+
+def visit_count(config: dict) -> int:
+    loop = config["loop"]
+    return config["num_hidden_layers"] + (loop["end"] - loop["start"]) * (loop["count"] - 1)
+
+
+def dspark_config(drafter, config: dict) -> dict:
+    """The drafter source's `dspark` component config, checked against the text model."""
+    out = dict(drafter.config)
+    if drafter.hidden_size != config["hidden_size"]:
+        raise ValueError("the drafter's width differs from the model's")
+    targets = out["target_layer_ids"]
+    total = visit_count(config)
+    if (len(targets) < 2 or targets != sorted(set(targets)) or targets[0] < 1
+            or targets[-1] != total):
+        raise ValueError("the drafter's target_layer_ids must name layer visits in order, the last "
+                         "the final hidden state")
+    return out
+
+
+def _dspark(model: Model, drafter, config: dict) -> None:
+    """The drafter's parameters: matrices as the source gives them (GGML blocks), vectors FP32, the
+    Markov embedding BF16 cut to the text model's vocabulary (the rows past it are never drafted),
+    every parameter its own object so that no text object moves."""
+    drafted = dspark_config(drafter, config)
+    model.components["dspark"] = {"config": drafted, "target": "text"}
+    h = config["hidden_size"]
+    unpadded = config["unpadded_vocab_size"]
+    heads, kv_heads, d = (drafted["num_attention_heads"], drafted["num_key_value_heads"],
+                          drafted["head_dim"])
+    width, rank = drafted["intermediate_size"], drafted["markov_rank"]
+    layers, taps = drafted["num_hidden_layers"], len(drafted["target_layer_ids"])
+
+    def matrix(name, tensor, shape, input):
+        source = drafter.tensor(tensor)
+        if source.encoded_format is None:
+            raise ValueError(f"{tensor}: a drafter matrix must be GGML blocks")
+        model.add(Parameter(name, shape, _checked(source, shape, name), None, (input,),
+                            residency="text"))
+
+    def vector(name, tensor, shape, direct="fp32", rows=None):
+        source = drafter.tensor(tensor)
+        if rows is not None:
+            source = select_rows(source, rows)
+        model.add(Parameter(name, shape, _checked(source, shape, name), None, (), direct,
+                            residency="text"))
+
+    vector("dspark/fuse", "dspark_fuse.weight", (layers + 1, taps))
+    vector("dspark/context_norm", "dspark_norm.weight", (h,))
+    vector("dspark/final_norm", "output_norm.weight", (h,))
+    vector("dspark/mask_embedding", "mask_embd.weight", (h,))
+    vector("dspark/markov_embed", "markov_w1.weight", (unpadded, rank), "bf16",
+           rows=((0, unpadded),))
+    vector("dspark/joint", "joint_proj.weight", (3 * rank, 2 * rank + 2 * h))
+    vector("dspark/joint_bias", "joint_proj.bias", (3 * rank,))
+    vector("dspark/hidden_out", "dspark_hidden_out.weight", (h, rank))
+    vector("dspark/hidden_out_bias", "dspark_hidden_out.bias", (h,))
+    for b in range(layers):
+        g, p = f"blk.{b}.", f"dspark/layers/{b}/"
+        a = p + "attention/"
+        vector(p + "context_norm", g + "dflare_norm.weight", (h,))
+        vector(p + "attention_norm", g + "attn_norm.weight", (h,))
+        vector(p + "ffn_norm", g + "ffn_norm.weight", (h,))
+        matrix(a + "query", g + "attn_q.weight", (heads * d, h), p + "attention_input")
+        matrix(a + "key", g + "attn_k.weight", (kv_heads * d, h), p + "attention_input")
+        matrix(a + "value", g + "attn_v.weight", (kv_heads * d, h), p + "attention_input")
+        matrix(a + "output", g + "attn_output.weight", (h, heads * d), a + "output_input")
+        matrix(a + "context_key", g + "attn_k_ctx.weight", (kv_heads * d, h), p + "context_input")
+        matrix(a + "context_value", g + "attn_v_ctx.weight", (kv_heads * d, h), p + "context_input")
+        vector(a + "query_norm", g + "attn_q_norm.weight", (d,))
+        vector(a + "key_norm", g + "attn_k_norm.weight", (d,))
+        vector(a + "context_key_norm", g + "attn_k_ctx_norm.weight", (d,))
+        matrix(p + "mlp/gate", g + "ffn_gate.weight", (width, h), p + "mlp_input")
+        matrix(p + "mlp/up", g + "ffn_up.weight", (width, h), p + "mlp_input")
+        matrix(p + "mlp/down", g + "ffn_down.weight", (h, width), p + "mlp_product")
+
+
+def _checked(source, shape, name):
+    if tuple(source.shape) != tuple(shape):
+        raise ValueError(f"{name}: source shape {source.shape} != {tuple(shape)}")
+    return source
