@@ -47,6 +47,7 @@ int main(int argc, char** argv) {
     std::uint64_t trace_targets          = 0;  // print per-target nll for the first N
     std::string output;
     bool mxfp8_kv = false;  // --kv-dtype mxfp8: the release's KV format on full-attention visits
+    std::uint64_t fingerprint_steps = 0;  // --fingerprint N: hash the logits of N decode steps, then exit
     for (int i = 3; i < argc; ++i) {
         const std::string option = argv[i];
         const auto value         = [&] {
@@ -63,6 +64,7 @@ int main(int argc, char** argv) {
             if (dtype == "mxfp8") { mxfp8_kv = true; }
             else if (dtype != "f16") { throw std::invalid_argument("--kv-dtype must be f16 or mxfp8"); }
         }
+        else if (option == "--fingerprint") { fingerprint_steps = std::stoull(value()); }
         else if (option == "--output") { output = value(); }
         else { throw std::invalid_argument("unknown option: " + option); }
     }
@@ -95,6 +97,27 @@ int main(int argc, char** argv) {
 
     // The donor head is cut to the unpadded vocabulary; executor.logits() honors that cut.
     std::vector<__nv_bfloat16> logits(std::size_t(config.unpadded_vocab_size));
+    if (fingerprint_steps != 0) {
+        // Bit-identity probe for the decode path: FNV-1a over the bf16 logits of each step.
+        if (fingerprint_steps > tokens.size() || fingerprint_steps > context) {
+            throw std::invalid_argument("--fingerprint exceeds the ids stream or --context");
+        }
+        auto session           = executor.make_session();
+        std::uint64_t hash     = 1469598103934665603ull;
+        for (std::uint64_t i = 0; i < fingerprint_steps; ++i) {
+            executor.decode_step(*session, tokens[i], std::int64_t(i));
+            cudaStreamSynchronize(device.stream());
+            cudaMemcpy(logits.data(), executor.logits(), logits.size() * sizeof(__nv_bfloat16),
+                       cudaMemcpyDeviceToHost);
+            const auto* bytes = reinterpret_cast<const unsigned char*>(logits.data());
+            for (std::size_t b = 0; b < logits.size() * sizeof(__nv_bfloat16); ++b) {
+                hash = (hash ^ bytes[b]) * 1099511628211ull;
+            }
+        }
+        std::printf("fingerprint %016llx steps %llu\n", static_cast<unsigned long long>(hash),
+                    static_cast<unsigned long long>(fingerprint_steps));
+        return 0;
+    }
     std::vector<float> scores;
     perplexity::ScoreAggregate aggregate;
     struct WindowRow {
