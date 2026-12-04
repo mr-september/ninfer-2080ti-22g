@@ -36,7 +36,7 @@ namespace kv128 = ops::kv128;
 
 namespace {
 
-constexpr int kHistory = 4;  // conv-history slots per site (reference Executor::kHistory)
+constexpr int kHistory = int(kVerifyRows) + 3;  // conv-history slots per site (see executor.h)
 constexpr int kHead    = 128;
 constexpr int kTaps    = 4;
 constexpr int kSplitsSliding = 16;  // a sliding visit's key splits (donor decode_splits_sliding)
@@ -165,11 +165,12 @@ std::vector<std::uint32_t> visit_layers(const Config& cfg) {
 }
 
 Session::Session(const Config& cfg, Device device, std::size_t visit_count,
-                 std::uint32_t max_context, bool mxfp8_kv)
+                 std::uint32_t max_context, bool mxfp8_kv, std::uint32_t max_rows)
     : id_([] { static std::uint64_t next = 0; return ++next; }()),
       store(std::make_unique<Storage>()) {
     const auto layers = visit_layers(cfg);
-    const int kvd = int(cfg.key_width()), window = int(cfg.sliding_window), hidden = int(cfg.hidden_size);
+    const int kvd = int(cfg.key_width()), hidden = int(cfg.hidden_size);
+    const int ring_slots = int(cfg.sliding_window) + int(max_rows);  // a sliding visit's ring
     std::size_t kv_elems = 0, hist_floats = 0;
     store->kp.resize(visit_count);
     store->vp.resize(visit_count);
@@ -178,7 +179,7 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
     store->site.resize(visit_count);
     for (std::size_t v = 0; v < visit_count; ++v) {
         const bool full  = cfg.is_full_attention(layers[v]);
-        const int  slots = full ? int(max_context) : window;
+        const int  slots = full ? int(max_context) : ring_slots;
         kv_elems    += 2 * std::size_t(cfg.num_key_value_heads) * slots * kHead;
         hist_floats += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
     }
@@ -190,8 +191,8 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
     auto* hi = static_cast<float*>(store->history.data());
     for (std::size_t v = 0; v < visit_count; ++v) {
         const bool full  = cfg.is_full_attention(layers[v]);
-        const int  slots = full ? int(max_context) : window;
-        store->ring[v] = full ? 0 : window;
+        const int  slots = full ? int(max_context) : ring_slots;
+        store->ring[v] = full ? 0 : ring_slots;
         store->head_stride[v] = std::int64_t(slots) * kHead;
         store->kp[v] = kv;
         store->vp[v] = kv + std::size_t(cfg.num_key_value_heads) * slots * kHead;
@@ -247,6 +248,7 @@ struct Executor::Impl {
     float eps, softcap, scale;
     std::uint32_t max_ctx;
     bool mxfp8_kv;
+    std::uint32_t max_rows;
     std::vector<LPlan> layers;
     std::vector<VPlan> visits;
     Mat head_mat;
@@ -308,7 +310,7 @@ struct Executor::Impl {
     } st;
 
     Impl(const Config& cfg, std::span<const BoundWeight> weights, DeviceContext& device,
-         cudaStream_t s, std::uint32_t max_context, bool mxfp8)
+         cudaStream_t s, std::uint32_t max_context, bool mxfp8, std::uint32_t rows)
         : config(cfg), bound(weights), stream(s), dev(device.device()),
           view(device.execution_view()),
           hidden(int(cfg.hidden_size)), q_heads(int(cfg.num_attention_heads)),
@@ -318,6 +320,7 @@ struct Executor::Impl {
           top_k(int(cfg.moe.num_experts_per_tok)), width(int(cfg.moe.intermediate_size)),
           eps(cfg.rms_norm_eps), softcap(cfg.final_logit_softcapping),
           scale(1.0f / std::sqrt(float(cfg.head_dim))), max_ctx(max_context), mxfp8_kv(mxfp8),
+          max_rows(rows),
           arena_backing(dev, 32u << 20),
           arena(MemorySpan{arena_backing.data(), arena_backing.size(), dev}) {
         kvd = kv_heads * head_dim;
@@ -1011,14 +1014,14 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
 
 Executor::Executor(const Config& cfg, std::span<const BoundWeight> weights,
                    DeviceContext& device, cudaStream_t stream, std::uint32_t max_context,
-                   bool mxfp8_kv)
-    : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, mxfp8_kv)) {}
+                   bool mxfp8_kv, std::uint32_t max_rows)
+    : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, mxfp8_kv, max_rows)) {}
 
 Executor::~Executor() = default;
 
 std::unique_ptr<Session> Executor::make_session() const {
     return std::make_unique<Session>(impl->config, impl->dev, impl->visits.size(), impl->max_ctx,
-                                     impl->mxfp8_kv);
+                                     impl->mxfp8_kv, impl->max_rows);
 }
 
 void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t position) {

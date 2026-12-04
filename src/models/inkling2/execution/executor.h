@@ -30,12 +30,20 @@ namespace ninfer::models::inkling2::execution {
 
 class Session;    // owns KV planes, conv histories; one per sequence
 
+// Rows per call. A call carries up to `max_rows` rows of one sequence; the Session's sliding rings
+// hold window + max_rows slots so that a call's writes never reach a key an earlier row of the same
+// call still reads, and its convolution histories hold kVerifyRows + 3 slots (a call of w rows
+// reads the 3 positions before its first row while writing w slots; w <= kVerifyRows).
+inline constexpr std::uint32_t kVerifyRows   = 8;   // widest speculative verification
+inline constexpr std::uint32_t kPrefillChunk = 512; // prompt rows per prefill call
+
 class Executor {
 public:
     struct Impl;  // visible so Session can befriend it (Storage access)
 
     Executor(const Config&, std::span<const BoundWeight>, DeviceContext&, cudaStream_t,
-             std::uint32_t max_context, bool mxfp8_kv = false);
+             std::uint32_t max_context, bool mxfp8_kv = false,
+             std::uint32_t max_rows = kVerifyRows);
     ~Executor();
 
     [[nodiscard]] std::unique_ptr<Session> make_session() const;
@@ -55,7 +63,7 @@ private:
 class Session {
 public:
     Session(const Config&, Device, std::size_t visits, std::uint32_t max_context,
-            bool mxfp8_kv = false);
+            bool mxfp8_kv, std::uint32_t max_rows);
     ~Session();
     [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
     [[nodiscard]] std::uint64_t id() const noexcept { return id_; }  // unique per Session
