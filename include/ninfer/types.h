@@ -632,6 +632,9 @@ private:
 
 struct PromptSummary {
     bool starts_in_reasoning    = false;
+    // A thinking budget set on the request is enforced. Qwen: the prompt opens a thinking block.
+    // Inkling-2-Mini: always, because the model opens its own thinking message.
+    bool thinking_budget_applies = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
 };
