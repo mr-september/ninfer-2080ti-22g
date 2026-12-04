@@ -24,6 +24,7 @@ struct LoadPlan::Impl {
     std::vector<PendingWeight> pending;
     const artifact::Reader* reader = nullptr;
     artifact::PreparedResources prepared_resources;
+    qwen::FrontendResources resources;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -38,6 +39,8 @@ const LoadOptions& LoadPlan::options() const { return impl_->options; }
 
 const ModelWeights& LoadPlan::weights() const { return impl_->weights; }
 
+const qwen::FrontendResources& LoadPlan::resources() const { return impl_->resources; }
+
 LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
                    std::uint32_t unpadded_vocab_override) {
     auto out     = std::make_unique<LoadPlan::Impl>();
@@ -49,6 +52,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     Bindings bindings(binder);
     out->weights.text       = loading::bind_text(bindings, out->config);
     out->pending            = std::move(bindings.weights);
+    out->resources          = loading::bind_resources(binder, out->config);
     out->prepared_resources = std::move(binder).finish();
     return LoadPlan(std::move(out));
 }
@@ -97,7 +101,7 @@ std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&& plan, DeviceContext&
     auto bound   = resolve_weights(std::move(data->pending), backing, plan.devices_);
     return std::unique_ptr<Model>(new Model(std::move(data->config), data->options,
                                             std::move(data->weights), std::move(bound),
-                                            std::move(backing)));
+                                            std::move(data->resources), std::move(backing)));
 }
 
 } // namespace ninfer::models::inkling2

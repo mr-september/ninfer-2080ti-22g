@@ -23,6 +23,7 @@ public:
     [[nodiscard]] const Config& config() const;
     [[nodiscard]] const LoadOptions& options() const;
     [[nodiscard]] const ModelWeights& weights() const;
+    [[nodiscard]] const qwen::FrontendResources& resources() const;
     [[nodiscard]] artifact::MaterializationPlan placement(Device cuda) const;
 
     struct Impl;

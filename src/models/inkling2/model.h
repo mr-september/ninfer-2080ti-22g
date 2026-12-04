@@ -1,6 +1,7 @@
 #pragma once
 
 #include "artifact/materializer.h"
+#include "models/common/qwen/frontend/resources.h"
 #include "models/common/weights.h"
 #include "models/inkling2/port_config.h"
 #include "models/inkling2/weights.h"
@@ -33,6 +34,9 @@ public:
 
     [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
 
+    // Byte views into the backing; the tokenizer owns its tables.
+    [[nodiscard]] const qwen::FrontendResources& resources() const noexcept { return resources_; }
+
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
 
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
@@ -45,7 +49,7 @@ private:
     friend std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                     const StartupObserver*);
     Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
-          artifact::MaterializedArtifact backing);
+          qwen::FrontendResources resources, artifact::MaterializedArtifact backing);
 
     // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
     artifact::MaterializedArtifact backing_;
@@ -53,6 +57,7 @@ private:
     LoadOptions options_;
     ModelWeights weights_;
     std::vector<BoundWeight> bound_;
+    qwen::FrontendResources resources_;
 };
 
 } // namespace ninfer::models::inkling2

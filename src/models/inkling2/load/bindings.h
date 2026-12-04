@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/bindings.h"
+#include "models/common/qwen/frontend/resources.h"
 #include "models/inkling2/port_config.h"
 #include "models/inkling2/weights.h"
 
@@ -13,5 +14,8 @@ namespace ninfer::models::inkling2::loading {
 [[nodiscard]] AttentionLayerWeights bind_layer(Bindings& bindings, const Config& config,
                                                std::uint32_t layer);
 [[nodiscard]] TextWeights bind_text(Bindings& bindings, const Config& config);
+
+// The tokenizer, chat template and generation config stored with the text component.
+[[nodiscard]] qwen::FrontendResources bind_resources(artifact::Binder& binder, const Config& config);
 
 } // namespace ninfer::models::inkling2::loading

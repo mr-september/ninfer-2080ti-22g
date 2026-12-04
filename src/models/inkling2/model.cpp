@@ -5,9 +5,10 @@
 namespace ninfer::models::inkling2 {
 
 Model::Model(Config config, LoadOptions options, ModelWeights weights,
-             std::vector<BoundWeight> bound, artifact::MaterializedArtifact backing)
+             std::vector<BoundWeight> bound, qwen::FrontendResources resources,
+             artifact::MaterializedArtifact backing)
     : backing_(std::move(backing)), config_(std::move(config)), options_(options),
-      weights_(std::move(weights)), bound_(std::move(bound)) {}
+      weights_(std::move(weights)), bound_(std::move(bound)), resources_(std::move(resources)) {}
 
 Model::~Model() = default;
 

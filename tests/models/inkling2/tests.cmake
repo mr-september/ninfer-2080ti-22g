@@ -13,3 +13,9 @@ set_tests_properties(ninfer_inkling2_chat_template_test PROPERTIES SKIP_RETURN_C
 ninfer_add_test(ninfer_inkling2_output_session_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_output_session.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core ninfer::json)
+
+ninfer_add_test(ninfer_inkling2_frontend_artifact_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_artifact.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_runtime ninfer_core ninfer::json)
+set_tests_properties(ninfer_inkling2_frontend_artifact_test PROPERTIES SKIP_RETURN_CODE 77)
