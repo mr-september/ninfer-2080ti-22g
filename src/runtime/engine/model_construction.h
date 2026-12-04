@@ -5,6 +5,7 @@
 #include "models/qwen3_5/program/runtime_types.h"
 #include "models/qwen4_exp/program/runtime_types.h"
 
+#include <type_traits>
 #include <variant>
 
 namespace ninfer::runtime {
@@ -14,6 +15,37 @@ namespace ninfer::runtime {
 // Finite architecture dispatch ends at Engine startup; inner execution remains statically typed.
 using ActiveModel = std::variant<std::unique_ptr<ModelInstance<models::qwen3_5::RuntimeTypes>>,
                                  std::unique_ptr<ModelInstance<models::qwen4_exp::RuntimeTypes>>>;
+
+namespace detail {
+
+template <class... Ts>
+struct TypeList {};
+
+template <class Seen, class... Rest>
+struct UniqueTypes;
+
+template <class... Seen>
+struct UniqueTypes<TypeList<Seen...>> {
+    using type = std::variant<Seen...>;
+};
+
+template <class... Seen, class T, class... Rest>
+struct UniqueTypes<TypeList<Seen...>, T, Rest...>
+    : UniqueTypes<std::conditional_t<(std::is_same_v<T, Seen> || ...), TypeList<Seen...>,
+                                     TypeList<Seen..., T>>,
+                  Rest...> {};
+
+template <class Active>
+struct PromptsOf;
+
+template <class... Instances>
+struct PromptsOf<std::variant<std::unique_ptr<Instances>...>>
+    : UniqueTypes<TypeList<>, typename Instances::ModelContract::PreparedPrompt...> {};
+
+} // namespace detail
+
+// The distinct PreparedPrompt types of the ActiveModel alternatives, in alternative order.
+using ActivePrompt = typename detail::PromptsOf<ActiveModel>::type;
 
 struct ConstructedModel {
     ActiveModel instance;
