@@ -4,6 +4,7 @@
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/engine/generation_budget.h"
+#include "runtime/engine/context_cache/policy.h"
 #include "runtime/engine/context_cache/types.h"
 
 #include <atomic>
@@ -117,7 +118,7 @@ struct RequestRecord {
     using OutputSession  = typename ModelContract::OutputSession;
     using BasePlan       = typename ModelContract::RequestBasePlan;
     using SequenceHandle = typename ModelContract::SequenceHandle;
-    using ResumeState    = typename ModelContract::ResumeState;
+    using ResumeState    = typename ContextCacheTypes<ModelContract>::ResumeState;
     using StreamEvent = std::variant<GenerationTimingObservation, GenerationFirstTokenObservation,
                                      OutputEvent, std::unique_ptr<GenerationSchedulingObservation>>;
 

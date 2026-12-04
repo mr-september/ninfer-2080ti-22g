@@ -6,6 +6,8 @@
 
 namespace ninfer::models::qwen3_5 {
 struct RuntimeTypes {
+    static constexpr bool kContextCache = true;
+
     using Model             = qwen3_5::Model;
     using Parameters        = execution::Parameters;
     using Profile           = execution::ModelProfile;
