@@ -69,6 +69,10 @@ Cost per GB saved: coda experts 0.0007 nll/GB, head 0.008, attention Q4_K 0.020;
 
 Greedy generation, four prompts (reasoning puzzle, Python function, short factual explanation, √2 proof) at 256 tokens for every variant and 1536 tokens for four of them: no degeneration or runaway thinking in any variant; this is qualitative on one greedy path per prompt.
 
+## Residual edit
+
+`--residual-edit FILE` applies a rank-1 edit of the residual stream at run time (a direction per layer visit, 0.4 MB, derived by `ninfer-inkling2-direction derive` from contrast prompts; [CLI](../../docs/cli.md#residual-edit)); the artifact is not modified, and without the flag the executor runs the same kernels as before. With the one-sided cap at the harmless prompts' maximum activation along each visit's direction, over layers 4 to 23 at every pass: refusal-phrase answers fall from 104 to 35 of 104 held-out harmful requests (greedy, thinking capped at 48 tokens; a keyword screen), full-corpus ppl rises from 6.3168 to 6.4108 (+0.0148 nll per token, paired per-window +0.0144, SE 0.0012, all 29 windows), and a decode step costs 0.13 ms more (14.06 to 14.19). Lower caps remove more and cost more (14 refusals at +10% ppl on the first 14k tokens, 2 at +33%). Derivation, controls and the other variants measured are in `port/m6/engine-seam.md`.
+
 ## Engine and verification
 
 - Decode path: fused device-routed MoE (route kernel, up/down vector products with fixed-point expert sum), per-group q8_1 activation quantization with FP32 outputs, key/value 4-tap convolutions, key-split full-attention decode, CUDA graphs with 1,320 nodes per token.
