@@ -77,6 +77,20 @@ public:
     // vocabulary — the donor head is cut there, padded rows are stale bytes).
     [[nodiscard]] const void* logits() const noexcept;
 
+    // The DSpark drafter (Config::dspark; with it, every prefill and decode_step also extends the
+    // Session's drafter caches from the tapped states of its rows). The most drafts a call proposes,
+    // the drafter's block less its anchor row; 0 without the drafter.
+    [[nodiscard]] std::uint32_t draft_width() const noexcept;
+
+    // Proposes drafts.size() tokens (1..draft_width()) after `anchor`, the token at position
+    // session.length() that no call has run yet, with each draft's probability under the drafter's
+    // corrected head logits. Needs the session's committed tokens run through prefill and decode_step
+    // (length >= 1), and room for the block's rows past length. Writes only the drafter's block
+    // rows, which the next call over those positions overwrites; returns once the drafts are on the
+    // host.
+    void draft(Session&, std::int32_t anchor, std::span<std::int32_t> drafts,
+               std::span<float> confidence);
+
 private:
     std::unique_ptr<Impl> impl;
 };
