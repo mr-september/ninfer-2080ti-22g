@@ -40,6 +40,10 @@ constexpr int kHistory = int(kVerifyRows) + 3;  // conv-history slots per site (
 constexpr int kHead    = 128;
 constexpr int kTaps    = 4;
 constexpr int kSplitsSliding = 16;  // a sliding visit's key splits (donor decode_splits_sliding)
+constexpr int kConvBack      = 3;   // positions before a row that a short convolution reads
+constexpr int kHeadRows      = 64;  // LM-head columns per FP32 plane pass of a prefill call
+
+[[nodiscard]] std::size_t round_up(std::size_t value, std::size_t to) { return (value + to - 1) / to * to; }
 
 // Bytes of one row of a GGUF block weight.
 [[nodiscard]] std::int64_t block_row_bytes(const Weight& w) {
@@ -293,6 +297,15 @@ struct Executor::Impl {
 
     bool inputs_ready = false;              // reference Session::inputs_ready
 
+    // ---- multi-row (chunk) route: scratch owned for the executor's life, sized for max_rows ----
+    DeviceBuffer chunk_backing;             // the arena's storage
+    std::optional<DeviceArena> chunk_ws;    // per-call and per-visit scratch of a prefill call
+    DeviceBuffer chunk_rows;                // i32 tokens[max_rows] | positions[max_rows]
+    DeviceBuffer chunk_logits;              // bf16 [kHeadRows][unpadded] head batch
+    std::vector<std::int32_t> host_rows;    // staging for chunk_rows
+    Weight head_tiles;                      // head_mat over whole 128-row tiles (the matrix kernel's)
+    bool moe_matrix_ok = true;              // every layer's expert banks have a matrix kernel
+
     struct StateBook {
         std::vector<int> blocks, prelude_blocks, bank;
         int cur = -1, prelude_cur = -1, bank_last = -1;
@@ -394,8 +407,8 @@ struct Executor::Impl {
                                 &moe_fixed, &mix_split, &attn_partial})
             cudaMemset(b->data(), 0, b->size());
 
-        std::vector<std::int32_t> id(8);
-        for (int i = 0; i < 8; ++i) { id[i] = i; }
+        std::vector<std::int32_t> id(std::max<std::size_t>(8, max_rows));
+        for (std::size_t i = 0; i < id.size(); ++i) { id[i] = std::int32_t(i); }
         identity = DeviceBuffer(dev, id.size() * 4);
         cudaMemcpy(identity.data(), id.data(), id.size() * 4, cudaMemcpyHostToDevice);
 
@@ -411,6 +424,69 @@ struct Executor::Impl {
         f_final_query = f32("text/final_residual_query");
         f_final_norm  = f32("text/final_norm");
         st.cur = 0;  // the embedding lands in buffer 0 (reference embed)
+        plan_chunk_space();
+    }
+
+    // The prefill route's scratch. Sizes are the sum of everything one chunk and one visit hold at
+    // once (the arena is a stack; this is the pessimistic total, exceeded only by a defect, which
+    // the arena reports).
+    void plan_chunk_space() {
+        const std::size_t T = max_rows, plane = T * hidden, pairs = T * top_k;
+        const std::size_t head_n = round_up(std::size_t(unpadded), 128);
+        head_tiles   = head_mat.block;
+        head_tiles.n = std::int32_t(head_n);
+        const std::size_t hb = std::min<std::size_t>(kHeadRows, T);
+        std::size_t sum = 0;
+        const auto add = [&](std::size_t bytes) { sum += round_up(bytes, 256) + 256; };
+        // the call's
+        add(std::size_t(kern::kMaxStates) * plane * 4);
+        add(4 * plane * 4); add(3 * plane * 4); add(plane * 4);
+        add(3 * plane * 2); add(3 * plane * 4); add(plane * 2); add(plane * 4);
+        add(plane * 2);                                          // embedding rows
+        if (T <= std::size_t(kern::kSplitRows)) { add(kern::mix_split_floats(int(T), hidden) * 4); }
+        // a visit's
+        const std::size_t rank = config.loop.controller_rank;
+        add(3 * T * 2 * hidden * 4); add(3 * T * rank * 4); add(2 * 3 * plane * 4);
+        add(T * std::size_t(2 * q_heads * head_dim + q_heads * rel) * 4);
+        add(T * 2 * kvd * 4); add(T * q_heads * 4); add(T * 2 * kv_heads * kTaps * 4);
+        add(T * q_heads * head_dim * 4); add(T * q_heads * rel * 4); add(T * q_heads * head_dim * 2);
+        add(kern::attention_workspace_floats(int(T), q_heads, 1) * 4);
+        add(plane * 4);
+        add(3 * pairs * 4); add(T * experts * 4);
+        add(ops::gguf::moe_routing_bytes(experts, int(pairs)));
+        add(pairs * width * 2); add(pairs * 2 * width * 4);
+        add(ops::gguf::moe_matrix_activation_bytes(hidden, int(pairs)));
+        add(ops::gguf::moe_matrix_activation_bytes(width, int(pairs)));
+        add(pairs * hidden * 4);
+        // the widest projection call (products sharing one activation) and the head batch
+        std::size_t project = 0;
+        const auto shape = [](const Mat& m) {
+            return ops::detail::GgufShape{m.block.qtype, m.block.n, m.block.k};
+        };
+        const ops::detail::GgufShape head_shape{head_tiles.qtype, head_tiles.n, head_tiles.k};
+        const auto widest = [&](std::initializer_list<ops::detail::GgufShape> shapes, int t) {
+            const std::vector<ops::detail::GgufShape> v(shapes);
+            project = std::max(project, ops::detail::gguf_project_workspace_bytes(v, 1, t));
+        };
+        for (const LPlan& p : layers) {
+            widest({shape(p.query), shape(p.gate), shape(p.relative)}, int(T));
+            widest({shape(p.key), shape(p.value)}, int(T));
+            widest({shape(p.output)}, int(T));
+        }
+        widest({head_shape}, int(hb));
+        add(project);
+        add(hb * head_n * 4);
+        chunk_backing = DeviceBuffer(dev, sum);
+        cudaMemset(chunk_backing.data(), 0, chunk_backing.size());
+        chunk_ws.emplace(DeviceSpan{chunk_backing.data(), chunk_backing.size()});
+        chunk_rows   = DeviceBuffer(dev, 2 * T * 4);
+        chunk_logits = DeviceBuffer(dev, hb * std::size_t(unpadded) * 2);
+        host_rows.resize(2 * T);
+        for (const LPlan& p : layers) {
+            moe_matrix_ok = moe_matrix_ok &&
+                ops::gguf::moe_matrix_supported(p.gate_up_type, 2 * width, hidden, true) &&
+                ops::gguf::moe_matrix_supported(p.down_type, hidden, width, true);
+        }
     }
 
     [[nodiscard]] const BoundWeight& find(std::string_view name) const {
