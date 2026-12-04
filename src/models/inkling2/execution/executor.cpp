@@ -239,6 +239,29 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
 
 Session::~Session() = default;
 
+std::size_t Session::device_bytes() const noexcept {
+    return store->kv_planes.size() + store->history.size() + store->kv_quant.size();
+}
+
+std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, bool mxfp8_kv,
+                                 std::uint32_t max_rows) {
+    const auto layers = visit_layers(cfg);
+    const std::size_t kvd = cfg.key_width(), hidden = cfg.hidden_size;
+    const std::size_t ring_slots = std::size_t(cfg.sliding_window) + max_rows;
+    std::size_t kv_elems = 0, hist_floats = 0, quant = 0;
+    for (std::size_t v = 0; v < layers.size(); ++v) {
+        const bool full = cfg.is_full_attention(layers[v]);
+        kv_elems += 2 * std::size_t(cfg.num_key_value_heads) * (full ? max_context : ring_slots) * kHead;
+        hist_floats += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
+        if (mxfp8_kv && full) {
+            constexpr auto kCoding = kv128::KvCoding::Mxfp8;
+            quant += 2 * std::size_t(cfg.num_key_value_heads) * max_context *
+                     (kv128::kv_code_bytes(kCoding) + kv128::kv_scale_bytes(kCoding));
+        }
+    }
+    return kv_elems * sizeof(__half) + hist_floats * sizeof(float) + quant;
+}
+
 // ---- Executor ------------------------------------------------------------------------------
 
 struct Executor::Impl {
@@ -1589,6 +1612,18 @@ Executor::~Executor() = default;
 std::unique_ptr<Session> Executor::make_session() const {
     return std::make_unique<Session>(impl->config, impl->dev, impl->visits.size(), impl->max_ctx,
                                      impl->mxfp8_kv, impl->max_rows);
+}
+
+void Executor::reset(Session& session) {
+    Session::Storage& store = *session.store;
+    // The state a new Session starts from: every plane and history zero. The planes, and so the
+    // captured decode graph that addresses them, stay.
+    for (DeviceBuffer* buffer : {&store.kv_planes, &store.history, &store.kv_quant}) {
+        if (buffer->size() != 0) {
+            cudaMemsetAsync(buffer->data(), 0, buffer->size(), impl->stream);
+        }
+    }
+    session.length_ = 0;
 }
 
 void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t position) {

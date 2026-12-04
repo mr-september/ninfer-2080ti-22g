@@ -57,6 +57,10 @@ public:
 
     [[nodiscard]] std::unique_ptr<Session> make_session() const;
 
+    // Returns the Session to the state of a new one (length 0, every plane and history zero),
+    // asynchronously on the executor's stream. The decode graph captured for it stays valid.
+    void reset(Session&);
+
     // One decode step for a single sequence: 48 visits, then the fused output mix + head.
     void decode_step(Session&, std::uint32_t token, std::int64_t position);
 
@@ -86,13 +90,19 @@ public:
     [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
     [[nodiscard]] std::uint64_t id() const noexcept { return id_; }  // unique per Session
     void advance(std::uint32_t steps) noexcept { length_ += steps; }
+    [[nodiscard]] std::size_t device_bytes() const noexcept;  // planes, histories, MXFP8 planes
 
 private:
     friend struct Executor::Impl;
+    friend class Executor;
     std::uint32_t length_ = 0;
     std::uint64_t id_;
     struct Storage;
     std::unique_ptr<Storage> store;   // KV planes + conv histories (site-addressed)
 };
+
+// Device bytes a Session of these parameters allocates (equal to Session::device_bytes()).
+[[nodiscard]] std::size_t session_device_bytes(const Config&, std::uint32_t max_context,
+                                               bool mxfp8_kv, std::uint32_t max_rows);
 
 } // namespace ninfer::models::inkling2::execution
