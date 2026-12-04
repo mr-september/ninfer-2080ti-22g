@@ -1,8 +1,8 @@
-// Inkling-2 decode executor: the 48-visit loop, one token at a time.
+// Inkling-2 executor: the 48-visit loop over a call's rows (a decode step, a speculative
+// verification of up to eight rows, or a prompt chunk).
 //
 // Mirrors the reference executor's visit() call-for-call (port/m3/visit-flow.md is the
-// authoritative transcription); GGUF-side storage plumbing is replaced by
-// per-session planes. Prompt chunks come later; this path is T=1 decode.
+// authoritative transcription); GGUF-side storage plumbing is replaced by per-session planes.
 #include "models/inkling2/execution/executor.h"
 
 #include "models/inkling2/kernels.h"  // vendored (vendor/ is first on this target's include path)
@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -346,47 +347,32 @@ struct Executor::Impl {
     Weight embed_table;
     const float *f_embed_norm = nullptr, *f_final_query = nullptr, *f_final_norm = nullptr;
 
-    DeviceBuffer states;                    // kMaxStates × [hidden] f32
-    DeviceBuffer messages, in_f32, ffn_f32;
-    DeviceBuffer in_q;                      // the attention inputs' q8_1 forms, in_q_stride bytes apart
-    DeviceBuffer stage;                     // u32 token | i32 position
-    DeviceBuffer identity;                  // i32[8] 0..7 (bf16_rows_f32 row ids)
+    DeviceBuffer identity;                  // i32[max(8, max_rows)] 0, 1, 2, ... (bf16_rows_f32 row ids)
+    // The last decode call's logits, rows [kVerifyRows][unpadded] (row stride `unpadded`).
     DeviceBuffer logits_f32, logits_bf16;
-    DeviceBuffer arena_backing;
-    MemoryArena  arena;
-
-    // Per-visit scratch reused across visits (T=1).
-    DeviceBuffer qgr, kv_rows, taps_rows;
-    DeviceBuffer q_flat, r_flat, sinks;
-    DeviceBuffer attn_q;                    // the attention output's q8_1 form (the output product's input)
-    DeviceBuffer raw_attn, raw_ffn;               // controller layers' raw mix planes
-    DeviceBuffer ctrl_state, ctrl_fg, ctrl_concat;
-    DeviceBuffer attn_f32, gu_f32, mid_bf16;
-    DeviceBuffer attn_partial;              // the split attention's per-split partial rows and (m, l)
     int splits_full = 1;                    // a full visit's key splits
-    DeviceBuffer mix_split;                 // kern::mix_split_floats scratch: one-warp-block depth mixes
-    DeviceBuffer route_scratch;             // ids[i32 top_k] | weights[f32] | logits[f32 experts] | pair scales
-    // Fused decode MoE (donor sizing, T=1: pairs = top_k): the call's pairs grouped by expert
-    // (moe_routing_bytes), the q8_1 forms of the MoE input and of the middles, and the 2^-32
-    // fixed-point sum the down products accumulate into.
-    DeviceBuffer moe_routing, moe_act_in, moe_act_mid, moe_fixed;
-    ops::gguf::MoeRouting moe_routes;
 
-    // CUDA-graph decode path: capture one full 48-visit step of a session, replay it for that
-    // session's later steps. Routing and expert selection are device-side, so the step contains
-    // no host sync. The graph bakes the session's planes, so another session re-captures.
-    DecodeGraphDefinition graph_def;
-    DecodeGraphExecutable graph_exec;
-    bool graphs_enabled = false, graph_ready = false;
-    std::uint64_t graph_session = 0;
-    int  step_calls     = 0;
+    // CUDA-graph decode path: a decode call of a session (by its rows) is captured once and replayed
+    // for that session's later calls. Routing and expert
+    // selection are device-side, so a call contains no host sync, and its tokens and positions come
+    // from the fixed chunk_rows staging. A graph bakes the session's planes, so another session
+    // re-captures.
+    struct Graph {
+        DecodeGraphDefinition definition;
+        DecodeGraphExecutable executable;
+        bool ready = false;
+        std::uint64_t session = 0;
+        int calls = 0;
+    };
+    std::array<Graph, kVerifyRows> graphs;  // by rows 1..kVerifyRows
+    bool graphs_enabled = false;
     std::vector<DeviceBuffer> expert_tables;  // owned; LPlan::gate_up_tab / down_tab view them
 
     bool inputs_ready = false;              // reference Session::inputs_ready
 
-    // ---- multi-row (chunk) route: scratch owned for the executor's life, sized for max_rows ----
+    // ---- the workspace of every call: scratch owned for the executor's life, sized for max_rows ----
     DeviceBuffer chunk_backing;             // the arena's storage
-    std::optional<DeviceArena> chunk_ws;    // per-call and per-visit scratch of a prefill call
+    std::optional<DeviceArena> chunk_ws;    // per-call and per-visit scratch of every call (prompt chunks, decode and verification rows)
     DeviceBuffer chunk_rows;                // i32 tokens[max_rows] | positions[max_rows]
     DeviceBuffer chunk_logits;              // bf16 [kHeadRows][unpadded] head batch
     std::vector<std::int32_t> host_rows;    // staging for chunk_rows
@@ -406,8 +392,6 @@ struct Executor::Impl {
         // The target head folded through the drafter's output: M = head hidden_out (BF16
         // [unpadded][rank]) and c = head hidden_out_bias (FP32 [unpadded]), computed once.
         DeviceBuffer table_m, table_c;
-        DeviceBuffer tap_rows;       // a decode step's stored taps [taps - 1][hidden]
-        DeviceBuffer inject_q, inject_kv;  // a decode step's context mixes (q8_1) and K/V rows
         DeviceBuffer stage;          // a draft call's i32 tokens | positions | sequences [block]
         DeviceBuffer state, prev, drafts, confidence;
         std::vector<std::int32_t> host;  // staging of stage
@@ -441,9 +425,7 @@ struct Executor::Impl {
           top_k(int(cfg.moe.num_experts_per_tok)), width(int(cfg.moe.intermediate_size)),
           eps(cfg.rms_norm_eps), softcap(cfg.final_logit_softcapping),
           scale(1.0f / std::sqrt(float(cfg.head_dim))), max_ctx(max_context), mxfp8_kv(mxfp8),
-          max_rows(rows),
-          arena_backing(dev, 32u << 20),
-          arena(MemorySpan{arena_backing.data(), arena_backing.size(), dev}) {
+          max_rows(rows) {
         kvd = kv_heads * head_dim;
 
         const auto vlayers = visit_layers(cfg);
@@ -461,59 +443,21 @@ struct Executor::Impl {
             vp.start        = vp.layer % cfg.attn_res_block_size == 0;
         }
 
-        // Persistent scratch.
-        states      = DeviceBuffer(dev, std::size_t(kern::kMaxStates) * hidden * 4);
-        messages    = DeviceBuffer(dev, std::size_t(4) * hidden * 4);
-        raw_attn    = DeviceBuffer(dev, std::size_t(3) * hidden * 4);
-        raw_ffn     = DeviceBuffer(dev, std::size_t(hidden) * 4);
-        in_f32      = DeviceBuffer(dev, std::size_t(3) * hidden * 4);
-        ffn_f32     = DeviceBuffer(dev, std::size_t(hidden) * 4);
-        in_q_stride = std::int64_t(ops::gguf::vector_activation_bytes(hidden, 1));
-        in_q        = DeviceBuffer(dev, std::size_t(3 * in_q_stride));
-        stage       = DeviceBuffer(dev, 64);
-        logits_f32  = DeviceBuffer(dev, std::size_t(vocab) * 4);
-        logits_bf16 = DeviceBuffer(dev, std::size_t(vocab) * 2);
-
-        const int qrows = 2 * q_heads * head_dim + q_heads * rel;
-        qgr        = DeviceBuffer(dev, std::size_t(qrows) * 4);
-        kv_rows    = DeviceBuffer(dev, std::size_t(2) * kvd * 4);
-        taps_rows  = DeviceBuffer(dev, std::size_t(2) * kv_heads * kTaps * 4);
-        q_flat     = DeviceBuffer(dev, std::size_t(q_heads) * head_dim * 4);
-        r_flat     = DeviceBuffer(dev, std::size_t(q_heads) * rel * 4);
-        sinks      = DeviceBuffer(dev, std::size_t(q_heads) * 4 + 256);
-        attn_q     = DeviceBuffer(dev, ops::gguf::vector_activation_bytes(q_heads * head_dim, 1));
-        ctrl_state = DeviceBuffer(dev, std::size_t(3) * cfg.loop.controller_rank * 4 + 256);
-        ctrl_fg    = DeviceBuffer(dev, std::size_t(6) * hidden * 4);
-        ctrl_concat= DeviceBuffer(dev, std::size_t(3) * 2 * hidden * 4);
-        attn_f32   = DeviceBuffer(dev, std::size_t(hidden) * 4);
-        gu_f32     = DeviceBuffer(dev, std::size_t(top_k) * 2 * width * 4);
-        mid_bf16   = DeviceBuffer(dev, std::size_t(top_k) * width * 2);
-        mix_split  = DeviceBuffer(dev, kern::mix_split_floats(1, hidden) * 4);
+        logits_f32  = DeviceBuffer(dev, std::size_t(kVerifyRows) * unpadded * 4);
+        logits_bf16 = DeviceBuffer(dev, std::size_t(kVerifyRows) * unpadded * 2);
         // A full visit's decode row splits its keys so that its blocks number about 32 per
         // multiprocessor, at most 512 (the combine's capacity); the kernel uses fewer while the
-        // keys are short. A sliding visit's window is short: 16 (donor decode_splits_*).
+        // keys are short. A sliding visit's window is short: 16 (donor decode_splits_*). A call of
+        // several rows splits each as a call of one does, so its rows equal the single rows.
         splits_full = std::clamp((32 * view.multiprocessor_count() + kv_heads - 1) / kv_heads, 1, 512);
-        attn_partial = DeviceBuffer(dev, kern::attention_workspace_floats(
-                                             1, q_heads, std::max(splits_full, kSplitsSliding)) * 4);
-        route_scratch = DeviceBuffer(dev, (std::size_t(top_k) * 3 + experts) * 4 + 256);
         if (experts > kern::kSortedRouteExperts) {
             throw std::invalid_argument("inkling2: expert count exceeds the sorted-route limit");
         }
-        moe_routing = DeviceBuffer(dev, ops::gguf::moe_routing_bytes(experts, top_k));
-        moe_act_in  = DeviceBuffer(dev, ops::gguf::vector_activation_bytes(hidden, 1));
-        moe_act_mid = DeviceBuffer(dev, ops::gguf::vector_activation_bytes(width, top_k));
-        moe_fixed   = DeviceBuffer(dev, std::size_t(hidden) * 8);
-        moe_routes  = ops::gguf::moe_sorted_routes(moe_routing.data(), top_k, experts);
-        // Garbage in any buffer a kernel may read (partial fills, slot rings)
-        // leaks nondeterministically into logits; zero the persistent scratch.
-        for (DeviceBuffer* b : {&states, &messages, &raw_attn, &raw_ffn, &in_f32,
-                                &ffn_f32, &in_q, &stage, &logits_f32,
-                                &logits_bf16, &qgr, &kv_rows, &taps_rows, &q_flat,
-                                &r_flat, &sinks, &attn_q, &ctrl_state, &ctrl_fg,
-                                &ctrl_concat, &attn_f32, &gu_f32, &mid_bf16,
-                                &route_scratch, &moe_routing, &moe_act_in, &moe_act_mid,
-                                &moe_fixed, &mix_split, &attn_partial})
+        // Garbage in any buffer a kernel may read (partial fills, slot rings) leaks nondeterministically
+        // into logits; zero the persistent scratch.
+        for (DeviceBuffer* b : {&logits_f32, &logits_bf16}) {
             cudaMemset(b->data(), 0, b->size());
+        }
 
         std::vector<std::int32_t> id(std::max<std::size_t>(8, max_rows));
         for (std::size_t i = 0; i < id.size(); ++i) { id[i] = std::int32_t(i); }
@@ -567,6 +511,16 @@ struct Executor::Impl {
         add(ops::gguf::moe_matrix_activation_bytes(hidden, int(pairs)));
         add(ops::gguf::moe_matrix_activation_bytes(width, int(pairs)));
         add(pairs * hidden * 4);
+        // decode and verification rows (at most kVerifyRows): the q8_1 forms and the key splits'
+        // partial rows (every row splits as a row of one does, so the workspace is not smaller)
+        const std::size_t vt = std::min<std::size_t>(T, kVerifyRows);
+        add(3 * ops::gguf::vector_activation_bytes(hidden, int(vt)));
+        add(ops::gguf::vector_activation_bytes(hidden, int(vt)));
+        add(kern::mix_split_floats(int(vt), hidden) * 4);
+        add(ops::gguf::vector_activation_bytes(q_heads * head_dim, int(vt)));
+        add(kern::attention_workspace_floats(int(vt), q_heads, std::max(splits_full, kSplitsSliding)) * 4);
+        add(ops::gguf::vector_activation_bytes(width, int(vt * top_k)));
+        add(vt * hidden * 8);
         if (spark) {
             // a call's drafter injection: the stored taps, the context mixes, their K/V rows
             const DSparkConfig& dc = *spark->dc;
@@ -772,27 +726,59 @@ struct Executor::Impl {
         }
     }
 
-    // One q8_1 activation of k values at `base` (values then scales).
-    [[nodiscard]] static kern::Q8Rows q8_rows(void* base, int k) {
-        auto* b = static_cast<std::uint8_t*>(base);
-        return {reinterpret_cast<std::int8_t*>(b),
-                reinterpret_cast<half2*>(b + ops::gguf::vector_activation_scales_offset(k, 1))};
-    }
-    // The MoE input's q8_1 rows (the donor's ffn_q), written by the kernel that produces the FFN
-    // input from its FP32 row; the head's input after the last visit.
-    [[nodiscard]] kern::Q8Rows moe_input_q8() { return q8_rows(moe_act_in.data(), hidden); }
-    [[nodiscard]] const void* in_q_at(int i) const {
-        return static_cast<const std::uint8_t*>(in_q.data()) + std::size_t(i) * in_q_stride;
-    }
+    // A call's rows and the buffers that live across its visits (a stack of the workspace for the
+    // length of the call). Activations are token-major planes of `plane` elements. A prompt chunk
+    // takes BF16 rows through the matrix routes (mmq, moe_matrix); decode and verification rows
+    // (at most kVerifyRows) take q8_1 columns through the vector kernels, which compute each column
+    // as a call of one does.
+    struct Call {
+        int t = 0, first = 0;           // rows; a prompt chunk's first position
+        bool chunk = false;
+        int row_group = 1;              // a verification's rows a full visit's attention block takes
+        std::int64_t plane = 0;
+        std::array<float*, kern::kMaxStates> state{};
+        float *messages = nullptr, *raw_attn = nullptr, *raw_ffn = nullptr, *in_f32 = nullptr,
+              *ffn_f32 = nullptr;
+        __nv_bfloat16 *in_bf16 = nullptr, *ffn_bf16 = nullptr;  // a prompt chunk's projection inputs
+        // Decode and verification rows': the three attention inputs and the MoE input in q8_1 form,
+        // q8_stride bytes apart, and the split depth mixes' scratch.
+        void *in_q = nullptr, *ffn_q = nullptr;
+        std::size_t q8_stride = 0;
+        float* split = nullptr;
+        kern::Rows rows;
+    };
 
-    // out = W x for the q8_1 activation xq (one column), FP32, `rows` rows of the matrix (0: all).
-    void project(const Mat& m, const void* xq, float* out, int rows = 0) {
-        const int n = rows != 0 ? rows : m.block.n;
-        ops::gguf::VectorOutput o;
-        o.f32           = out;
-        o.column_stride = n;
-        ops::gguf::vector_product(ops::detail::gguf_type(m.block.qtype), m.block.qdata,
-                                  block_row_bytes(m.block), n, m.block.k, xq, 1, o, stream);
+    // Where a mix, a controller or a norm puts its normed rows: BF16 rows or q8_1 columns (as the
+    // call's projections read them), and FP32 rows.
+    struct Forms {
+        __nv_bfloat16* bf16 = nullptr;
+        kern::Q8Rows q8;
+        std::int64_t q8_stride = 0;
+        float* f32 = nullptr;
+    };
+    [[nodiscard]] Forms attention_forms(const Call& c) const {
+        Forms f;
+        f.f32 = c.in_f32;
+        if (c.chunk) {
+            f.bf16 = c.in_bf16;
+        } else {
+            f.q8        = q8_columns(c.in_q, hidden, c.t);
+            f.q8_stride = std::int64_t(c.q8_stride);
+        }
+        return f;
+    }
+    [[nodiscard]] Forms ffn_forms(const Call& c) const {
+        Forms f;
+        f.f32 = c.ffn_f32;
+        if (c.chunk) { f.bf16 = c.ffn_bf16; } else { f.q8 = q8_columns(c.ffn_q, hidden, c.t); }
+        return f;
+    }
+    static void apply(const Forms& f, __nv_bfloat16*& out, kern::Q8Rows& out_q, std::int64_t& q8_stride,
+                      float*& f32) {
+        out       = f.bf16;
+        out_q     = f.q8;
+        q8_stride = f.q8_stride;
+        f32       = f.f32;
     }
 
     // Convert one bf16 row (k wide) into f32 at out (row distance out_stride).
@@ -817,29 +803,28 @@ struct Executor::Impl {
     }
 
     // MixArgs over the live residual states (cur last), as the reference mix_args.
-    kern::MixArgs mix_args(const float* queries, int query_count) {
+    kern::MixArgs mix_args(const Call& c, const float* queries, int query_count) {
         kern::MixArgs m;
-        float* S = static_cast<float*>(states.data());
         int n = 0;
-        for (int b : st.blocks) { m.states[n++] = S + std::size_t(b) * hidden; }
-        m.states[n++] = S + std::size_t(st.cur) * hidden;
+        for (int b : st.blocks) { m.states[n++] = c.state[b]; }
+        m.states[n++]  = c.state[st.cur];
         m.count        = n;
         m.queries      = queries;
         m.query_count  = query_count;
-        m.tokens       = 1;
+        m.tokens       = c.t;
         m.hidden       = hidden;
         m.eps          = eps;
-        m.query_stride = hidden;
-        m.split        = static_cast<float*>(mix_split.data());
+        m.query_stride = c.plane;
+        m.split        = c.split;
         return m;
     }
 
     // The next attention input mix: raw into the controller plane for controlled visits; normed
-    // into the q8_1 and FP32 input planes otherwise.
-    kern::MixArgs attention_mix(const LPlan& np, bool ctl) {
-        kern::MixArgs m = mix_args(np.query_mix, np.full ? 3 : 1);
+    // into the input planes otherwise.
+    kern::MixArgs attention_mix(const Call& c, const LPlan& np, bool ctl) {
+        kern::MixArgs m = mix_args(c, np.query_mix, np.full ? 3 : 1);
         if (ctl) {
-            m.raw = static_cast<float*>(raw_attn.data());
+            m.raw = c.raw_attn;
             return m;
         }
         if (np.full) {
@@ -847,84 +832,113 @@ struct Executor::Impl {
         } else {
             m.norm[0] = m.norm[1] = m.norm[2] = np.input_norm;
         }
-        m.out_q     = q8_rows(in_q.data(), hidden);
-        m.q8_stride = in_q_stride;
-        m.f32       = static_cast<float*>(in_f32.data());
+        apply(attention_forms(c), m.out, m.out_q, m.q8_stride, m.f32);
         return m;
     }
 
-    kern::MixArgs ffn_mix(const LPlan& np, bool ctl) {
-        kern::MixArgs m = mix_args(np.ffn_residual_query, 1);
-        if (ctl) { m.raw = static_cast<float*>(raw_ffn.data()); return m; }
+    kern::MixArgs ffn_mix(const Call& c, const LPlan& np, bool ctl) {
+        kern::MixArgs m = mix_args(c, np.ffn_residual_query, 1);
+        if (ctl) { m.raw = c.raw_ffn; return m; }
         m.norm[0] = np.ffn_norm;
-        m.out_q   = moe_input_q8();
-        m.f32     = static_cast<float*>(ffn_f32.data());
+        apply(ffn_forms(c), m.out, m.out_q, m.q8_stride, m.f32);
         return m;
     }
 
-    kern::MixArgs output_mix() {
-        kern::MixArgs m = mix_args(f_final_query, 1);
+    kern::MixArgs output_mix(const Call& c) {
+        kern::MixArgs m = mix_args(c, f_final_query, 1);
         m.norm[0] = f_final_norm;
-        m.out_q   = moe_input_q8();
-        if (spark) { m.f32 = static_cast<float*>(ffn_f32.data()); }  // the drafter's last tap
+        Forms f   = ffn_forms(c);
+        if (!spark) { f.f32 = nullptr; }  // the drafter's last tap
+        apply(f, m.out, m.out_q, m.q8_stride, m.f32);
         return m;
     }
 
     // The controllers of `count` inputs, as the reference control(): concat the rms-normed
-    // x/message, run the low-rank state, apply forget/gain, norm into the outputs.
-    void control(std::int32_t count, const float* const x[3], const float* const message[3],
+    // x/message, run the low-rank state, apply forget/gain, norm into `out`.
+    void control(const Call& c, int count, const float* const x[3], const float* const message[3],
                  const float* const norm[3], const float* const down[3], const float* const gain[3],
-                 const float* const forget[3], kern::Q8Rows out_q, std::int64_t q8_stride,
-                 float* out_f32) {
-        const int rank = int(config.loop.controller_rank);
+                 const float* const forget[3], const Forms& out) {
+        auto scope     = chunk_ws->scope();
+        const int rank = int(config.loop.controller_rank), t = c.t;
+        float* concat  = ws_f32(std::size_t(count) * t * 2 * hidden);
+        float* state   = ws_f32(std::size_t(count) * t * rank);
+        float* forgets = ws_f32(std::size_t(count) * c.plane);
+        float* gains   = ws_f32(std::size_t(count) * c.plane);
         kern::ControlInputs ci;
-        for (int i = 0; i < count; ++i) { ci.x[i] = x[i]; ci.message[i] = message[i]; }
-        ci.count = count; ci.tokens = 1; ci.hidden = hidden;
-        ci.concat = static_cast<float*>(ctrl_concat.data());
-        kern::control_inputs(ci, stream);
-
-        float* state = static_cast<float*>(ctrl_state.data());
-        kern::GemvBatch b1;
-        for (int i = 0; i < count; ++i) {
-            b1.w[i]   = down[i];
-            b1.x[i]   = ci.concat + std::size_t(i) * 2 * hidden;
-            b1.out[i] = state + std::size_t(i) * rank;
-        }
-        b1.count = count;
-        kern::gemm_f32_batch(rank, 1, 2 * hidden, b1, stream);
-
-        float* fg = static_cast<float*>(ctrl_fg.data());
-        kern::GemvBatch b2;
-        int j = 0;
-        for (int i = 0; i < count; ++i) {
-            b2.w[j] = forget[i]; b2.x[j] = state + std::size_t(i) * rank;
-            b2.out[j] = fg + std::size_t(j) * hidden; ++j;
-            b2.w[j] = gain[i];   b2.x[j] = state + std::size_t(i) * rank;
-            b2.out[j] = fg + std::size_t(j) * hidden; ++j;
-        }
-        b2.count = j;
-        kern::gemm_f32_batch(hidden, 1, rank, b2, stream);
-
         kern::ControlApply ca;
+        kern::GemvBatch down_b, up_b;
         for (int i = 0; i < count; ++i) {
-            ca.x[i] = x[i]; ca.message[i] = message[i];
-            ca.forget[i] = fg + std::size_t(2 * i) * hidden;
-            ca.gain[i]   = fg + std::size_t(2 * i + 1) * hidden;
+            ci.x[i] = ca.x[i] = x[i];
+            ci.message[i] = ca.message[i] = message[i];
+            float* f = forgets + std::size_t(i) * c.plane;
+            float* g = gains + std::size_t(i) * c.plane;
+            ca.forget[i] = f;
+            ca.gain[i]   = g;
             ca.norm[i]   = norm[i];
+            float* h        = state + std::size_t(i) * t * rank;
+            down_b.w[i]     = down[i];
+            down_b.x[i]     = concat + std::size_t(i) * t * 2 * hidden;
+            down_b.out[i]   = h;
+            up_b.w[2 * i]       = forget[i];
+            up_b.x[2 * i]       = h;
+            up_b.out[2 * i]     = f;
+            up_b.w[2 * i + 1]   = gain[i];
+            up_b.x[2 * i + 1]   = h;
+            up_b.out[2 * i + 1] = g;
         }
-        ca.count = count; ca.tokens = 1; ca.hidden = hidden; ca.eps = eps;
-        ca.query_stride = hidden;
-        ca.out_q = out_q; ca.q8_stride = q8_stride; ca.f32 = out_f32;
+        ci.count = ca.count = count;
+        ci.tokens = ca.tokens = t;
+        ci.hidden = ca.hidden = hidden;
+        ci.concat = concat;
+        kern::control_inputs(ci, stream);
+        down_b.count = count;
+        up_b.count   = 2 * count;
+        kern::gemm_f32_batch(rank, t, 2 * hidden, down_b, stream);
+        kern::gemm_f32_batch(hidden, t, rank, up_b, stream);
+        ca.eps          = eps;
+        ca.query_stride = c.plane;
+        apply(out, ca.out, ca.out_q, ca.q8_stride, ca.f32);
         kern::control_apply(ca, stream);
     }
-
-    // ---- The DSpark drafter --------------------------------------------------------------------
 
     [[nodiscard]] static kern::Q8Rows q8_columns(void* base, int k, int columns) {
         auto* b = static_cast<std::uint8_t*>(base);
         return {reinterpret_cast<std::int8_t*>(b),
                 reinterpret_cast<half2*>(b + ops::gguf::vector_activation_scales_offset(k, columns))};
     }
+
+    // One product: the matrix `mat` of the activation into FP32 rows `stride` apart from column `row`.
+    struct Product {
+        const Mat* mat;
+        float* out;
+        int stride;
+        int row = 0;
+    };
+
+    // Products of one activation x of the call's rows: BF16 [k, t] rows of a prompt chunk (matrix
+    // route, one quantization of x for all the products), or the q8_1 columns of decode and
+    // verification rows (vector route).
+    void project(const Call& c, const void* x, int k, std::initializer_list<Product> products) {
+        if (c.chunk) {
+            std::vector<ops::detail::GgufProduct> list;
+            for (const Product& p : products) {
+                list.push_back(plane_product(p.mat->block, p.out, p.stride, p.row));
+            }
+            ops::detail::gguf_project(
+                Tensor(const_cast<void*>(x), dev, DType::BF16, {k, c.t}), list, *chunk_ws, stream);
+            return;
+        }
+        for (const Product& p : products) { vector_f32(*p.mat, x, c.t, p.out, p.stride, p.row); }
+    }
+    // The activation of input i of the call's attention inputs / of its i-th plane of `base`.
+    [[nodiscard]] const void* input_at(const Call& c, int i) const {
+        return c.chunk ? static_cast<const void*>(c.in_bf16 + std::size_t(i) * c.plane)
+                       : static_cast<const void*>(static_cast<const std::uint8_t*>(c.in_q) +
+                                                  std::size_t(i) * c.q8_stride);
+    }
+
+
+    // ---- The DSpark drafter --------------------------------------------------------------------
 
     // out[:, c] = W x_c for `columns` (at most eight) q8_1 columns x: FP32 columns `column_stride`
     // apart from row `row`; `rows` rows of the matrix (0: all).
@@ -996,20 +1010,17 @@ struct Executor::Impl {
             l.full             = dc.full_attention[i];
             d->layers.push_back(std::move(l));
         }
-        const std::size_t rank = dc.markov_rank, q8 = ops::gguf::vector_activation_bytes(hidden, 1);
+        const std::size_t rank = dc.markov_rank;
         d->table_m    = DeviceBuffer(dev, std::size_t(unpadded) * rank * 2);
         d->table_c    = DeviceBuffer(dev, std::size_t(unpadded) * 4);
-        d->tap_rows   = DeviceBuffer(dev, std::size_t(d->taps - 1) * hidden * 4);
-        d->inject_q   = DeviceBuffer(dev, dc.num_hidden_layers * q8);
-        d->inject_kv  = DeviceBuffer(dev, std::size_t(2) * kvd * 4);
         d->stage      = DeviceBuffer(dev, std::size_t(3) * d->block * 4);
         d->state      = DeviceBuffer(dev, rank * 4);
         d->prev       = DeviceBuffer(dev, 4);
         d->drafts     = DeviceBuffer(dev, std::size_t(d->block) * 4);
         d->confidence = DeviceBuffer(dev, std::size_t(d->block) * 4);
         d->host.resize(std::size_t(3) * d->block);
-        for (DeviceBuffer* b : {&d->table_m, &d->table_c, &d->tap_rows, &d->inject_q, &d->inject_kv,
-                                &d->stage, &d->state, &d->prev, &d->drafts, &d->confidence}) {
+        for (DeviceBuffer* b : {&d->table_m, &d->table_c, &d->stage,
+                                &d->state, &d->prev, &d->drafts, &d->confidence}) {
             cudaMemset(b->data(), 0, b->size());
         }
         spark = std::move(d);
@@ -1096,25 +1107,32 @@ struct Executor::Impl {
         kern::spark_rotate(ra, stream);
     }
 
-    // After a decode step: its row's taps (stored by the visits, the final hidden in ffn_f32) into the
-    // drafter's context keys and values and the head's context.
-    void spark_inject_row(Session& session, const kern::Rows& rows) {
-        Spark& d                     = *spark;
-        const int layers             = int(d.layers.size());
-        const std::int64_t q8_stride = std::int64_t(ops::gguf::vector_activation_bytes(hidden, 1));
-        const float* taps[kern::kMaxSparkTaps] = {};
-        for (int j = 0; j + 1 < d.taps; ++j) {
-            taps[j] = static_cast<const float*>(d.tap_rows.data()) + std::size_t(j) * hidden;
-        }
-        spark_mix_taps(session, rows, 1, taps, static_cast<const float*>(ffn_f32.data()), nullptr,
-                       q8_rows(d.inject_q.data(), hidden), q8_stride);
-        auto* kv = static_cast<float*>(d.inject_kv.data());
+    // After a call: its rows' taps (the stored ones in `taps`, planes apart; the final hidden in
+    // c.ffn_f32) into the drafter's context keys and values at the rows' positions and the head's
+    // context rows. Position-indexed writes: rows a later call over the same positions rewrites
+    // (a verification's rejected rows) leave nothing to undo.
+    void spark_inject(Session& session, const Call& c, const float* taps) {
+        const Spark& d   = *spark;
+        const int n      = c.t, layers = int(d.layers.size());
+        auto scope       = chunk_ws->scope();
+        const std::size_t q8_bytes = ops::gguf::vector_activation_bytes(hidden, n);
+        __nv_bfloat16* xb = c.chunk ? ws_bf16(std::size_t(layers) * c.plane) : nullptr;
+        auto* xq = c.chunk ? nullptr
+                           : static_cast<std::uint8_t*>(
+                                 chunk_ws->alloc_bytes(std::size_t(layers) * q8_bytes).data);
+        const float* rows_of_tap[kern::kMaxSparkTaps] = {};
+        for (int j = 0; j + 1 < d.taps; ++j) { rows_of_tap[j] = taps + std::size_t(j) * c.plane; }
+        spark_mix_taps(session, c.rows, n, rows_of_tap, c.ffn_f32, xb,
+                       c.chunk ? kern::Q8Rows{} : q8_columns(xq, hidden, n),
+                       c.chunk ? 0 : std::int64_t(q8_bytes));
+        float* kv = ws_f32(std::size_t(n) * 2 * kvd);
         for (int l = 0; l < layers; ++l) {
-            const void* x =
-                static_cast<const std::uint8_t*>(d.inject_q.data()) + std::size_t(l) * q8_stride;
-            vector_f32(d.layers[l].context_key, x, 1, kv, 2 * kvd, 0);
-            vector_f32(d.layers[l].context_value, x, 1, kv, 2 * kvd, kvd);
-            spark_store_context(session, std::size_t(l), rows, 1, kv);
+            const void* x = c.chunk ? static_cast<const void*>(xb + std::size_t(l) * c.plane)
+                                    : static_cast<const void*>(xq + std::size_t(l) * q8_bytes);
+            project(c, x, hidden,
+                    {{&d.layers[l].context_key, kv, 2 * kvd, 0},
+                     {&d.layers[l].context_value, kv, 2 * kvd, kvd}});
+            spark_store_context(session, std::size_t(l), c.rows, n, kv);
         }
     }
 
@@ -1254,22 +1272,6 @@ struct Executor::Impl {
         }
     }
 
-    void visit(Session& session, std::size_t v, const kern::Rows& rows);
-
-    // ---- multi-row (chunk) route -------------------------------------------------------------
-
-    // One prefill chunk: its rows and the buffers that live across its visits (activations are
-    // token-major planes of `plane` elements; projection inputs BF16 rows).
-    struct Chunk {
-        int t = 0, first = 0;
-        std::int64_t plane = 0;
-        std::array<float*, kern::kMaxStates> state{};
-        float *messages = nullptr, *raw_attn = nullptr, *raw_ffn = nullptr, *in_f32 = nullptr,
-              *ffn_f32 = nullptr;
-        __nv_bfloat16 *in_bf16 = nullptr, *ffn_bf16 = nullptr;
-        kern::Rows rows;
-    };
-
     [[nodiscard]] float* ws_f32(std::size_t n) {
         return static_cast<float*>(chunk_ws->alloc_bytes(n * 4).data);
     }
@@ -1294,114 +1296,38 @@ struct Executor::Impl {
         return p;
     }
 
-    kern::MixArgs mix_args_c(const Chunk& c, const float* queries, int query_count) {
-        kern::MixArgs m;
-        int n = 0;
-        for (int b : st.blocks) { m.states[n++] = c.state[b]; }
-        m.states[n++]  = c.state[st.cur];
-        m.count        = n;
-        m.queries      = queries;
-        m.query_count  = query_count;
-        m.tokens       = c.t;
-        m.hidden       = hidden;
-        m.eps          = eps;
-        m.query_stride = c.plane;
-        return m;
-    }
-    kern::MixArgs attention_mix_c(const Chunk& c, const LPlan& np, bool ctl) {
-        kern::MixArgs m = mix_args_c(c, np.query_mix, np.full ? 3 : 1);
-        if (ctl) { m.raw = c.raw_attn; return m; }
-        if (np.full) {
-            m.norm[0] = np.query_norm; m.norm[1] = np.key_norm; m.norm[2] = np.value_norm;
-        } else {
-            m.norm[0] = m.norm[1] = m.norm[2] = np.input_norm;
-        }
-        m.out = c.in_bf16;
-        m.f32 = c.in_f32;
-        return m;
-    }
-    kern::MixArgs ffn_mix_c(const Chunk& c, const LPlan& np, bool ctl) {
-        kern::MixArgs m = mix_args_c(c, np.ffn_residual_query, 1);
-        if (ctl) { m.raw = c.raw_ffn; return m; }
-        m.norm[0] = np.ffn_norm;
-        m.out     = c.ffn_bf16;
-        m.f32     = c.ffn_f32;
-        return m;
-    }
-    kern::MixArgs output_mix_c(const Chunk& c) {
-        kern::MixArgs m = mix_args_c(c, f_final_query, 1);
-        m.norm[0] = f_final_norm;
-        m.out     = c.ffn_bf16;
-        if (spark) { m.f32 = c.ffn_f32; }  // the drafter's last tap
-        return m;
-    }
-
-    // control() over the chunk's rows: outputs normed into BF16 rows and FP32 rows.
-    void control_c(const Chunk& c, int count, const float* const x[3], const float* const message[3],
-                   const float* const norm[3], const float* const down[3], const float* const gain[3],
-                   const float* const forget[3], __nv_bfloat16* out_bf16, float* out_f32) {
-        auto scope     = chunk_ws->scope();
-        const int rank = int(config.loop.controller_rank), t = c.t;
-        float* concat  = ws_f32(std::size_t(count) * t * 2 * hidden);
-        float* state   = ws_f32(std::size_t(count) * t * rank);
-        float* forgets = ws_f32(std::size_t(count) * c.plane);
-        float* gains   = ws_f32(std::size_t(count) * c.plane);
-        kern::ControlInputs ci;
-        kern::ControlApply ca;
-        kern::GemvBatch down_b, up_b;
-        for (int i = 0; i < count; ++i) {
-            ci.x[i] = ca.x[i] = x[i];
-            ci.message[i] = ca.message[i] = message[i];
-            float* f = forgets + std::size_t(i) * c.plane;
-            float* g = gains + std::size_t(i) * c.plane;
-            ca.forget[i] = f;
-            ca.gain[i]   = g;
-            ca.norm[i]   = norm[i];
-            float* h        = state + std::size_t(i) * t * rank;
-            down_b.w[i]     = down[i];
-            down_b.x[i]     = concat + std::size_t(i) * t * 2 * hidden;
-            down_b.out[i]   = h;
-            up_b.w[2 * i]       = forget[i];
-            up_b.x[2 * i]       = h;
-            up_b.out[2 * i]     = f;
-            up_b.w[2 * i + 1]   = gain[i];
-            up_b.x[2 * i + 1]   = h;
-            up_b.out[2 * i + 1] = g;
-        }
-        ci.count = ca.count = count;
-        ci.tokens = ca.tokens = t;
-        ci.hidden = ca.hidden = hidden;
-        ci.concat = concat;
-        kern::control_inputs(ci, stream);
-        down_b.count = count;
-        up_b.count   = 2 * count;
-        kern::gemm_f32_batch(rank, t, 2 * hidden, down_b, stream);
-        kern::gemm_f32_batch(hidden, t, rank, up_b, stream);
-        ca.eps          = eps;
-        ca.query_stride = c.plane;
-        ca.out          = out_bf16;
-        ca.f32          = out_f32;
-        kern::control_apply(ca, stream);
-    }
-
-    void visit_chunk(Session& session, std::size_t v, Chunk& c);
-    void experts_chunk(const LPlan& p, const Chunk& c, kern::ResidualArgs& ra);
-    void head_chunk(const Chunk& c, int from, std::size_t base_row, bool last_chunk,
+    void visit(Session& session, std::size_t v, Call& c);
+    void experts_vector(const LPlan& p, const Call& c, kern::ResidualArgs& ra);
+    void experts_chunk(const LPlan& p, const Call& c, kern::ResidualArgs& ra);
+    void head_chunk(const Call& c, int from, std::size_t base_row, bool last_chunk,
                     const LogitSink& sink);
-    void spark_inject_chunk(Session& session, const Chunk& c, const float* taps);
+    void head_rows(const Call& c);
+    void begin_call(Call& c, int t, bool chunk, int first);
+    void stage_rows(std::span<const std::uint32_t> tokens, std::int64_t first);
+    void run_call(Session& session, Call& c);
     void run_chunk(Session& session, std::span<const std::uint32_t> tokens, std::int64_t first,
                    std::size_t logits_from, std::size_t base_row, bool last_chunk,
                    const LogitSink& sink);
+    void decode_body(Session& session, int t);
+    void run_rows(Session& session, std::span<const std::uint32_t> tokens, std::int64_t first);
 };
 
 // ---- visit: the 18 steps, in the reference order ----------------------------------------------
+//
+// One path for every call (Call): the rows of a prompt chunk (rows.chunk: physical position first +
+// t) through the matrix routes, decode and verification rows through the vector kernels. The
+// kernels that read a row's neighbours and the position-indexed state are shared: K/V write straight
+// into the session's rings (window + max_rows slots, so no staging copy); a decode or verification
+// call keeps every row's convolution history inside the kernels that read it (a verification's
+// rejected rows write slots that a later call over those positions rewrites, and that no row it
+// keeps reads), a chunk keeps only its last kConvBack rows, after its own kernels have read the ring.
 
-void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& rows) {
-    const VPlan& vp = visits[v];
-    const LPlan& p  = layers[vp.layer];
-    const bool ctl  = vp.control;
-    float* S   = static_cast<float*>(states.data());
-    float* MSG = static_cast<float*>(messages.data());
+void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
+    const VPlan& vp  = visits[v];
+    const LPlan& p   = layers[vp.layer];
+    const bool ctl   = vp.control;
+    const bool chunk = c.chunk;
+    const int t      = c.t;
 
     // 1. State machine around the loop entry.
     if (vp.save_prelude) {
@@ -1421,334 +1347,30 @@ void Executor::Impl::visit(Session& session, std::size_t v, const kern::Rows& ro
     if (ctl) {
         kern::MixArgs m;
         int n = 0;
-        for (int b : st.bank) { m.states[n++] = S + std::size_t(b) * hidden; }
-        m.states[n++] = S + std::size_t(st.bank_last) * hidden;
-        m.count        = n;
-        m.queries      = p.loop_queries;      // [4][hidden]
-        m.query_count  = 4;
-        m.tokens       = 1;
-        m.hidden       = hidden;
-        m.eps          = eps;
-        m.query_stride = hidden;
-        m.raw          = MSG;                 // messages in, refreshed messages out
-        m.split        = static_cast<float*>(mix_split.data());
-        kern::mix(m, stream);
-    }
-
-    // 3. Attention input: layer 0 uses the (already normed) embedding; else the depth mix.
-    const bool layer0 = vp.layer == 0;
-    if (layer0) {
-        kern::rms_norm(S + std::size_t(st.cur) * hidden, p.input_norm, hidden, 1, eps, nullptr,
-                       stream, q8_rows(in_q.data(), hidden), static_cast<float*>(in_f32.data()));
-    } else if (!inputs_ready) {
-        kern::mix(attention_mix(p, ctl), stream);
-    }
-    inputs_ready = false;
-
-    // 4. The controller on the attention input (3 inputs), overwriting the input planes.
-    int distinct = p.full ? 3 : 1;
-    if (ctl) {
-        const float* xf[3]; const float* msg[3]; const float* nm[3];
-        const float* qkv_norm[3] = { p.query_norm, p.key_norm, p.value_norm };
-        const float* rawp = static_cast<float*>(raw_attn.data());
-        for (int i = 0; i < 3; ++i) {
-            xf[i]  = p.full ? rawp + std::size_t(i) * hidden : rawp;
-            msg[i] = MSG + std::size_t(i) * hidden;
-            nm[i]  = p.full ? qkv_norm[i] : p.input_norm;
-        }
-        control(3, xf, msg, nm, p.ctrl_down.data(), p.ctrl_gain.data(), p.ctrl_forget.data(),
-                q8_rows(in_q.data(), hidden), in_q_stride, static_cast<float*>(in_f32.data()));
-        distinct = 3;
-    }
-    const int ki = distinct == 3 ? 1 : 0;
-    const int vi = distinct == 3 ? 2 : 0;
-
-    auto scope = arena.scope();
-    float* qgr  = static_cast<float*>(this->qgr.data());
-    float* kvr  = static_cast<float*>(kv_rows.data());
-    float* taps = static_cast<float*>(taps_rows.data());
-
-    // 5. Projections into the packed row buffers: the q8_1 inputs are quantized once by the mix that
-    // produces them and shared by every product reading them; the vector kernels write FP32.
-    {
-        project(p.query,    in_q_at(0),  qgr);
-        project(p.gate,     in_q_at(0),  qgr + q_heads * head_dim);
-        project(p.relative, in_q_at(0),  qgr + 2 * q_heads * head_dim);
-        project(p.key,      in_q_at(ki), kvr);
-        project(p.value,    in_q_at(vi), kvr + kvd);
-        // Sinks are a direct FP32 tensor: keep the donor's FP32 path (gemm_f32), not bf16 linear.
-        kern::gemm_f32(q_heads, 1, hidden, p.sink,
-                       static_cast<float*>(in_f32.data()), static_cast<float*>(sinks.data()),
-                       stream, 0, 0);
-    }
-    if (p.key_taps) {
-        kern::gemm_f32(kv_heads * kTaps, 1, hidden, p.key_taps,
-                       static_cast<float*>(in_f32.data()) + std::size_t(ki) * hidden, taps,
-                       stream, 0, 0);
-        kern::gemm_f32(kv_heads * kTaps, 1, hidden, p.value_taps,
-                       static_cast<float*>(in_f32.data()) + std::size_t(vi) * hidden,
-                       taps + kv_heads * kTaps, stream, 0, 0);
-    }
-
-    // 6. Q and the relative feature.
-    kern::QueryArgs qa;
-    qa.qgr = qgr; qa.stride = p.query_rows; qa.relative_column = 2 * q_heads * head_dim;
-    qa.tokens = 1; qa.heads = q_heads;
-    qa.query_clip = p.query_clip; qa.relative_clip = p.relative_clip;
-    qa.qk_clip = config.attention.qk_clip; qa.rel_clip = config.attention.relative_clip;
-    qa.log_scale = p.full;
-    qa.alpha = config.attention.log_scale_alpha; qa.floor = config.attention.log_scale_floor;
-    qa.positions = rows.positions;
-    qa.q_out = static_cast<float*>(q_flat.data());
-    qa.r_out = static_cast<float*>(r_flat.data());
-    kern::query_post(qa, stream);
-
-    // 7. K/V: convolutions (+ dynamic taps), clip/norm, into the cache slot and history.
-    const std::size_t pi = v;
-    const bool mx_plane = !session.store->kq.empty() &&
-                          session.store->kq[pi].coding == kv128::KvCoding::Mxfp8;
-    kern::KvArgs ka;
-    ka.rows  = rows;
-    ka.kv    = kvr; ka.kv_stride = 2 * kvd;
-    ka.k_taps = p.key_taps ? taps : nullptr;
-    ka.v_taps = p.key_taps ? taps + kv_heads * kTaps : nullptr;
-    ka.taps_stride = 2 * kv_heads * kTaps;
-    ka.k_conv = p.key_conv; ka.v_conv = p.value_conv;
-    ka.k_history = site(session, pi, 0);
-    ka.v_history = site(session, pi, 1);
-    ka.keep = true;
-    ka.kv_heads = kv_heads;
-    ka.qk_clip = config.attention.qk_clip; ka.eps = eps;
-    ka.k_cache = session.store->kp[pi];
-    ka.v_cache = session.store->vp[pi];
-    ka.head_stride = session.store->head_stride[pi];
-    ka.ring = session.store->ring[pi];
-    if (mx_plane) { ka.k_plane = session.store->kq[pi]; ka.v_plane = session.store->vq[pi]; }
-    kern::kv_post(ka, stream);
-
-    // 8. Attention.
-    kern::AttentionArgs aa;
-    aa.rows = rows;
-    aa.q = static_cast<float*>(q_flat.data());
-    aa.r = static_cast<float*>(r_flat.data());
-    aa.sinks = static_cast<float*>(sinks.data());
-    aa.table = p.distances;
-    aa.extent = p.full ? int(config.attention.relative_extent) : window;
-    aa.k_cache = session.store->kp[pi];
-    aa.v_cache = session.store->vp[pi];
-    aa.head_stride = session.store->head_stride[pi];
-    aa.k_plane = mx_plane ? session.store->kq[pi] : f16_plane(aa.k_cache, aa.head_stride);
-    aa.v_plane = mx_plane ? session.store->vq[pi] : f16_plane(aa.v_cache, aa.head_stride);
-    aa.ring   = session.store->ring[pi];
-    aa.window = p.full ? 0 : window;
-    aa.query_heads = q_heads; aa.kv_heads = kv_heads;
-    aa.scale  = scale;
-    aa.splits  = p.full ? splits_full : kSplitsSliding;
-    aa.partial = static_cast<float*>(attn_partial.data());
-    aa.gate   = qgr + q_heads * head_dim; aa.gate_stride = p.query_rows;
-    aa.out_q  = q8_rows(attn_q.data(), q_heads * head_dim);
-    kern::attention(aa, stream);
-
-    // 9. Output projection; the residual update with the fused FFN mix.
-    {
-        // (the product y lands in ffn-site order after conv; residual reads f32 rows)
-        float* yf = static_cast<float*>(attn_f32.data());
-        project(p.output, attn_q.data(), yf);
-        if (vp.start) {
-            st.blocks.push_back(st.cur);
-            st.cur = st.acquire();
-        }
-        kern::ResidualArgs ra;
-        ra.rows    = rows;
-        ra.y       = yf;
-        ra.conv    = p.output_conv;
-        ra.history = site(session, pi, 2);
-        ra.keep    = true;
-        ra.start   = vp.start;  // a block start: cur takes y as a fresh row, not an addend
-        ra.cur     = S + std::size_t(st.cur) * hidden;
-        ra.hidden  = hidden;
-        ra.mix = ffn_mix(p, ctl);
-        kern::residual(ra, stream);
-        static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
-        if (stage_on) {
-            // Mirror of reference probe seams (conv rows/out + cur) for L00 bisection.
-            auto rms_host = [&](const float* p_, std::size_t n) {
-                double s = 0.0;
-                for (std::size_t i = 0; i < n; ++i) s += double(p_[i]) * double(p_[i]);
-                return std::sqrt(s / double(n));
-            };
-            std::vector<float> h(hidden), yh(hidden), mix_h(hidden);
-            cudaMemcpy(yh.data(), yf, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            cudaMemcpy(mix_h.data(), ffn_f32.data(), hidden * sizeof(float),
-                       cudaMemcpyDeviceToHost);
-            cudaMemcpy(h.data(), ra.cur, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            printf("[stage] L%02d post-attn pre_conv=%.4f cur=%.4f ffn_mix_raw=%.4f\n",
-                   vp.layer, rms_host(yh.data(), hidden), rms_host(h.data(), hidden),
-                   rms_host(mix_h.data(), hidden));
-            fflush(stdout);
-        }
-    }
-
-    // 10. FFN-side controller (loop layers), overwriting the FFN planes.
-    if (ctl) {
-        const float* xf[1]  = { static_cast<float*>(raw_ffn.data()) };
-        const float* msg[1] = { MSG + std::size_t(3) * hidden };
-        const float* nm[1]  = { p.ffn_norm };
-        const float* dn[1]  = { p.ffn_down };
-        const float* gn[1]  = { p.ffn_gain };
-        const float* fk[1]  = { p.ffn_forget };
-        control(1, xf, msg, nm, dn, gn, fk, moe_input_q8(), 0, static_cast<float*>(ffn_f32.data()));
-    }
-
-    // 11. Router, route, experts: the donor's fused decode path. The route kernel also groups the
-    // pairs by expert; both products read the experts through device tables, so nothing in the
-    // step depends on the host and the whole decode step is graph-capturable.
-    float* ff  = static_cast<float*>(ffn_f32.data());
-    auto* rid  = static_cast<std::int32_t*>(route_scratch.data());
-    float* rw  = reinterpret_cast<float*>(rid + top_k);
-    float* rl  = rw + top_k;   // [experts] logits
-    float* ps  = rl + experts; // [top_k] gate_up pair scale
-    {  // router gemm feeds route(), which only reads the logits
-        kern::gemm_f32(experts, 1, hidden, p.router, ff, rl, stream);
-        kern::RouteArgs rt;
-        rt.x = ff; rt.hidden = hidden; rt.tokens = 1;
-        rt.router = p.router; rt.bias = p.router_bias;
-        rt.experts = experts; rt.top_k = top_k; rt.scale = config.moe.router_scale;
-        rt.logits = rl; rt.ids = rid; rt.weights = rw; rt.pair_scale = ps;
-        rt.gate_up_scale = p.gate_up_scale; rt.down_scale = p.down_scale;
-        rt.sorted = {const_cast<std::int32_t*>(moe_routes.bounds),
-                     const_cast<std::int32_t*>(moe_routes.sorted),
-                     const_cast<std::int32_t*>(moe_routes.active),
-                     const_cast<std::int32_t*>(moe_routes.active_count),
-                     const_cast<std::int32_t*>(moe_routes.tile_count),
-                     const_cast<std::int32_t*>(moe_routes.tiles), moe_routes.tile_capacity};
-        kern::route(rt, stream);
-    }
-    {
-        float* gu   = static_cast<float*>(gu_f32.data());
-        auto* fixed = static_cast<unsigned long long*>(moe_fixed.data());
-        const int active = std::min(top_k, experts);
-        cudaMemsetAsync(fixed, 0, moe_fixed.size(), stream);
-        ops::gguf::MoeOutput rows;
-        rows.f32 = gu;
-        ops::gguf::moe_vector_product(
-            p.gate_up_type,
-            {p.gate_up_tab, p.gate_up_row_bytes, 2 * width, hidden, p.gate_up_aligned16},
-            moe_routes, active, top_k, top_k, moe_act_in.data(), 1, rows, 1, stream);
-        kern::situ_rows(gu, 2 * width, top_k, width, ps, config.moe.situ_beta,
-                        config.moe.situ_linear_beta,
-                        static_cast<__nv_bfloat16*>(mid_bf16.data()), stream);
-        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(mid_bf16.data()),
-                                              width, top_k, nullptr, moe_act_mid.data(), stream);
-        ops::gguf::MoeOutput sum;
-        sum.weighted = fixed;
-        sum.weights  = rw;
-        ops::gguf::moe_vector_product(
-            p.down_type, {p.down_tab, p.down_row_bytes, hidden, width, p.down_aligned16},
-            moe_routes, active, 1, top_k, moe_act_mid.data(), top_k, sum, 1, stream);
-    }
-
-    // 12. Residual with the MoE output and the next visit's mix (or the output mix).
-    {
-        kern::ResidualArgs ra;
-        ra.rows        = rows;
-        ra.fixed       = static_cast<const unsigned long long*>(moe_fixed.data());
-        ra.conv        = p.ffn_conv;
-        ra.history     = site(session, pi, 3);
-        ra.keep        = true;
-        ra.cur         = S + std::size_t(st.cur) * hidden;
-        ra.hidden      = hidden;
-        ra.mix.split   = static_cast<float*>(mix_split.data());  // a mix-less update spreads its rows too
-        const bool last = v + 1 == visits.size();
-        if (last) {
-            ra.mix = output_mix();
-        } else if (v + 1 < visits.size() && !visits[v + 1].restart && visits[v + 1].layer > 0) {
-            const bool next_ctl = visits[v + 1].control;
-            ra.mix = attention_mix(layers[visits[v + 1].layer], next_ctl);
-            inputs_ready = true;
-        }
-        kern::residual(ra, stream);
-        static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
-        if (stage_on) {
-            std::vector<float> rwv(top_k);
-            cudaMemcpy(rwv.data(), rw, std::size_t(top_k) * sizeof(float), cudaMemcpyDeviceToHost);
-            if (vp.pass == 0 || vp.layer >= 6) {  // routing parity dump (one line per MoE visit)
-                std::vector<std::int32_t> ridv(top_k);
-                std::vector<float> rlv(experts), blv(experts);
-                cudaMemcpy(ridv.data(), rid, top_k * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
-                cudaMemcpy(rlv.data(), rl, rlv.size() * sizeof(float), cudaMemcpyDeviceToHost);
-                cudaMemcpy(blv.data(), p.router_bias, blv.size() * sizeof(float),
-                           cudaMemcpyDeviceToHost);
-                printf("[route] L%02dp%d ids=", vp.layer, vp.pass);
-                for (int t = 0; t < top_k; ++t) printf("%d ", ridv[t]);
-                printf("w=");
-                for (int t = 0; t < top_k; ++t) printf("%.4f ", rwv[t]);
-                std::vector<float> srt(experts);
-                for (int e = 0; e < experts; ++e)
-                    srt[e] = 1.f / (1.f + std::exp(-rlv[e])) + blv[e];
-                std::sort(srt.begin(), srt.end(), [](float a, float b) { return a > b; });
-                printf("logit_top1=%.4f top%d_vs_top%d_gap=%.4f\n", srt[0], top_k, top_k + 1,
-                       srt[top_k - 1] - srt[top_k]);
-            }
-        }
-    }
-}
-
-// ---- multi-row (chunk) route ------------------------------------------------------------------
-//
-// The same 18 steps as visit(), over the rows of one prompt chunk (rows.chunk: physical position
-// first + t). Differences: activations are BF16 rows through the matrix routes (mmq, moe_matrix),
-// K/V write straight into the session's rings (window + max_rows slots, so no staging copy), and a
-// chunk keeps only its last kConvBack rows of convolution history, after the chunk's own kernels
-// have read the ring.
-
-void Executor::Impl::visit_chunk(Session& session, std::size_t v, Chunk& c) {
-    const VPlan& vp = visits[v];
-    const LPlan& p  = layers[vp.layer];
-    const bool ctl  = vp.control;
-    const int t     = c.t;
-
-    // 1. State machine around the loop entry.
-    if (vp.save_prelude) {
-        st.prelude_blocks = st.blocks;
-        st.prelude_cur    = st.cur;
-    }
-    if (vp.restart) {
-        st.bank.assign(st.blocks.begin() + std::ptrdiff_t(st.prelude_blocks.size() + 1),
-                       st.blocks.end());
-        st.bank_last = st.cur;
-        st.blocks    = st.prelude_blocks;
-        st.cur       = st.prelude_cur;
-        inputs_ready = false;
-    }
-
-    // 2. Messages of the previous pass's states (loop layers).
-    if (ctl) {
-        kern::MixArgs m;
-        int n = 0;
         for (int b : st.bank) { m.states[n++] = c.state[b]; }
         m.states[n++]  = c.state[st.bank_last];
         m.count        = n;
-        m.queries      = p.loop_queries;
+        m.queries      = p.loop_queries;      // [4][hidden]
         m.query_count  = 4;
         m.tokens       = t;
         m.hidden       = hidden;
         m.eps          = eps;
         m.query_stride = c.plane;
-        m.raw          = c.messages;
+        m.raw          = c.messages;          // messages in, refreshed messages out
+        m.split        = c.split;
         kern::mix(m, stream);
     }
 
-    // 3. Attention input.
+    // 3. Attention input: layer 0 uses the (already normed) embedding; else the depth mix.
+    const Forms in = attention_forms(c);
     if (vp.layer == 0) {
-        kern::rms_norm(c.state[st.cur], p.input_norm, hidden, t, eps, c.in_bf16, stream, {},
-                       c.in_f32);
+        kern::rms_norm(c.state[st.cur], p.input_norm, hidden, t, eps, in.bf16, stream, in.q8, in.f32);
     } else if (!inputs_ready) {
-        kern::mix(attention_mix_c(c, p, ctl), stream);
+        kern::mix(attention_mix(c, p, ctl), stream);
     }
     inputs_ready = false;
 
-    // 4. Controller on the attention input.
+    // 4. The controller on the attention input (3 inputs), overwriting the input planes.
     int distinct = p.full ? 3 : 1;
     if (ctl) {
         const float* xf[3]; const float* msg[3]; const float* nm[3];
@@ -1758,34 +1380,32 @@ void Executor::Impl::visit_chunk(Session& session, std::size_t v, Chunk& c) {
             msg[i] = c.messages + std::size_t(i) * c.plane;
             nm[i]  = p.full ? qkv_norm[i] : p.input_norm;
         }
-        control_c(c, 3, xf, msg, nm, p.ctrl_down.data(), p.ctrl_gain.data(), p.ctrl_forget.data(),
-                  c.in_bf16, c.in_f32);
+        control(c, 3, xf, msg, nm, p.ctrl_down.data(), p.ctrl_gain.data(), p.ctrl_forget.data(), in);
         distinct = 3;
     }
     const int ki = distinct == 3 ? 1 : 0;
     const int vi = distinct == 3 ? 2 : 0;
-    const auto in_bf16 = [&](int i) { return c.in_bf16 + std::size_t(i) * c.plane; };
-    const auto in_f32  = [&](int i) { return c.in_f32 + std::size_t(i) * c.plane; };
+    const auto in_f32 = [&](int i) { return c.in_f32 + std::size_t(i) * c.plane; };
 
     auto scope = chunk_ws->scope();
 
-    // 5. Projections. Sinks and taps are direct FP32 tensors: the donor's gemm_f32, not a GGUF read.
+    // 5. Projections into the packed row buffers. Sinks and taps are direct FP32 tensors: the donor's
+    // gemm_f32, not a GGUF read.
     const int q_floats = q_heads * head_dim, tap_columns = 2 * kv_heads * kTaps;
     float* qgr  = ws_f32(std::size_t(t) * p.query_rows);
     float* kvr  = ws_f32(std::size_t(t) * 2 * kvd);
     float* sink = ws_f32(std::size_t(t) * q_heads);
     float* taps = p.key_taps ? ws_f32(std::size_t(t) * tap_columns) : nullptr;
-    project_rows(in_bf16(0), hidden, t,
-                 {plane_product(p.query.block, qgr, p.query_rows),
-                  plane_product(p.gate.block, qgr, p.query_rows, q_floats),
-                  plane_product(p.relative.block, qgr, p.query_rows, 2 * q_floats)});
+    project(c, input_at(c, 0), hidden,
+            {{&p.query, qgr, p.query_rows, 0},
+             {&p.gate, qgr, p.query_rows, q_floats},
+             {&p.relative, qgr, p.query_rows, 2 * q_floats}});
     if (ki == vi) {
-        project_rows(in_bf16(ki), hidden, t,
-                     {plane_product(p.key.block, kvr, 2 * kvd),
-                      plane_product(p.value.block, kvr, 2 * kvd, kvd)});
+        project(c, input_at(c, ki), hidden,
+                {{&p.key, kvr, 2 * kvd, 0}, {&p.value, kvr, 2 * kvd, kvd}});
     } else {
-        project_rows(in_bf16(ki), hidden, t, {plane_product(p.key.block, kvr, 2 * kvd)});
-        project_rows(in_bf16(vi), hidden, t, {plane_product(p.value.block, kvr, 2 * kvd, kvd)});
+        project(c, input_at(c, ki), hidden, {{&p.key, kvr, 2 * kvd, 0}});
+        project(c, input_at(c, vi), hidden, {{&p.value, kvr, 2 * kvd, kvd}});
     }
     kern::gemm_f32(q_heads, t, hidden, p.sink, in_f32(0), sink, stream);
     if (taps) {
@@ -1812,23 +1432,24 @@ void Executor::Impl::visit_chunk(Session& session, std::size_t v, Chunk& c) {
         kern::query_post(qa, stream);
     }
 
-    // 7. K/V: convolutions (+ taps on full layers), clip/norm, into the rings; then the history.
+    // 7. K/V: convolutions (+ dynamic taps), clip/norm, into the cache slot and history.
     const std::size_t pi = v;
     const bool mx_plane = !session.store->kq.empty() &&
                           session.store->kq[pi].coding == kv128::KvCoding::Mxfp8;
+    const int keep_begin = std::max(0, t - kConvBack);
     {
         kern::KvArgs ka;
-        ka.rows      = c.rows;
-        ka.kv        = kvr; ka.kv_stride = 2 * kvd;
-        ka.k_taps    = taps;
-        ka.v_taps    = taps ? taps + kv_heads * kTaps : nullptr;
+        ka.rows  = c.rows;
+        ka.kv    = kvr; ka.kv_stride = 2 * kvd;
+        ka.k_taps = taps;
+        ka.v_taps = taps ? taps + kv_heads * kTaps : nullptr;
         ka.taps_stride = tap_columns;
         ka.k_conv = p.key_conv; ka.v_conv = p.value_conv;
         ka.k_history = site(session, pi, 0);
         ka.v_history = site(session, pi, 1);
-        ka.keep      = false;  // a chunk keeps its last rows after its kernels, below
-        ka.kv_heads  = kv_heads;
-        ka.qk_clip   = config.attention.qk_clip; ka.eps = eps;
+        ka.keep = !chunk;
+        ka.kv_heads = kv_heads;
+        ka.qk_clip = config.attention.qk_clip; ka.eps = eps;
         ka.k_cache = session.store->kp[pi];
         ka.v_cache = session.store->vp[pi];
         ka.head_stride = session.store->head_stride[pi];
@@ -1836,14 +1457,18 @@ void Executor::Impl::visit_chunk(Session& session, std::size_t v, Chunk& c) {
         if (mx_plane) { ka.k_plane = session.store->kq[pi]; ka.v_plane = session.store->vq[pi]; }
         kern::kv_post(ka, stream);
     }
-    const int keep_begin = std::max(0, t - kConvBack);
-    kern::keep_history(kvr, 2 * kvd, kvd, c.rows.positions, keep_begin, t, site(session, pi, 0), 0,
-                       stream);
-    kern::keep_history(kvr + kvd, 2 * kvd, kvd, c.rows.positions, keep_begin, t,
-                       site(session, pi, 1), 0, stream);
+    if (chunk) {
+        kern::keep_history(kvr, 2 * kvd, kvd, c.rows.positions, keep_begin, t, site(session, pi, 0), 0,
+                           stream);
+        kern::keep_history(kvr + kvd, 2 * kvd, kvd, c.rows.positions, keep_begin, t,
+                           site(session, pi, 1), 0, stream);
+    }
 
-    // 8. Attention: every row of the chunk against the keys it sees, one pass.
-    __nv_bfloat16* attn = ws_bf16(std::size_t(t) * q_floats);
+    // 8. Attention: every row against the keys it sees. A prompt chunk in one pass; decode and
+    // verification rows split their keys as a call of one row does.
+    __nv_bfloat16* attn = chunk ? ws_bf16(std::size_t(t) * q_floats) : nullptr;
+    void* attn_q = chunk ? nullptr
+                         : chunk_ws->alloc_bytes(ops::gguf::vector_activation_bytes(q_floats, t)).data;
     {
         kern::AttentionArgs aa;
         aa.rows        = c.rows;
@@ -1861,19 +1486,30 @@ void Executor::Impl::visit_chunk(Session& session, std::size_t v, Chunk& c) {
         aa.window      = p.full ? 0 : window;
         aa.query_heads = q_heads; aa.kv_heads = kv_heads;
         aa.scale       = scale;
-        aa.splits      = 1;
-        // A chunk far enough into a full visit runs the far field of its keys on tensor cores.
-        if (p.full && c.first > int(config.attention.relative_extent)) {
-            aa.far = ws_f32(kern::attention_workspace_floats(t, q_heads, 1));
+        if (chunk) {
+            aa.splits = 1;
+            // A chunk far enough into a full visit runs the far field of its keys on tensor cores.
+            if (p.full && c.first > int(config.attention.relative_extent)) {
+                aa.far = ws_f32(kern::attention_workspace_floats(t, q_heads, 1));
+            }
+            aa.out = attn;
+        } else {
+            aa.splits  = p.full ? splits_full : kSplitsSliding;
+            aa.partial = ws_f32(kern::attention_workspace_floats(t, q_heads, aa.splits));
+            // A full visit's rows share their key tiles in groups of up to row_group rows.
+            if (p.full && c.row_group > 1) {
+                aa.row_group  = c.row_group;
+                aa.row_groups = (t + c.row_group - 1) / c.row_group;
+            }
+            aa.out_q = q8_columns(attn_q, q_floats, t);
         }
         aa.gate        = qgr + q_floats; aa.gate_stride = p.query_rows;
-        aa.out         = attn;
         kern::attention(aa, stream);
     }
 
-    // 9. Output projection; the residual update with the FFN mix.
+    // 9. Output projection; the residual update with the fused FFN mix.
     float* y = ws_f32(std::size_t(c.plane));
-    project_rows(attn, q_floats, t, {plane_product(p.output.block, y, hidden)});
+    project(c, chunk ? static_cast<const void*>(attn) : attn_q, q_floats, {{&p.output, y, hidden, 0}});
     if (vp.start) {
         st.blocks.push_back(st.cur);
         st.cur = st.acquire();
@@ -1884,16 +1520,33 @@ void Executor::Impl::visit_chunk(Session& session, std::size_t v, Chunk& c) {
         ra.y       = y;
         ra.conv    = p.output_conv;
         ra.history = site(session, pi, 2);
-        ra.keep    = false;
-        ra.start   = vp.start;
+        ra.keep    = !chunk;
+        ra.start   = vp.start;  // a block start: cur takes y as a fresh row, not an addend
         ra.cur     = c.state[st.cur];
         ra.hidden  = hidden;
-        ra.mix     = ffn_mix_c(c, p, ctl);
+        ra.mix     = ffn_mix(c, p, ctl);
         kern::residual(ra, stream);
-        kern::keep_products(ra, keep_begin, t, stream);
+        if (chunk) { kern::keep_products(ra, keep_begin, t, stream); }
+        static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
+        if (stage_on && !chunk) {
+            // Mirror of reference probe seams (conv rows/out + cur) for L00 bisection (row 0).
+            auto rms_host = [&](const float* p_, std::size_t n) {
+                double s = 0.0;
+                for (std::size_t i = 0; i < n; ++i) s += double(p_[i]) * double(p_[i]);
+                return std::sqrt(s / double(n));
+            };
+            std::vector<float> h(hidden), yh(hidden), mix_h(hidden);
+            cudaMemcpy(yh.data(), y, hidden * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(mix_h.data(), c.ffn_f32, hidden * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h.data(), ra.cur, hidden * sizeof(float), cudaMemcpyDeviceToHost);
+            printf("[stage] L%02d post-attn pre_conv=%.4f cur=%.4f ffn_mix_raw=%.4f\n",
+                   vp.layer, rms_host(yh.data(), hidden), rms_host(h.data(), hidden),
+                   rms_host(mix_h.data(), hidden));
+            fflush(stdout);
+        }
     }
 
-    // 10. FFN-side controller (loop layers).
+    // 10. FFN-side controller (loop layers), overwriting the FFN planes.
     if (ctl) {
         const float* xf[1]  = {c.raw_ffn};
         const float* msg[1] = {c.messages + std::size_t(3) * c.plane};
@@ -1901,34 +1554,110 @@ void Executor::Impl::visit_chunk(Session& session, std::size_t v, Chunk& c) {
         const float* dn[1]  = {p.ffn_down};
         const float* gn[1]  = {p.ffn_gain};
         const float* fk[1]  = {p.ffn_forget};
-        control_c(c, 1, xf, msg, nm, dn, gn, fk, c.ffn_bf16, c.ffn_f32);
+        control(c, 1, xf, msg, nm, dn, gn, fk, ffn_forms(c));
     }
 
     // 11-12. Routed experts, their residual update and the next visit's mix (or the output mix).
     {
         kern::ResidualArgs ra;
-        ra.rows    = c.rows;
-        ra.conv    = p.ffn_conv;
-        ra.history = site(session, pi, 3);
-        ra.keep    = false;
-        ra.cur     = c.state[st.cur];
-        ra.hidden  = hidden;
-        experts_chunk(p, c, ra);
+        ra.rows      = c.rows;
+        ra.conv      = p.ffn_conv;
+        ra.history   = site(session, pi, 3);
+        ra.keep      = !chunk;
+        ra.cur       = c.state[st.cur];
+        ra.hidden    = hidden;
+        ra.mix.split = c.split;  // a mix-less update spreads its rows too
+        if (chunk) { experts_chunk(p, c, ra); } else { experts_vector(p, c, ra); }
         const bool last = v + 1 == visits.size();
         if (last) {
-            ra.mix = output_mix_c(c);
+            ra.mix = output_mix(c);
         } else if (!visits[v + 1].restart && visits[v + 1].layer > 0) {
-            ra.mix = attention_mix_c(c, layers[visits[v + 1].layer], visits[v + 1].control);
+            ra.mix = attention_mix(c, layers[visits[v + 1].layer], visits[v + 1].control);
             inputs_ready = true;
         }
         kern::residual(ra, stream);
-        kern::keep_products(ra, keep_begin, t, stream);
+        if (chunk) { kern::keep_products(ra, keep_begin, t, stream); }
     }
 }
 
-// The routed experts of the chunk: router, route, then the matrix kernel over the pairs grouped by
-// expert; the product lands where the residual update `ra` reads it (per-pair rows, weighted there).
-void Executor::Impl::experts_chunk(const LPlan& p, const Chunk& c, kern::ResidualArgs& ra) {
+// The routed experts of decode and verification rows: the donor's fused vector path. The route
+// kernel also groups the pairs by expert; both products read the experts through device tables, so
+// nothing in the call depends on the host and it is graph-capturable. The weighted products of the
+// down projections accumulate in 2^-32 fixed point, so each row's sum does not depend on the order
+// the experts finish in.
+void Executor::Impl::experts_vector(const LPlan& p, const Call& c, kern::ResidualArgs& ra) {
+    const int t = c.t, pairs = t * top_k;
+    auto* rid  = static_cast<std::int32_t*>(chunk_ws->alloc_bytes(std::size_t(pairs) * 4).data);
+    float* rw  = ws_f32(std::size_t(pairs));
+    float* ps  = ws_f32(std::size_t(pairs));  // the pairs' gate_up scale
+    float* rl  = ws_f32(std::size_t(t) * experts);
+    void* routing_space = chunk_ws->alloc_bytes(ops::gguf::moe_routing_bytes(experts, pairs)).data;
+    const ops::gguf::MoeRouting routes = ops::gguf::moe_sorted_routes(routing_space, pairs, experts);
+    {  // router gemm feeds route(), which only reads the logits
+        kern::gemm_f32(experts, t, hidden, p.router, c.ffn_f32, rl, stream);
+        kern::RouteArgs rt;
+        rt.x = c.ffn_f32; rt.hidden = hidden; rt.tokens = t;
+        rt.router = p.router; rt.bias = p.router_bias;
+        rt.experts = experts; rt.top_k = top_k; rt.scale = config.moe.router_scale;
+        rt.logits = rl; rt.ids = rid; rt.weights = rw; rt.pair_scale = ps;
+        rt.gate_up_scale = p.gate_up_scale; rt.down_scale = p.down_scale;
+        rt.sorted = {const_cast<std::int32_t*>(routes.bounds),
+                     const_cast<std::int32_t*>(routes.sorted),
+                     const_cast<std::int32_t*>(routes.active),
+                     const_cast<std::int32_t*>(routes.active_count),
+                     const_cast<std::int32_t*>(routes.tile_count),
+                     const_cast<std::int32_t*>(routes.tiles), routes.tile_capacity};
+        kern::route(rt, stream);
+    }
+    {
+        float* gu    = ws_f32(std::size_t(pairs) * 2 * width);
+        auto* middle = ws_bf16(std::size_t(pairs) * width);
+        void* act2   = chunk_ws->alloc_bytes(ops::gguf::vector_activation_bytes(width, pairs)).data;
+        auto* fixed  = static_cast<unsigned long long*>(
+            chunk_ws->alloc_bytes(std::size_t(t) * hidden * 8).data);
+        const int active = std::min(pairs, experts);
+        const int chunk  = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;  // an expert's columns per pass
+        cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream);
+        ops::gguf::MoeOutput rows;
+        rows.f32 = gu;
+        ops::gguf::moe_vector_product(
+            p.gate_up_type,
+            {p.gate_up_tab, p.gate_up_row_bytes, 2 * width, hidden, p.gate_up_aligned16},
+            routes, active, top_k, top_k, c.ffn_q, t, rows, chunk, stream);
+        kern::situ_rows(gu, 2 * width, pairs, width, ps, config.moe.situ_beta,
+                        config.moe.situ_linear_beta, middle, stream);
+        ops::gguf::quantize_vector_activation(middle, width, pairs, nullptr, act2, stream);
+        ops::gguf::MoeOutput sum;
+        sum.weighted = fixed;
+        sum.weights  = rw;
+        ops::gguf::moe_vector_product(
+            p.down_type, {p.down_tab, p.down_row_bytes, hidden, width, p.down_aligned16},
+            routes, active, 1, top_k, act2, pairs, sum, chunk, stream);
+        ra.fixed = fixed;
+    }
+    static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
+    if (stage_on) {  // routing parity dump of row 0 (one line per MoE visit)
+        std::vector<std::int32_t> ridv(top_k);
+        std::vector<float> rwv(top_k), rlv(experts), blv(experts);
+        cudaMemcpy(rwv.data(), rw, std::size_t(top_k) * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(ridv.data(), rid, top_k * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(rlv.data(), rl, rlv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(blv.data(), p.router_bias, blv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        printf("[route] ids=");
+        for (int k = 0; k < top_k; ++k) printf("%d ", ridv[k]);
+        printf("w=");
+        for (int k = 0; k < top_k; ++k) printf("%.4f ", rwv[k]);
+        std::vector<float> srt(experts);
+        for (int e = 0; e < experts; ++e) srt[e] = 1.f / (1.f + std::exp(-rlv[e])) + blv[e];
+        std::sort(srt.begin(), srt.end(), [](float a, float b) { return a > b; });
+        printf("logit_top1=%.4f top%d_vs_top%d_gap=%.4f\n", srt[0], top_k, top_k + 1,
+               srt[top_k - 1] - srt[top_k]);
+    }
+}
+
+// The routed experts of a prompt chunk: router, route, then the matrix kernel over the pairs grouped
+// by expert; the product lands where the residual update `ra` reads it (per-pair rows, weighted there).
+void Executor::Impl::experts_chunk(const LPlan& p, const Call& c, kern::ResidualArgs& ra) {
     const int t = c.t, pairs = t * top_k;
     auto* ids = static_cast<std::int32_t*>(chunk_ws->alloc_bytes(std::size_t(pairs) * 4).data);
     float* rw = ws_f32(std::size_t(pairs));
@@ -1971,7 +1700,7 @@ void Executor::Impl::experts_chunk(const LPlan& p, const Chunk& c, kern::Residua
 
 // The head of the chunk's final-normed BF16 rows [from, t) in kHeadRows passes. `base_row` is the
 // chunk's first row within the prefill call's tokens.
-void Executor::Impl::head_chunk(const Chunk& c, int from, std::size_t base_row, bool last_chunk,
+void Executor::Impl::head_chunk(const Call& c, int from, std::size_t base_row, bool last_chunk,
                                 const LogitSink& sink) {
     const int head_n = head_tiles.n;
     for (int at = from; at < c.t; at += kHeadRows) {
@@ -1996,47 +1725,21 @@ void Executor::Impl::head_chunk(const Chunk& c, int from, std::size_t base_row, 
     }
 }
 
-// The drafter's caches from a chunk's taps (the stored ones in `taps`, the final hidden in
-// c.ffn_f32): every row's context keys and values, and the head's context of the last rows.
-void Executor::Impl::spark_inject_chunk(Session& session, const Chunk& c, const float* taps) {
-    const Spark& d   = *spark;
-    const int n      = c.t, layers = int(d.layers.size());
-    auto scope       = chunk_ws->scope();
-    __nv_bfloat16* xb = ws_bf16(std::size_t(layers) * c.plane);
-    const float* rows_of_tap[kern::kMaxSparkTaps] = {};
-    for (int j = 0; j + 1 < d.taps; ++j) { rows_of_tap[j] = taps + std::size_t(j) * c.plane; }
-    spark_mix_taps(session, c.rows, n, rows_of_tap, c.ffn_f32, xb, {}, 0);
-    float* kv = ws_f32(std::size_t(n) * 2 * kvd);
-    for (int l = 0; l < layers; ++l) {
-        project_rows(xb + std::size_t(l) * c.plane, hidden, n,
-                     {plane_product(d.layers[l].context_key.block, kv, 2 * kvd),
-                      plane_product(d.layers[l].context_value.block, kv, 2 * kvd, kvd)});
-        spark_store_context(session, std::size_t(l), c.rows, n, kv);
-    }
+// The head of decode rows: the final mix landed in c.ffn_q as q8_1 columns.
+// Donor semantics: the head is cut to the unpadded vocabulary, padded rows are never scored, so
+// they cannot enter the softmax denominator or win an argmax.
+void Executor::Impl::head_rows(const Call& c) {
+    vector_f32(head_mat, c.ffn_q, c.t, static_cast<float*>(logits_f32.data()), unpadded, 0, unpadded);
+    kern::softcap_bf16(static_cast<const float*>(logits_f32.data()),
+                       static_cast<__nv_bfloat16*>(logits_bf16.data()),
+                       std::int64_t(c.t) * unpadded, softcap, stream);
 }
 
-void Executor::Impl::run_chunk(Session& session, std::span<const std::uint32_t> tokens,
-                               std::int64_t first, std::size_t logits_from, std::size_t base_row,
-                               bool last_chunk, const LogitSink& sink) {
-    const int t = int(tokens.size());
-    auto scope  = chunk_ws->scope();
-    st          = StateBook{};
-    st.cur      = 0;
-    inputs_ready = false;
-
-    for (int i = 0; i < t; ++i) {
-        host_rows[i]            = std::int32_t(tokens[i]);
-        host_rows[max_rows + i] = std::int32_t(first + i);
-    }
-    auto* d_tokens    = static_cast<std::int32_t*>(chunk_rows.data());
-    auto* d_positions = d_tokens + max_rows;
-    cudaMemcpyAsync(d_tokens, host_rows.data(), std::size_t(t) * 4, cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_positions, host_rows.data() + max_rows, std::size_t(t) * 4,
-                    cudaMemcpyHostToDevice, stream);
-
-    Chunk c;
+// A call's rows and buffers from the workspace (the caller holds the scope).
+void Executor::Impl::begin_call(Call& c, int t, bool chunk, int first) {
     c.t     = t;
-    c.first = int(first);
+    c.chunk = chunk;
+    c.first = first;
     c.plane = std::int64_t(t) * hidden;
     for (auto& s : c.state) { s = ws_f32(std::size_t(c.plane)); }
     c.messages = ws_f32(std::size_t(4) * c.plane);
@@ -2044,39 +1747,127 @@ void Executor::Impl::run_chunk(Session& session, std::span<const std::uint32_t> 
     c.raw_ffn  = ws_f32(std::size_t(c.plane));
     c.in_f32   = ws_f32(std::size_t(3) * c.plane);
     c.ffn_f32  = ws_f32(std::size_t(c.plane));
-    c.in_bf16  = ws_bf16(std::size_t(3) * c.plane);
-    c.ffn_bf16 = ws_bf16(std::size_t(c.plane));
-    c.rows.positions = d_positions;
+    if (chunk) {
+        c.in_bf16  = ws_bf16(std::size_t(3) * c.plane);
+        c.ffn_bf16 = ws_bf16(std::size_t(c.plane));
+    } else {
+        c.q8_stride = ops::gguf::vector_activation_bytes(hidden, t);
+        c.in_q      = chunk_ws->alloc_bytes(3 * c.q8_stride).data;
+        c.ffn_q     = chunk_ws->alloc_bytes(c.q8_stride).data;
+        if (t <= kern::kSplitRows) { c.split = ws_f32(kern::mix_split_floats(t, hidden)); }
+        c.row_group = std::min(t, kern::kMaxRowGroup);
+    }
+    c.rows.positions = static_cast<const std::int32_t*>(chunk_rows.data()) + max_rows;
     c.rows.sequence  = 0;
     c.rows.tokens    = t;
-    c.rows.chunk     = true;
-    c.rows.first     = int(first);
+    c.rows.chunk     = chunk;
+    c.rows.first     = first;
+}
 
-    // Embedding rows into state 0, then the embedding norm.
+// The call's tokens and positions into the fixed device staging that its embedding and kernels read
+// (never baked into kernel arguments, so one captured graph serves every call of its rows).
+void Executor::Impl::stage_rows(std::span<const std::uint32_t> tokens, std::int64_t first) {
+    const std::size_t t = tokens.size();
+    for (std::size_t i = 0; i < t; ++i) {
+        host_rows[i]            = std::int32_t(tokens[i]);
+        host_rows[max_rows + i] = std::int32_t(first + std::int64_t(i));
+    }
+    auto* d_tokens    = static_cast<std::int32_t*>(chunk_rows.data());
+    auto* d_positions = d_tokens + max_rows;
+    cudaMemcpyAsync(d_tokens, host_rows.data(), t * 4, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_positions, host_rows.data() + max_rows, t * 4, cudaMemcpyHostToDevice, stream);
+}
+
+// The embedding rows of the staged tokens into state 0, the visits, and the drafter's caches from
+// the rows' taps.
+void Executor::Impl::run_call(Session& session, Call& c) {
+    const int t = c.t;
+    st          = StateBook{};
+    st.cur      = 0;
+    inputs_ready = false;
     {
-        const Tensor ids = Tensor(d_tokens, dev, DType::I32, {t});
+        const Tensor ids(chunk_rows.data(), dev, DType::I32, {t});
         __nv_bfloat16* emb_data = ws_bf16(std::size_t(c.plane));
-        Tensor emb = Tensor(emb_data, dev, DType::BF16, {hidden, t});
+        Tensor emb(emb_data, dev, DType::BF16, {hidden, t});  // ops::embedding wants [d,T]
         ops::embedding(ids, embed_table, emb, view);
         kern::bf16_rows_f32(emb_data, hidden, static_cast<const std::int32_t*>(identity.data()), t,
                             c.state[0], hidden, stream);
         kern::rms_norm(c.state[0], f_embed_norm, hidden, t, eps, nullptr, stream, {}, c.state[0]);
     }
     float* taps = spark ? ws_f32(std::size_t(spark->taps - 1) * std::size_t(c.plane)) : nullptr;
+    static const bool exec_debug = std::getenv("INK2_EXEC_DEBUG") != nullptr;
     for (std::size_t v = 0; v < visits.size(); ++v) {
-        visit_chunk(session, v, c);
+        if (exec_debug && !c.chunk) {
+            // Mirror of reference INK2_DEBUG: rms of the first row of the current state at visit start.
+            std::vector<float> h(hidden);
+            cudaMemcpy(h.data(), c.state[st.cur], hidden * sizeof(float), cudaMemcpyDeviceToHost);
+            double s = 0.0;
+            for (float f : h) s += double(f) * double(f);
+            printf("v%03zu L%02up%u rms=%.6f blocks=%zu\n", v, visits[v].layer, visits[v].pass,
+                   std::sqrt(s / double(hidden)), st.blocks.size());
+            fflush(stdout);
+        }
+        visit(session, v, c);
         if (spark && spark->tap_after[v] >= 0) {  // the state this visit leaves, a drafter tap
             cudaMemcpyAsync(taps + std::size_t(spark->tap_after[v]) * std::size_t(c.plane),
                             c.state[st.cur], std::size_t(c.plane) * 4, cudaMemcpyDeviceToDevice,
                             stream);
         }
     }
-    if (spark) { spark_inject_chunk(session, c, taps); }
+    if (spark) { spark_inject(session, c, taps); }
+}
 
+void Executor::Impl::run_chunk(Session& session, std::span<const std::uint32_t> tokens,
+                               std::int64_t first, std::size_t logits_from, std::size_t base_row,
+                               bool last_chunk, const LogitSink& sink) {
+    const int t = int(tokens.size());
+    auto scope  = chunk_ws->scope();
+    stage_rows(tokens, first);
+    Call c;
+    begin_call(c, t, true, int(first));
+    run_call(session, c);
     if (logits_from < std::size_t(t) + base_row) {
         head_chunk(c, int(std::max<std::size_t>(logits_from, base_row) - base_row), base_row,
                    last_chunk, sink);
     }
+}
+
+// One call of decode rows over the staged tokens: their logits.
+void Executor::Impl::decode_body(Session& session, int t) {
+    auto scope = chunk_ws->scope();
+    Call c;
+    begin_call(c, t, false, 0);
+    run_call(session, c);
+    head_rows(c);
+}
+
+// A graph per row count: captured by the second call of its rows (the first warms the allocator,
+// routes and scratch), replayed after; capture does not execute, so the launch that follows it runs
+// that call.
+void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> tokens,
+                              std::int64_t first) {
+    const int t = int(tokens.size());
+    stage_rows(tokens, first);
+    Graph& graph = graphs[std::size_t(t - 1)];
+    ++graph.calls;
+    if (graph.ready && graph.session != session.id()) { graph.ready = false; }
+    if (graph.ready) {
+        graph.executable.launch(stream);
+        return;
+    }
+    if (graphs_enabled && graph.calls >= 2) {
+        {
+            DecodeGraphCapture capture(stream);
+            decode_body(session, t);
+            graph.definition = capture.finish();
+        }
+        graph.executable.instantiate(graph.definition);
+        graph.ready   = true;
+        graph.session = session.id();
+        graph.executable.launch(stream);
+        return;
+    }
+    decode_body(session, t);
 }
 
 // ---- public API ------------------------------------------------------------------------------
@@ -2107,102 +1898,8 @@ void Executor::reset(Session& session) {
 }
 
 void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t position) {
-    Impl& im = *impl;
-    auto scope = im.arena.scope();
-
-    // A fresh call: the reference builds new Call states per forward. The embedding lands in
-    // buffer 0; residual bookkeeping and the fused-input flag are per-call.
-    im.st = Impl::StateBook{};
-    im.st.cur = 0;
-    im.inputs_ready = false;
-
-    // Embedding row into state 0, then the embedding norm (reference embed()).
-    std::int32_t pos32 = std::int32_t(position);
-    std::int32_t tok32 = std::int32_t(token);
-    cudaMemcpyAsync(im.stage.data(), &tok32, 4, cudaMemcpyHostToDevice, im.stream);
-    cudaMemcpyAsync(static_cast<char*>(im.stage.data()) + 4, &pos32, 4,
-                    cudaMemcpyHostToDevice, im.stream);
-
-    // Token and position landed in the fixed stage buffer; the step reads them device-side, so
-    // one captured graph serves every step (values are never baked into kernel arguments).
-    ++im.step_calls;
-    if (im.graph_ready && im.graph_session != session.id()) { im.graph_ready = false; }
-    if (im.graph_ready) {
-        im.graph_exec.launch(im.stream);
-        session.advance(1);
-        return;
-    }
-
-    auto body = [&] {
-    const Tensor ids = Tensor(im.stage.data(), im.dev, DType::I32, {1});
-    Tensor emb = im.arena.alloc(DType::BF16, {im.hidden, 1});  // ops::embedding wants [d,T]
-    ops::embedding(ids, im.embed_table, emb, im.view);
-    im.row_to_f32(emb.data, im.hidden, static_cast<float*>(im.states.data()), im.hidden);
-    kern::rms_norm(static_cast<float*>(im.states.data()), im.f_embed_norm,
-                   im.hidden, 1, im.eps, nullptr, im.stream, {},
-                   static_cast<float*>(im.states.data()));
-
-    kern::Rows rows;
-    rows.tokens   = 1;
-    rows.chunk    = false;
-    rows.sequence = 0;
-    rows.positions = reinterpret_cast<const std::int32_t*>(static_cast<char*>(im.stage.data()) + 4);
-
-    static const bool exec_debug = std::getenv("INK2_EXEC_DEBUG") != nullptr;
-    for (std::size_t v = 0; v < im.visits.size(); ++v) {
-        if (exec_debug) {
-            // Mirror of reference INK2_DEBUG: rms of current state row at visit start.
-            std::vector<float> h(im.hidden);
-            cudaMemcpy(h.data(), static_cast<float*>(im.states.data()) +
-                                    std::size_t(im.st.cur) * im.hidden,
-                       im.hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            double s = 0.0;
-            for (float f : h) s += double(f) * double(f);
-            printf("v%03zu L%02up%u rms=%.6f blocks=%zu\n", v,
-                   im.visits[v].layer, im.visits[v].pass,
-                   std::sqrt(s / double(im.hidden)), im.st.blocks.size());
-            fflush(stdout);
-        }
-        im.visit(session, v, rows);
-        if (im.spark && im.spark->tap_after[v] >= 0) {  // the state this visit leaves, a drafter tap
-            cudaMemcpyAsync(static_cast<float*>(im.spark->tap_rows.data()) +
-                                std::size_t(im.spark->tap_after[v]) * im.hidden,
-                            static_cast<float*>(im.states.data()) + std::size_t(im.st.cur) * im.hidden,
-                            std::size_t(im.hidden) * 4, cudaMemcpyDeviceToDevice, im.stream);
-        }
-    }
-
-    // Head: the final mix landed in moe_act_in as q8_1 (step 12 of the last visit).
-    {
-        // Donor semantics: the head is cut to the unpadded vocabulary — padded rows are never
-        // scored, so they cannot enter the softmax denominator or win an argmax.
-        im.project(im.head_mat, im.moe_act_in.data(), static_cast<float*>(im.logits_f32.data()),
-                   im.unpadded);
-        kern::softcap_bf16(static_cast<const float*>(im.logits_f32.data()),
-                           static_cast<__nv_bfloat16*>(im.logits_bf16.data()), im.unpadded,
-                           im.softcap, im.stream);
-    }
-    if (im.spark) { im.spark_inject_row(session, rows); }
-    };
-
-    // Capture from the second call on (the first warms allocator, routes, and scratch); capture
-    // does not execute, so the replay below runs this step.
-    if (im.graphs_enabled && im.step_calls >= 2) {
-        {
-            DecodeGraphCapture capture(im.stream);
-            body();
-            im.graph_def = capture.finish();
-        }
-        im.graph_exec.instantiate(im.graph_def);
-        im.graph_ready   = true;
-        im.graph_session = session.id();
-        // Capture only records; the replay executes this step, so body() must not run again
-        // (a second pass would re-consume the per-step residual state pool).
-        im.graph_exec.launch(im.stream);
-        session.advance(1);
-        return;
-    }
-    body();
+    const std::uint32_t tokens[1] = {token};
+    impl->run_rows(session, tokens, position);
     session.advance(1);
 }
 
