@@ -1,7 +1,7 @@
 // inkling2_ppl: teacher-forced perplexity over a token-id stream through the M3 executor.
 //
 // Usage: inkling2_ppl <artifact-dir> <ids-file> [--context N] [--stride N] [--output file]
-//        [--kv-dtype f16|mxfp8] [--unpadded-vocab N] [--cap-targets N] [--trace N]
+//        [--kv-dtype f16|mxfp8] [--cap-targets N] [--trace N]
 //        [--prefill] [--chunk N]   score windows through Executor::prefill (rows per call N)
 //        [--fingerprint N]         FNV hash of the logits of N decode steps (decode-path identity)
 //        [--compare N] [--reference-rows M]   prefill vs decode (or vs M-row prefill calls) logits
@@ -49,7 +49,6 @@ int main(int argc, char** argv) {
     const std::filesystem::path artifact = argv[1];
     std::uint32_t context                = 4096;
     std::uint32_t stride                 = 2048;
-    std::uint32_t unpadded_override      = 0;
     std::uint64_t cap_targets            = 0;  // 0 = no cap (all windows)
     std::uint64_t trace_targets          = 0;  // print per-target nll for the first N
     std::string output;
@@ -68,7 +67,6 @@ int main(int argc, char** argv) {
         };
         if (option == "--context") { context = std::stoul(value()); }
         else if (option == "--stride") { stride = std::stoul(value()); }
-        else if (option == "--unpadded-vocab") { unpadded_override = std::stoul(value()); }
         else if (option == "--cap-targets") { cap_targets = std::stoull(value()); }
         else if (option == "--trace") { trace_targets = std::stoull(value()); }
         else if (option == "--kv-dtype") {
@@ -101,9 +99,7 @@ int main(int argc, char** argv) {
     stage("reader");
     artifact::Reader reader(artifact);
     stage("binder/bind");
-    // Transient shim: the v3 artifacts predate the converter's unpadded_vocab_size member, so
-    // the PPL gate may supply the cut until the artifact is re-converted.
-    auto plan = models::inkling2::plan_load(reader, {}, unpadded_override);
+    auto plan = models::inkling2::plan_load(reader);
     const models::inkling2::Config config = plan.config();
     stage("materialize");
     const auto model = models::inkling2::materialize_model(

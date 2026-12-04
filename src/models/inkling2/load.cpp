@@ -41,13 +41,11 @@ const ModelWeights& LoadPlan::weights() const { return impl_->weights; }
 
 const qwen::FrontendResources& LoadPlan::resources() const { return impl_->resources; }
 
-LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
-                   std::uint32_t unpadded_vocab_override) {
+LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->reader  = &reader;
     out->options = options;
     out->config  = config_from_directory(reader.directory());
-    if (unpadded_vocab_override != 0) { out->config.unpadded_vocab_size = unpadded_vocab_override; }
     artifact::Binder binder(reader);
     Bindings bindings(binder);
     out->weights.text       = loading::bind_text(bindings, out->config);

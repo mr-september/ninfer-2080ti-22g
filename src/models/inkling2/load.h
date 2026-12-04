@@ -31,7 +31,7 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
     explicit LoadPlan(std::unique_ptr<Impl> impl);
-    friend LoadPlan plan_load(const artifact::Reader&, LoadOptions, std::uint32_t);
+    friend LoadPlan plan_load(const artifact::Reader&, LoadOptions);
     friend ResolvedLoadPlan resolve_load(LoadPlan&&, Device);
     friend std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                     const StartupObserver*);
@@ -52,10 +52,7 @@ private:
     std::vector<Device> devices_;
 };
 
-// A nonzero `unpadded_vocab_override` replaces Config::unpadded_vocab_size: v3 artifacts predate
-// the converter's unpadded_vocab_size member.
-[[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {},
-                                 std::uint32_t unpadded_vocab_override = 0);
+[[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {});
 [[nodiscard]] ResolvedLoadPlan resolve_load(LoadPlan&& plan, Device cuda);
 [[nodiscard]] std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&& plan,
                                                        DeviceContext& device,
