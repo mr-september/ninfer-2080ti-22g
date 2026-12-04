@@ -302,11 +302,13 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     const auto place = [&](const std::vector<TensorPlacement>& placements, MemorySpan backing,
                            bool on_device, std::size_t alignment = 1) {
         LayoutBuilder layout;
+        std::vector<std::pair<std::byte*, std::size_t>> tails;
         for (const auto& placement : placements) {
             const auto& g       = reader.geometry(placement.object);
             const auto expected = on_device
                                       ? layout.add(g.bytes, g.alignment, "weight placement")
                                       : plan_host_tensor_region(layout, reader, placement.object);
+            if (on_device && placement.tail) { (void)layout.add(placement.tail, 1, "device tail"); }
             const auto& region  = placement.region;
             if (region.offset != expected.offset || region.bytes != expected.bytes ||
                 region.alignment != expected.alignment) {
@@ -318,6 +320,13 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             const auto bytes = region.bind(backing);
             parent = WeightParent{g, bytes.device, static_cast<const std::byte*>(bytes.data), {}};
             if (!on_device) { out.stats_.retained_host_bytes += g.bytes; }
+            if (placement.tail) {
+                tails.emplace_back(const_cast<std::byte*>(parent->data) + g.bytes, placement.tail);
+            }
+        }
+        // Device memory is not zeroed on allocation: the tails are, before any upload.
+        for (const auto& [at, bytes] : tails) {
+            check_cuda(cudaMemsetAsync(at, 0, bytes, stream), "device tail");
         }
         if (layout.finish(alignment) != backing.bytes) {
             throw ArtifactError("weight backing capacity differs from placements");

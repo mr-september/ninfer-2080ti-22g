@@ -2,12 +2,20 @@
 
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "core/qtype.h"
 #include "models/common/bindings.h"
 #include "models/inkling2/load/bindings.h"
 
 #include <utility>
 
 namespace ninfer::models::inkling2 {
+
+namespace {
+// Zero bytes after every GGUF block weight: the integer matrix kernels read whole 256-value steps,
+// so rows whose width is not one (the experts' 1152-wide down rows) read up to 128 values past
+// their end; the last row of an object reads into this tail instead of its neighbour.
+constexpr std::size_t kRowTail = 512;
+} // namespace
 
 struct LoadPlan::Impl {
     Config config;
@@ -52,7 +60,9 @@ artifact::MaterializationPlan LoadPlan::placement(Device cuda) const {
     std::vector<artifact::PlacementRequest> requests;
     for (const auto& pending : impl_->pending) {
         for (const auto& part : pending.reference.binding.parts) {
-            requests.push_back({part.object, cuda, artifact::HostAccess::CpuOnly});
+            const std::size_t tail =
+                is_gguf(impl_->reader->geometry(part.object).format) ? kRowTail : 0;
+            requests.push_back({part.object, cuda, artifact::HostAccess::CpuOnly, tail});
         }
     }
     return artifact::plan_materialization(*impl_->reader, requests);

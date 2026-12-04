@@ -37,11 +37,15 @@ struct PlacementRequest {
     ObjectHandle object;
     Device device;
     HostAccess host_access = HostAccess::CpuOnly;
+    // Zero bytes reserved right after the object's device region (the largest request of an
+    // object wins): kernels that read whole steps past a row's end read zeros there.
+    std::size_t device_tail = 0;
 };
 
 struct TensorPlacement {
     ObjectHandle object;
     LayoutRegion region;
+    std::size_t tail = 0; // device placements: zeroed bytes reserved after the region
 };
 
 struct MaterializationPlan {
