@@ -1,6 +1,7 @@
 #include "serve/generation_service.h"
 
 #include "core/os.h"
+#include "product/artifact_family.h"
 #include "product/context_fit.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/translate.h"
@@ -326,8 +327,14 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     : options_(std::move(options)) {
     ninfer::EngineOptions engine_options;
     engine_options.artifact_path            = options_.artifact_path;
-    product::select_chat_template(engine_options, options_.chat_template_path,
-                                  options_.artifact_chat_template);
+    // Inkling-2 has its own chat template and no speculative decoding: unless a flag chose
+    // otherwise, it takes the artifact's template and runs without a draft.
+    const bool inkling2 = product::artifact_architecture(options_.artifact_path) ==
+                          models::Architecture::Inkling2;
+    if (inkling2) { fixed_kv_encoding_ = "mxfp8"; }
+    product::select_chat_template(
+        engine_options, options_.chat_template_path,
+        options_.artifact_chat_template || (inkling2 && options_.chat_template_path.empty()));
     engine_options.device                   = options_.device;
     engine_options.max_context              = options_.max_context;
     engine_options.kv_capacity              = options_.kv_capacity;
@@ -339,7 +346,9 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.enable_vision            = options_.enable_vision;
     engine_options.vision_max_item_tokens   = options_.vision_max_item_tokens;
     engine_options.use_cuda_graph           = options_.use_cuda_graph;
-    engine_options.speculative              = options_.speculative;
+    engine_options.speculative = inkling2 && !options_.speculative_explicit
+                                     ? ninfer::SpeculativeOptions{}
+                                     : options_.speculative;
     engine_options.context_cache            = options_.context_cache;
     engine_options.context_cost.preset_path = options_.context_cost_presets;
     engine_options.media_cache_bytes        = options_.media_cache_bytes;

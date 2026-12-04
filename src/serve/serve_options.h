@@ -50,6 +50,7 @@ struct ServeOptions {
     int device                             = 0;
     KvCacheStorage kv_cache                = product::default_kv_cache();
     SpeculativeOptions speculative         = product::default_speculative();
+    bool speculative_explicit              = false; // --spec, --draft-tokens or --lm-head-draft given
     ContextCacheOptions context_cache;
     bool enable_vision      = false;
     std::uint32_t vision_max_item_tokens = kMaximumVisionItemTokens;

@@ -140,6 +140,10 @@ public:
 
     [[nodiscard]] bool is_available() const { return engine_->is_available(); }
 
+    // The KV encoding of a family that fixes its own (Inkling-2), which the Engine's KvCacheStorage
+    // summary cannot name; null when the Engine option and its summary apply.
+    [[nodiscard]] const char* fixed_kv_encoding() const noexcept { return fixed_kv_encoding_; }
+
     [[nodiscard]] ninfer::MediaCacheSummary media_cache_summary() const {
         return engine_->media_cache_summary();
     }
@@ -183,6 +187,7 @@ private:
 
     ServeOptions options_;
     std::size_t host_context_default_bytes_ = 0;
+    const char* fixed_kv_encoding_          = nullptr;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
 };

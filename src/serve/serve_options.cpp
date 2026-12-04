@@ -311,9 +311,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
         } else if (arg == "--spec") {
+            options.speculative_explicit = true;
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));
         } else if (arg == "--draft-tokens") {
+            options.speculative_explicit     = true;
             options.speculative.draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
             draft_tokens_explicit = true;
@@ -342,8 +344,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--no-prefix-reuse") {
             options.allow_prefix_reuse = false;
         } else if (arg == "--lm-head-draft") {
+            options.speculative_explicit      = true;
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--no-lm-head-draft") {
+            options.speculative_explicit      = true;
             options.speculative.proposal_head = ProposalHead::Full;
         } else if (arg == "--chat-template") {
             options.chat_template_path = require_value("--chat-template");
