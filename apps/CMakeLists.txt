@@ -52,6 +52,12 @@ target_link_libraries(ninfer-inkling2-graft-probe PRIVATE
   ninfer_engine ninfer_inkling2_graft ninfer_inkling2_ggml ninfer_product_logging ninfer::json CUDA::cudart CUDA::cublasLt)
 target_link_options(ninfer-inkling2-graft-probe PRIVATE /WHOLEARCHIVE:$<TARGET_FILE:ninfer_inkling2_graft>)
 
+# DSpark drafter checks against a donor draft log, acceptance without a verifier, timing.
+add_executable(ninfer-inkling2-dspark logit_compare/inkling2_dspark.cpp)
+ninfer_internal_includes(ninfer-inkling2-dspark)
+target_link_libraries(ninfer-inkling2-dspark PRIVATE ninfer_engine ninfer::json CUDA::cudart)
+ninfer_windows_utf8(ninfer-inkling2-dspark)
+
 # Public Engine against the Executor driven directly (Program plumbing check, timing).
 add_executable(ninfer-inkling2-engine-check logit_compare/inkling2_engine_check.cpp)
 ninfer_internal_includes(ninfer-inkling2-engine-check)
