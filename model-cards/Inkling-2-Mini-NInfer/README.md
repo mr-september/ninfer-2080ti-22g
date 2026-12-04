@@ -1,0 +1,72 @@
+---
+library_name: ninfer
+pipeline_tag: text-generation
+inference: false
+license: apache-2.0
+base_model: thinkingmachines/Inkling-2-Mini
+base_model_relation: quantized
+tags:
+  - ninfer
+  - inkling-2
+  - moe
+  - nvfp4
+  - cuda
+---
+
+# Inkling-2-Mini-NInfer
+
+Text-only NInfer v3 artifact of `thinkingmachines/Inkling-2-Mini` for one Turing GPU (RTX 2080 Ti, 22 GB, `sm_75`): 15.25 GB, 14.5 ms/token batch-1 decode with CUDA graphs, corpus perplexity within 0.0011 nll of a Q4_K_M GGUF of the same checkpoint that is 3.4 GB larger. The conversion is training-free and starts from the release pack; nothing is requantized from an already-quantized copy where the pack stores a native 4-bit format.
+
+## Model structure that drives the recipe
+
+Looped MoE: 24 stored layers run as 48 visits (prelude 0–5, core 6–17 three times, coda 18–23). Width 2304; 24 query / 8 KV heads of 128; full attention at layers 5/11/17/23, window 1024 elsewhere; sigmoid top-8-of-128 experts of width 1152; vocabulary 200,058. The release pack stores experts of layers 0–19 as NVFP4 (E4M3 scale per 16 values, per-expert global scale `amax/2688`) and layers 20–23 as MXFP8 (E4M3 codes, UE8M0 scale per 32); all dense tensors are BF16. Experts hold the bulk of the bytes and, per visit, a small part of the traffic; attention, router, controller and head weights are read on every one of the 48 visits.
+
+## Formats
+
+| Component | Format | Notes |
+|---|---|---|
+| Experts, layers 0–19 | NVFP4, lossless repack | nibble values unchanged; bytes permuted per 16-group into the ggml `block_nvfp4` order; gate/up de-interleaved per expert; per-expert global scale carried as two F32 vectors per layer. Decode is integer (byte-permute table + DP4A, IMMA for prefill); no FP4 hardware is used |
+| Experts, layers 20–23 | Q4_K gate/up, Q4_0 down | Turing has no FP8 path. The 8-bit baseline stores the E4M3 values as int8 with a power-of-two scale in standard Q8_0 blocks (below); the 4-bit tier is the chosen one. Down banks have K=1152, which is not a multiple of 256, so only Q4_0/Q5_0/Q8_0 are possible there |
+| Attention, router, controller, dense glue | Q8_0 (FP32 for small tensors) | |
+| LM head | Q4_K | |
+| Embedding | Q6_G64 (FP16 scales) | |
+
+**Power-of-two int8.** MXFP8 groups of 32 map to Q8_0 blocks whose FP16 scale is the UE8M0 scale itself (a power of two), with int8 codes obtained by rescaling the E4M3 values. This is an MXINT8-style block: exact for |code| ≥ 32, and measured against the E4M3 source at 0.55% relative error (E4M3's own rounding step is 2.7%); the power-of-two scale gives 0.72–0.80× the error of an amax/127 Q8_0 scale on the same weights. Activations are quantized to q8_1 per consuming group (W8A8 for int8 experts, W4A8 for NVFP4).
+
+## Quality, size and speed
+
+Corpus: first 60,000 tokens of wikitext-2-raw, context 4096, stride 2048, 29 windows, KV cache in MXFP8. Reference: the Q4_K_M GGUF of the same checkpoint (18.67 GB as a text-only artifact in a ggml-derived engine).
+
+| | Size (GB) | ppl | nll | Decode (ms/token) |
+|---|---|---|---|---|
+| Q4_K_M GGUF reference | 18.67 | 6.3112 | 1.84232 | 14.3 |
+| NInfer, 8-bit coda baseline | 17.65 | 6.2972 | 1.84011 | 14.7 |
+| **NInfer, released tier set** | **15.25** | **6.3168** | **1.84321** | **14.5** |
+| NInfer, plus Q4_K attention | 14.93 | 6.3566 | 1.84950 | 13.3 |
+
+Decode is 128 steps after 16 warm-up, batch 1, graph, including a host argmax copy of 0.5 ms (launch+sync alone is 14.06 ms for the released set). The reference figure comes from the reference engine's own benchmark and a different harness. Single run each; step standard deviation 0.09–0.19 ms.
+
+## Per-tier ablation
+
+Each row changes one tier of the 17.65 GB baseline. Δnll is the mean over windows of variant minus baseline nll, SE = sd/√29 (windows share 2048 tokens of context, so the SE is optimistic); "worse" counts windows with higher nll than baseline.
+
+| Variant | Size (GB) | ppl | Δnll (SE) | Worse | ms/token |
+|---|---|---|---|---|---|
+| baseline | 17.645 | 6.2972 | – | – | 15.24 |
+| Coda experts Q4_K / Q4_0 | 15.607 | 6.3057 | +0.00138 (0.00023) | 25/29 | 15.05 |
+| Embedding Q6_G64 | 17.516 | 6.2966 | −0.00022 (0.00035) | 15/29 | 15.18 |
+| Head Q4_K | 17.415 | 6.3099 | +0.00187 (0.00032) | 25/29 | 14.65 |
+| Attention Q6_K | 17.489 | 6.3011 | +0.00053 (0.00035) | 18/29 | 15.81 |
+| Attention Q4_K | 17.323 | 6.3384 | +0.00644 (0.00082) | 27/29 | 13.96 |
+| Coda + head + embedding (released) | 15.247 | 6.3168 | +0.00281 (0.00050) | 25/29 | 14.53 |
+| Released + attention Q4_K | 14.925 | 6.3566 | +0.00929 (0.00096) | 27/29 | 13.34 |
+
+Cost per GB saved: coda experts 0.0007 nll/GB, head 0.008, attention Q4_K 0.020; the embedding change is free. Single-tier deltas add (released set: sum +0.0032, measured +0.0028; with attention: +0.0097 against +0.0093). Attention Q6_K is dominated: it saves 0.16 GB and decodes 0.6 ms slower than Q8_0. Attention is read on every visit, so it buys speed (1.3 ms for Q4_K) rather than size, at +0.0064 nll; it is left at Q8_0. Coda experts at 5-bit and the head at Q6_K were not run: the 4-bit coda cost is already below the head's.
+
+Greedy generation, four prompts (reasoning puzzle, Python function, short factual explanation, √2 proof) at 256 tokens for every variant and 1536 tokens for four of them: no degeneration or runaway thinking in any variant; this is qualitative on one greedy path per prompt.
+
+## Engine and verification
+
+- Decode path: fused device-routed MoE (route kernel, up/down vector products with fixed-point expert sum), per-group q8_1 activation quantization with FP32 outputs, key/value 4-tap convolutions, key-split full-attention decode, CUDA graphs with 1,320 nodes per token.
+- Artifact-side tests (`tests/convert`): NVFP4 nibble order against the ggml block order, gate/up de-interleave, power-of-two Q8_0 scale exactness and ggml `roundf` rounding, scale vector equals `amax/2688` and ships as a parameter, complete pack coverage with scales on NVFP4 layers only, tier table defaults and rejected choices (K-quants on K=1152), block encoders against an independent decoder (round-trip bound, largest-value reproduction, K%256 rejection).
+- Engine gate: windowed corpus nll against the reference engine on the same Q4_K_M weights (the weights are identical, so any difference is the engine): mean per-window delta +0.0002 nll (sd 0.0023) over 29 windows, ppl 6.6536 against 6.6505. The official-pack artifact at 17.65 GB differs from the Q4_K_M reference by −0.0024 mean (sd 0.0031).
