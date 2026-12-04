@@ -268,6 +268,17 @@ bool throws_invalid(Fn&& fn) {
 }
 
 template <class Fn>
+bool throws_unsupported(Fn&& fn, std::string_view parameter) {
+    try {
+        fn();
+    } catch (const ninfer::RequestError& error) {
+        return error.kind() == ninfer::RequestErrorKind::UnsupportedParameter &&
+               error.parameter() == parameter;
+    }
+    return false;
+}
+
+template <class Fn>
 bool throws_logic(Fn&& fn) {
     return throws<std::logic_error>(fn);
 }
@@ -608,24 +619,38 @@ int run_tests() {
         ninfer::PromptInput input;
         input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {{.text = "x"}}});
         const auto prompt = frontend.prepare(input);
-        expect(throws_invalid([&] {
-                   (void)frontend.make_output_session(prompt, {}, {}, {},
-                                                      ninfer::OutputConstraint::json_object());
-               }),
-               "constraint is refused");
+        expect(throws_unsupported(
+                   [&] {
+                       (void)frontend.make_output_session(
+                           prompt, {}, {}, {}, ninfer::OutputConstraint::json_object());
+                   },
+                   "response_format"),
+               "constraint is refused as response_format");
         expect(throws_invalid([&] {
                    (void)frontend.make_output_session(prompt, {}, {}, {.budget = 8});
                }),
                "thinking budget is refused");
-        expect(throws_invalid([&] {
-                   (void)frontend.make_output_session(prompt, {}, {}, {}, {},
-                                                      {.mode = ninfer::ToolChoiceMode::Required});
-               }),
-               "required tool choice is refused");
-        expect(throws_invalid([&] {
-                   (void)frontend.make_output_session(prompt, {}, {}, {}, {}, {.parallel = false});
-               }),
-               "serial tool choice is refused");
+        expect(throws_unsupported(
+                   [&] {
+                       (void)frontend.make_output_session(
+                           prompt, {}, {}, {}, {}, {.mode = ninfer::ToolChoiceMode::Required});
+                   },
+                   "tool_choice"),
+               "required tool choice is refused as tool_choice");
+        expect(throws_unsupported(
+                   [&] {
+                       (void)frontend.make_output_session(
+                           prompt, {}, {}, {}, {}, {.mode = ninfer::ToolChoiceMode::None});
+                   },
+                   "tool_choice"),
+               "tool_choice none is refused until the template can omit the tools");
+        expect(throws_unsupported(
+                   [&] {
+                       (void)frontend.make_output_session(prompt, {}, {}, {}, {},
+                                                          {.parallel = false});
+                   },
+                   "parallel_tool_calls"),
+               "serial tool choice is refused as parallel_tool_calls");
         expect(throws_invalid([&] {
                    (void)frontend.make_output_session(ink::PreparedPrompt{}, {});
                }),

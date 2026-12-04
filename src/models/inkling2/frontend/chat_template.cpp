@@ -98,13 +98,16 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     if (messages.empty()) throw std::invalid_argument("chat requires at least one message");
     qfi::check_preparation_control(control, "chat template");
     if (options.continuation != PromptContinuationMode::NewAssistantTurn) {
-        throw std::invalid_argument("Inkling-2-Mini does not support assistant continuation");
+        throw RequestError::unsupported_parameter(
+            "messages", "Inkling-2-Mini does not support assistant continuation");
     }
     if (options.preserve_thinking) {
-        throw std::invalid_argument("Inkling-2-Mini's chat template has no preserve_thinking");
+        throw RequestError::unsupported_parameter(
+            "preserve_thinking", "Inkling-2-Mini's chat template has no preserve_thinking");
     }
     if (options.add_vision_id) {
-        throw std::invalid_argument("Inkling-2-Mini does not support vision input");
+        throw RequestError::unsupported_parameter(
+            "messages", "Inkling-2-Mini does not support image or video input");
     }
     Json context                     = template_parameters(options, special_tokens_);
     context["add_generation_prompt"] = false;
@@ -120,7 +123,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         std::string content;
         for (const MessagePart& part : message.parts) {
             if (part.kind != MessagePartKind::Text) {
-                throw std::invalid_argument("Inkling-2-Mini does not support vision input");
+                throw RequestError::unsupported_parameter(
+                    "messages", "Inkling-2-Mini does not support image or video input");
             }
             content += part.text;
         }

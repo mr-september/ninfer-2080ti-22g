@@ -125,10 +125,6 @@ declared_tools(const std::vector<std::string>& tool_jsons) {
     return tools;
 }
 
-bool default_tool_choice(const ToolChoice& choice) {
-    return choice.mode == ToolChoiceMode::Auto && !choice.allowed_names && choice.parallel;
-}
-
 } // namespace
 
 class Frontend::Impl {
@@ -298,10 +294,16 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const ToolChoice& tool_choice) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     if (constraint) {
-        throw std::invalid_argument("Inkling-2-Mini does not support output constraints");
+        throw RequestError::unsupported_parameter(
+            "response_format", "Inkling-2-Mini does not support output constraints");
     }
-    if (!default_tool_choice(tool_choice)) {
-        throw std::invalid_argument("Inkling-2-Mini supports only automatic parallel tool choice");
+    if (tool_choice.mode != ToolChoiceMode::Auto || tool_choice.allowed_names) {
+        throw RequestError::unsupported_parameter(
+            "tool_choice", "Inkling-2-Mini supports only automatic tool choice");
+    }
+    if (!tool_choice.parallel) {
+        throw RequestError::unsupported_parameter(
+            "parallel_tool_calls", "Inkling-2-Mini cannot limit a turn to one tool call");
     }
     if (thinking.budget) {
         throw std::invalid_argument("Inkling-2-Mini does not support a thinking budget");

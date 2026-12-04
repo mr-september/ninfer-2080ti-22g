@@ -184,10 +184,14 @@ private:
                  CacheParticipation cache_participation, DeadlinePolicy deadline_policy) const;
     [[nodiscard]] std::shared_ptr<RequestLifetime>
     acquire_request_lifetime(DeadlinePolicy deadline_policy) const;
+    // Media in a request this process cannot serve: unsupported by the family, or Vision was not
+    // enabled at startup.
+    void refuse_unavailable_media(bool request_has_media) const;
 
     ServeOptions options_;
     std::size_t host_context_default_bytes_ = 0;
     const char* fixed_kv_encoding_          = nullptr;
+    bool inkling2_                          = false;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
 };

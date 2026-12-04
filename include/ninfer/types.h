@@ -584,6 +584,7 @@ enum class RequestErrorKind : std::uint8_t {
     ThinkingBudgetCapacityInsufficient,
     MediaBudgetExceeded,
     InvalidMedia,
+    UnsupportedParameter,
     Overloaded,
     QueueTimeout,
     Cancelled,
@@ -599,7 +600,20 @@ public:
         : std::invalid_argument(std::move(message)), kind_(kind), pointer_(std::move(pointer)),
           source_(source) {}
 
+    // The model family does not support the request parameter `parameter`, named in the neutral
+    // vocabulary of the OpenAI Chat request (response_format, tool_choice, parallel_tool_calls,
+    // preserve_thinking, messages); the protocol adapter maps it to its own field.
+    [[nodiscard]] static RequestError unsupported_parameter(std::string parameter,
+                                                            std::string detail) {
+        RequestError error(RequestErrorKind::UnsupportedParameter, std::move(detail));
+        error.parameter_ = std::move(parameter);
+        return error;
+    }
+
     [[nodiscard]] RequestErrorKind kind() const noexcept { return kind_; }
+
+    // Non-empty for UnsupportedParameter.
+    [[nodiscard]] const std::string& parameter() const noexcept { return parameter_; }
 
     [[nodiscard]] RequestErrorSource source() const noexcept { return source_; }
 
@@ -609,6 +623,7 @@ private:
     RequestErrorKind kind_;
     std::string pointer_;
     RequestErrorSource source_;
+    std::string parameter_;
 };
 
 struct PromptSummary {

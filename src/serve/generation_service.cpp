@@ -119,6 +119,13 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception,
         error.status = 400;
         error.code   = "invalid_media";
         break;
+    case ninfer::RequestErrorKind::UnsupportedParameter:
+        error.status = 400;
+        error.code   = "unsupported_parameter";
+        error.param  = exception.parameter() == "response_format" && !constraint_param.empty()
+                           ? std::string(constraint_param)
+                           : exception.parameter();
+        break;
     case ninfer::RequestErrorKind::Overloaded:
         error.param.clear();
         error.status = 429;
@@ -331,6 +338,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     // otherwise, it takes the artifact's template and runs without a draft.
     const bool inkling2 = product::artifact_architecture(options_.artifact_path) ==
                           models::Architecture::Inkling2;
+    inkling2_ = inkling2;
     if (inkling2) { fixed_kv_encoding_ = "mxfp8"; }
     product::select_chat_template(
         engine_options, options_.chat_template_path,
@@ -405,6 +413,18 @@ GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) cons
     }
 }
 
+void GenerationService::refuse_unavailable_media(bool request_has_media) const {
+    if (!request_has_media) { return; }
+    if (inkling2_) {
+        throw_request_error(ninfer::RequestError::unsupported_parameter(
+            "messages", "Inkling-2-Mini does not support image or video input"));
+    }
+    if (!options_.enable_vision) {
+        const std::invalid_argument error("Vision is disabled for this server");
+        throw_invalid_input(error, "vision_disabled");
+    }
+}
+
 PreparedRequest GenerationService::prepare(const GenerationRequest& request,
                                            GenerationConsumerMode consumer_mode,
                                            ninfer::GenerationObservationOptions observation,
@@ -434,10 +454,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     prepared.reasoning_effort    = semantics.reasoning_effort;
     prepared.preserve_thinking   = semantics.preserve_thinking;
     const bool request_has_media = request.media_item_count() != 0;
-    if (request_has_media && !options_.enable_vision) {
-        const std::invalid_argument error("Vision is disabled for this server");
-        throw_invalid_input(error, "vision_disabled");
-    }
+    refuse_unavailable_media(request_has_media);
     prepared.lifetime = acquire_request_lifetime(deadline_policy);
 
     try {
@@ -502,11 +519,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
 
 int GenerationService::count_prompt_tokens(const GenerationRequest& request,
                                            std::function<bool()> is_cancelled) const {
-    const bool request_has_media = request.media_item_count() != 0;
-    if (request_has_media && !options_.enable_vision) {
-        const std::invalid_argument error("Vision is disabled for this server");
-        throw_invalid_input(error, "vision_disabled");
-    }
+    refuse_unavailable_media(request.media_item_count() != 0);
     const Clock::time_point deadline =
         Clock::now() + std::chrono::milliseconds(options_.pending_timeout_ms);
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);

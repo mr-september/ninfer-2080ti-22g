@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,17 @@ bool throws_invalid(Fn&& fn) {
     try {
         fn();
     } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
+template <class Fn>
+bool throws_unsupported(Fn&& fn, std::string_view parameter) {
+    try {
+        fn();
+    } catch (const ninfer::RequestError& error) {
+        return error.kind() == ninfer::RequestErrorKind::UnsupportedParameter &&
+               error.parameter() == parameter;
+    }
     return false;
 }
 
@@ -172,9 +184,15 @@ int main() {
     ninfer::PromptOptions options;
     options.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
     reject("continuation", options);
+    if (!throws_unsupported([&] { (void)chat.render(user, options); }, "messages")) {
+        fail("continuation is not reported as an unsupported messages parameter");
+    }
     options                   = {};
     options.preserve_thinking = true;
     reject("preserve_thinking", options);
+    if (!throws_unsupported([&] { (void)chat.render(user, options); }, "preserve_thinking")) {
+        fail("preserve_thinking is not reported as an unsupported parameter");
+    }
     options                = {};
     options.add_vision_id = true;
     reject("add_vision_id", options);
@@ -196,7 +214,9 @@ int main() {
     {
         auto media = user;
         media[0].parts.push_back({.kind = ninfer::MessagePartKind::Media});
-        if (!throws_invalid([&] { (void)chat.render(media, {}); })) fail("accepted: media");
+        if (!throws_unsupported([&] { (void)chat.render(media, {}); }, "messages")) {
+            fail("media is not reported as an unsupported messages parameter");
+        }
         if (!throws_invalid([&] { (void)chat.render({}, {}); })) fail("accepted: no messages");
     }
     {

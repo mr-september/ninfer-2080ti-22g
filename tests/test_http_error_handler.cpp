@@ -48,6 +48,19 @@ int main() {
                           thinking_capacity.code == "thinking_budget_capacity_insufficient" &&
                           thinking_capacity.param.empty(),
                       "thinking budget capacity error mapping mismatch");
+    const ninfer::serve::ApiError unsupported = ninfer::serve::request_error_to_api_error(
+        ninfer::RequestError::unsupported_parameter("tool_choice", "only automatic tool choice"));
+    failures += check(unsupported.status == 400 && unsupported.type == "invalid_request_error" &&
+                          unsupported.code == "unsupported_parameter" &&
+                          unsupported.param == "tool_choice" &&
+                          unsupported.message == "only automatic tool choice",
+                      "unsupported parameter lost its field, code or classification");
+    const ninfer::serve::ApiError unsupported_constraint =
+        ninfer::serve::request_error_to_api_error(
+            ninfer::RequestError::unsupported_parameter("response_format", "no constraints"),
+            "text.format");
+    failures += check(unsupported_constraint.param == "text.format",
+                      "an unsupported output constraint did not name the request's own field");
     const ninfer::serve::ApiError cancelled =
         ninfer::serve::request_error_to_api_error(ninfer::RequestError(
             ninfer::RequestErrorKind::Cancelled, "request cancelled during preparation"));
