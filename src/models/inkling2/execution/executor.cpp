@@ -134,14 +134,14 @@ struct VPlan {
 // ---- Session -------------------------------------------------------------------------------
 
 struct Session::Storage {
-    DeviceBuffer kv_planes;         // all visits' K|V planes (F16)
+    DeviceBuffer kv_planes;         // F16 K|V planes: every visit, or the sliding ones of an MXFP8 run
     DeviceBuffer history;           // per visit: sites 0..3 rings
     std::vector<__half*> kp, vp;    // per visit
     std::vector<std::int64_t> head_stride{};
     std::vector<int> ring{};        // 0 full, window sliding
     std::vector<float*> site{};     // per visit base
-    // MXFP8 run (donor kv_post/attention planes): a full visit's K/V live here instead of the
-    // F16 planes; sliding visits stay F16 (donor kv_format.h).
+    // MXFP8 run (donor kv_post/attention planes): a full visit's K/V live here and it has no F16
+    // planes (kp/vp null); sliding visits stay F16 (donor kv_format.h).
     DeviceBuffer kv_quant;
     std::vector<kv128::KvPlaneView> kq, vq;  // coding Mxfp8 on a full visit of an mxfp8 run
 };
@@ -184,7 +184,7 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
     for (std::size_t v = 0; v < visit_count; ++v) {
         const bool full  = cfg.is_full_attention(layers[v]);
         const int  slots = full ? int(max_context) : ring_slots;
-        kv_elems    += 2 * std::size_t(cfg.num_key_value_heads) * slots * kHead;
+        if (!(full && mxfp8_kv)) { kv_elems += 2 * std::size_t(cfg.num_key_value_heads) * slots * kHead; }
         hist_floats += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
     }
     store->kv_planes = DeviceBuffer(device, kv_elems * sizeof(__half));
@@ -198,9 +198,11 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
         const int  slots = full ? int(max_context) : ring_slots;
         store->ring[v] = full ? 0 : ring_slots;
         store->head_stride[v] = std::int64_t(slots) * kHead;
-        store->kp[v] = kv;
-        store->vp[v] = kv + std::size_t(cfg.num_key_value_heads) * slots * kHead;
-        kv += 2 * std::size_t(cfg.num_key_value_heads) * slots * kHead;
+        if (!(full && mxfp8_kv)) {  // a full visit of an MXFP8 run uses its quantized planes only
+            store->kp[v] = kv;
+            store->vp[v] = kv + std::size_t(cfg.num_key_value_heads) * slots * kHead;
+            kv += 2 * std::size_t(cfg.num_key_value_heads) * slots * kHead;
+        }
         store->site[v] = hi;
         hi += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
     }
@@ -251,7 +253,9 @@ std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, b
     std::size_t kv_elems = 0, hist_floats = 0, quant = 0;
     for (std::size_t v = 0; v < layers.size(); ++v) {
         const bool full = cfg.is_full_attention(layers[v]);
-        kv_elems += 2 * std::size_t(cfg.num_key_value_heads) * (full ? max_context : ring_slots) * kHead;
+        if (!(full && mxfp8_kv)) {
+            kv_elems += 2 * std::size_t(cfg.num_key_value_heads) * (full ? max_context : ring_slots) * kHead;
+        }
         hist_floats += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
         if (mxfp8_kv && full) {
             constexpr auto kCoding = kv128::KvCoding::Mxfp8;

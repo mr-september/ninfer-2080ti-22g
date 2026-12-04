@@ -92,14 +92,15 @@ int main() {
 
     // Full-attention planes grow with the context, sliding rings and histories do not: the F16
     // difference of two contexts is the planes of the 8 full visits only (K and V, 8 heads of 128
-    // halves per token), and MXFP8 adds a quantized copy of those planes on top.
+    // halves per token). An MXFP8 run holds those visits only as quantized planes (128 code bytes
+    // and 4 scale bytes per row) and keeps no F16 copy of them.
     const auto f16_low  = exec::session_device_bytes(config(), 4096, false, 512);
     const auto f16_high = exec::session_device_bytes(config(), 8192, false, 512);
     expect(f16_high - f16_low == std::size_t(8) * 2 * 8 * 128 * 2 * (8192 - 4096),
            "F16 Session bytes grow by the full-attention planes alone");
     const auto mx_delta = exec::session_device_bytes(config(), 8192, true, 512) -
                           exec::session_device_bytes(config(), 4096, true, 512);
-    expect(mx_delta > f16_high - f16_low && (mx_delta - (f16_high - f16_low)) % (std::size_t(8) * 2 * 8 * 4096) == 0,
-           "MXFP8 adds a whole number of bytes per full-attention token row");
+    expect(mx_delta == std::size_t(8) * 2 * 8 * (128 + 4) * (8192 - 4096),
+           "MXFP8 Session bytes grow by the quantized full-attention rows alone");
     return failures == 0 ? 0 : 1;
 }
