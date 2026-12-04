@@ -1,0 +1,532 @@
+#include "models/inkling2/program/program.h"
+
+#include "core/arena.h"
+#include "core/buffer.h"
+#include "core/device.h"
+#include "core/tensor.h"
+#include "models/inkling2/execution/executor.h"
+#include "models/inkling2/execution/parameters.h"
+#include "models/inkling2/program/internal.h"
+#include "ninfer/ops/sampling.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace ninfer::models::inkling2 {
+
+namespace detail {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+[[nodiscard]] double seconds_since(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+enum class Lifecycle : std::uint8_t { Empty, Prefill, Pending, Active, Finishable };
+
+// Host-pinned operands of one sampler launch, laid out once.
+struct HostOperands {
+    ops::SamplingConfig config;
+    std::int32_t position = 0;
+    std::int32_t token    = 0;
+};
+
+} // namespace
+
+// Lane state of the one sequence, the executor that runs it and the device sampler.
+struct ProgramImpl {
+    const execution::Parameters& parameters;
+    DeviceContext& device;
+    const std::uint32_t capacity;
+    const std::uint32_t kv_capacity;
+    const std::uint32_t chunk;
+    const std::uint32_t token_domain;
+    const std::uint32_t logit_rows;
+    const SamplingLayout layout;
+    const CudaExecutionView view;
+
+    execution::Executor executor;
+    std::unique_ptr<execution::Session> session;
+    DeviceBuffer sampling_backing;
+    MemoryArena sampling_workspace;
+    PinnedHostBuffer host_backing;
+    std::size_t executor_bytes = 0; // device growth of the executor, measured at construction
+    std::size_t session_bytes  = 0;
+
+    struct Lane {
+        Lifecycle lifecycle = Lifecycle::Empty;
+        std::uint64_t epoch = 0;
+        std::shared_ptr<RequestBasePlanImpl> base;
+        std::uint32_t cursor = 0;     // prompt tokens already in the Session
+        TokenId last_token   = 0;     // the newest sampled token, not yet fed to the model
+        GenerationTimings timings;
+        bool pending_open = false;
+    } lane;
+    std::uint64_t next_epoch = 1;
+    bool session_dirty       = false;
+
+    ProgramImpl(const execution::Parameters& source, const SequencePlanImpl& plan,
+                DeviceContext& device_context)
+        : parameters(source), device(device_context), capacity(plan.capacity),
+          kv_capacity(plan.kv_capacity), chunk(plan.chunk),
+          token_domain(source.model.resources().public_token_count),
+          logit_rows(source.model.config().unpadded_vocab_size),
+          layout(sampling_layout(token_domain)), view(device_context.execution_view()),
+          executor(source.model.config(), source.model.weight_data(), device_context,
+                   device_context.stream(), plan.kv_capacity, kMxfp8Kv, plan.chunk),
+          sampling_backing(device_context.device(), layout.total_bytes),
+          sampling_workspace(MemorySpan{static_cast<char*>(sampling_backing.data()) +
+                                            layout.workspace_offset,
+                                        layout.workspace_bytes, device_context.device()}),
+          host_backing(sizeof(HostOperands)) {
+        if (logit_rows < token_domain) {
+            throw std::invalid_argument("the head scores fewer rows than the token domain");
+        }
+        new (host_backing.data()) HostOperands{};
+        session = executor.make_session();
+        device.synchronize();
+        session_bytes = session->device_bytes();
+        if (session_bytes != execution::session_device_bytes(source.model.config(), kv_capacity,
+                                                             kMxfp8Kv, chunk)) {
+            throw std::logic_error("Session allocation differs from its planned bytes");
+        }
+    }
+
+    [[nodiscard]] HostOperands& host() noexcept {
+        return *static_cast<HostOperands*>(host_backing.data());
+    }
+
+    template <class T>
+    [[nodiscard]] T* at(std::size_t offset) noexcept {
+        return reinterpret_cast<T*>(static_cast<char*>(sampling_backing.data()) + offset);
+    }
+
+    [[nodiscard]] SequenceHandle handle() const noexcept {
+        SequenceHandle out;
+        out.owner_ = this;
+        out.epoch_ = lane.epoch;
+        return out;
+    }
+
+    [[nodiscard]] bool valid(SequenceHandle h) const noexcept {
+        return h.owner_ == this && lane.lifecycle != Lifecycle::Empty && h.epoch_ == lane.epoch;
+    }
+
+    void release() noexcept {
+        lane.lifecycle = Lifecycle::Empty;
+        ++lane.epoch;
+        lane.base.reset();
+        lane.pending_open = false;
+        lane.cursor       = 0;
+    }
+
+    // Samples the next token from the executor's newest logits row on the device and reads it
+    // back; `position` is the index the token will take in the sequence.
+    void sample_next(std::int32_t position, std::int32_t purpose) {
+        HostOperands& operands = host();
+        operands.position      = position;
+        const cudaStream_t stream = device.stream();
+        CUDA_CHECK(cudaMemcpyAsync(at<void>(layout.position_offset), &operands.position,
+                                   sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+        sampling_workspace.reset();
+        const Device dev = device.device();
+        Tensor logits(const_cast<void*>(executor.logits()), dev, DType::BF16,
+                      {static_cast<std::int32_t>(logit_rows), 1});
+        Tensor out(at<void>(layout.token_offset), dev, DType::I32, {1});
+        const Tensor positions(at<void>(layout.position_offset), dev, DType::I32, {1});
+        ops::sample(logits, out, static_cast<std::int32_t>(token_domain),
+                    at<const ops::SamplingConfig>(layout.config_offset), positions, purpose,
+                    sampling_workspace, view);
+        CUDA_CHECK(cudaMemcpyAsync(&operands.token, at<void>(layout.token_offset),
+                                   sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+    }
+
+    void install_sampling(const ops::SamplingConfig& requested) {
+        HostOperands& operands = host();
+        operands.config        = requested;
+        const bool penalties =
+            requested.presence_penalty != 0.0F || requested.frequency_penalty != 0.0F;
+        const cudaStream_t stream = device.stream();
+        if (penalties) {
+            operands.config.token_counts = at<std::int32_t>(layout.counts_offset);
+            CUDA_CHECK(cudaMemsetAsync(operands.config.token_counts, 0,
+                                       std::size_t(token_domain) * sizeof(std::int32_t), stream));
+        } else {
+            operands.config.token_counts = nullptr;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(at<void>(layout.config_offset), &operands.config,
+                                   sizeof(operands.config), cudaMemcpyHostToDevice, stream));
+    }
+
+    [[nodiscard]] static ops::SamplingConfig translate(const ResolvedSamplingParameters& source) {
+        ops::SamplingConfig out;
+        out.temperature       = source.temperature;
+        out.top_k             = source.top_k;
+        out.top_p             = source.top_p;
+        out.min_p             = source.min_p;
+        out.presence_penalty  = source.presence_penalty;
+        out.frequency_penalty = source.frequency_penalty;
+        out.seed              = source.seed;
+        out.token_counts      = nullptr;
+        return out;
+    }
+
+    RequestBasePlan plan_request(PreparedPrompt&& prompt,
+                                 const runtime::ResolvedExecutionOptions& options) {
+        const PreparedPromptData data = PreparedPromptAccess::take(std::move(prompt));
+        if (data.token_ids.empty()) {
+            throw std::invalid_argument("prepared prompt has no tokens");
+        }
+        if (data.token_ids.size() > capacity) {
+            throw std::invalid_argument("prepared prompt exceeds the Program capacity");
+        }
+        auto base = std::make_shared<RequestBasePlanImpl>();
+        base->prompt.reserve(data.token_ids.size());
+        for (const TokenId token : data.token_ids) {
+            if (token < 0 || static_cast<std::uint32_t>(token) >= token_domain) {
+                throw std::invalid_argument("prepared prompt token is outside the token domain");
+            }
+            base->prompt.push_back(static_cast<std::uint32_t>(token));
+        }
+        base->summary.prompt_tokens           = static_cast<std::uint32_t>(base->prompt.size());
+        base->summary.requested_output_tokens = options.requested_output_tokens;
+        const std::uint32_t capacity_output = capacity - base->summary.prompt_tokens + 1U;
+        base->summary.effective_output_tokens =
+            std::min(options.requested_output_tokens, capacity_output);
+        base->summary.effective_limit_reason = options.requested_output_tokens <= capacity_output
+                                                   ? FinishReason::OutputLimit
+                                                   : FinishReason::ContextCapacity;
+        base->summary.publish_continuation = false;
+        base->sampling                     = translate(options.sampling);
+        return RequestBasePlan(std::move(base));
+    }
+
+    std::optional<SequenceHandle> bind(const RequestBasePlan& base, runtime::LaneId id) {
+        if (id.value != 0) { throw std::invalid_argument("Inkling-2 has one lane"); }
+        if (base.impl_ == nullptr) { throw std::invalid_argument("request plan is empty"); }
+        if (lane.lifecycle != Lifecycle::Empty) { return std::nullopt; }
+        if (session_dirty) {
+            executor.reset(*session);
+            session_dirty = false;
+        }
+        install_sampling(base.impl_->sampling);
+        lane.base      = base.impl_;
+        lane.lifecycle = Lifecycle::Prefill;
+        lane.epoch     = next_epoch++;
+        lane.cursor    = 0;
+        lane.timings   = {};
+        return handle();
+    }
+
+    ResourceReservation reserve_units(std::span<const ExecutionUnit> units) {
+        for (const ExecutionUnit& unit : units) {
+            if (!valid(unit.sequence)) { throw std::logic_error("execution unit has a stale lane"); }
+            switch (unit.kind) {
+            case ExecutionUnitKind::Prefill:
+                if (lane.lifecycle != Lifecycle::Prefill) {
+                    throw std::logic_error("prefill unit for a sequence that is not prefilling");
+                }
+                break;
+            case ExecutionUnitKind::Decode:
+                if (lane.lifecycle != Lifecycle::Active || session->length() >= capacity) {
+                    throw std::logic_error("decode unit exceeds the sequence context");
+                }
+                break;
+            case ExecutionUnitKind::Replay:
+            case ExecutionUnitKind::Control:
+                throw std::logic_error("Inkling-2 has no replay or thinking control unit");
+            }
+        }
+        return {.reserved = true, .shortage = {}};
+    }
+
+    PendingBatch make_pending(TokenId token, runtime::ExecutionTiming timing) {
+        PendingBatch out;
+        out.owner_        = this;
+        out.epoch_        = lane.epoch;
+        out.token_        = token;
+        out.timing_       = timing;
+        lane.pending_open = true;
+        lane.lifecycle    = Lifecycle::Pending;
+        return out;
+    }
+
+    [[nodiscard]] bool valid_pending(const PendingBatch& pending) const noexcept {
+        return pending.owner_ == this && lane.pending_open && lane.lifecycle == Lifecycle::Pending &&
+               pending.epoch_ == lane.epoch;
+    }
+
+    PrefillProgress advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed,
+                                    runtime::TokenMaskProvider* masks) {
+        if (!valid(sequence)) { throw std::logic_error("prefill has a stale lane"); }
+        if (lane.lifecycle != Lifecycle::Prefill) {
+            throw std::logic_error("prefill for a sequence that is not prefilling");
+        }
+        if (masks != nullptr && masks->constrained(0)) {
+            throw std::logic_error("Inkling-2 does not support constrained decoding");
+        }
+        const auto& prompt        = lane.base->prompt;
+        const std::uint32_t total = static_cast<std::uint32_t>(prompt.size());
+        const std::uint32_t rows  = std::min(chunk, total - lane.cursor);
+        const bool last           = lane.cursor + rows == total;
+        const auto started        = Clock::now();
+        runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed);
+        session_dirty = true;
+        executor.prefill(*session,
+                         std::span<const std::uint32_t>(prompt).subspan(lane.cursor, rows),
+                         static_cast<std::int64_t>(lane.cursor),
+                         last ? execution::kLastRow : std::size_t(rows));
+        if (last) {
+            sample_next(static_cast<std::int32_t>(total), ops::kSamplePurposePrefill);
+        }
+        timing.begin_wait();
+        device.synchronize();
+        timing.end_wait();
+        lane.cursor += rows;
+        lane.timings.prefill_seconds += seconds_since(started);
+
+        PrefillProgress out;
+        out.summary = {.prompt_tokens = total, .reused_prompt_tokens = 0,
+                       .prefix_reuse_path = PrefixReusePath::Root};
+        out.processed_prompt_tokens = rows;
+        out.complete                = last;
+        if (last) {
+            out.timing = timing.finish();
+            out.pending.emplace(make_pending(host().token, out.timing));
+        } else {
+            out.timing = timing.finish();
+        }
+        return out;
+    }
+
+    PendingBatch decode(std::span<const SequenceHandle> sequences,
+                        std::span<const runtime::RoundBudget> budgets,
+                        runtime::ExecutionTiming* failed, runtime::TokenMaskProvider* masks) {
+        if (sequences.size() != 1 || budgets.size() != 1 || !valid(sequences[0])) {
+            throw std::invalid_argument("decode membership is invalid");
+        }
+        if (lane.lifecycle != Lifecycle::Active || lane.pending_open) {
+            throw std::logic_error("decode for a sequence that is not active");
+        }
+        if (masks != nullptr && masks->constrained(0)) {
+            throw std::logic_error("Inkling-2 does not support constrained decoding");
+        }
+        const std::int64_t position = session->length();
+        if (position >= static_cast<std::int64_t>(capacity)) {
+            throw std::logic_error("decode position exceeds the sequence context");
+        }
+        const auto started = Clock::now();
+        runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed);
+        session_dirty = true;
+        executor.decode_step(*session, static_cast<std::uint32_t>(lane.last_token), position);
+        sample_next(static_cast<std::int32_t>(position + 1), ops::kSamplePurposeDecode);
+        timing.begin_wait();
+        device.synchronize();
+        timing.end_wait();
+        lane.timings.decode_seconds += seconds_since(started);
+        return make_pending(host().token, timing.finish());
+    }
+
+    CommitResult commit(PendingBatch&& pending, std::span<const runtime::CommitDecision> decisions,
+                        runtime::CommitObservation observation, runtime::ExecutionTiming* failed) {
+        runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Post, failed);
+        const bool valid_batch = valid_pending(pending);
+        const TokenId token    = pending.token_;
+        pending.owner_         = nullptr;
+        if (!valid_batch || decisions.size() != 1) {
+            if (valid_batch) { release(); }
+            throw std::logic_error("pending transaction capability or decision shape is invalid");
+        }
+        const runtime::CommitDecision& decision = decisions[0];
+        const bool discarded                    = decision.cancelled || decision.failed;
+        if ((decision.cancelled && decision.failed) ||
+            (discarded && (decision.accepted_tokens != 0 || !decision.terminal)) ||
+            (!discarded && decision.accepted_tokens != 1) || decision.prefix_execution_split_after) {
+            release();
+            throw std::logic_error("pending transaction decision is invalid");
+        }
+        lane.pending_open = false;
+        CommitResult out;
+        out.row_count = 1;
+        CommitRowResult& row = out.rows[0];
+        if (discarded) {
+            row.timings     = lane.timings;
+            row.disposition = decision.failed ? runtime::CommitDisposition::FailedReleased
+                                              : runtime::CommitDisposition::CancelledReleased;
+            release();
+        } else if (decision.terminal) {
+            lane.lifecycle  = Lifecycle::Finishable;
+            row.disposition = runtime::CommitDisposition::Finishable;
+        } else {
+            lane.lifecycle  = Lifecycle::Active;
+            lane.last_token = token;
+            row.disposition = runtime::CommitDisposition::Active;
+        }
+        if (!discarded && observation == runtime::CommitObservation::AllRows) {
+            row.timings = lane.timings;
+        }
+        out.timing = timing.finish();
+        return out;
+    }
+
+    DiscardResult abort_pending(PendingBatch&& pending) noexcept {
+        DiscardResult out;
+        const bool valid_batch = valid_pending(pending);
+        pending.owner_         = nullptr;
+        if (!valid_batch) { return out; }
+        // The sampled token was never committed; the sequence cannot continue.
+        release();
+        out.row_count = 1;
+        out.status    = runtime::ConsumeStatus::Consumed;
+        return out;
+    }
+
+    FinishResult finish(SequenceHandle sequence) noexcept {
+        FinishResult out;
+        if (!valid(sequence) || lane.pending_open || lane.lifecycle != Lifecycle::Finishable) {
+            return out;
+        }
+        out.timings = lane.timings;
+        release();
+        out.status = runtime::ConsumeStatus::Consumed;
+        return out;
+    }
+
+    AbortResult abort(SequenceHandle sequence) noexcept {
+        AbortResult out;
+        if (!valid(sequence) || lane.pending_open) { return out; }
+        out.timings = lane.timings;
+        try {
+            device.synchronize();
+        } catch (...) { return out; }
+        release();
+        out.status = runtime::ConsumeStatus::Consumed;
+        return out;
+    }
+
+    void fail_all_cleanup() noexcept {
+        try {
+            device.synchronize();
+        } catch (...) {}
+        release();
+    }
+
+    MemorySummary memory_summary() const {
+        MemorySummary out;
+        const auto& stats = parameters.model.storage_stats();
+        out.device        = device.device().index();
+        out.max_context   = capacity;
+        out.prefill_chunk = chunk;
+        out.kv_capacity   = kv_capacity;
+        out.weights       = ArenaMemorySummary{stats.device_capacity_bytes,
+                                               stats.device_capacity_bytes,
+                                               stats.device_capacity_bytes};
+        out.sequence      = ArenaMemorySummary{session_bytes, session_bytes, session_bytes};
+        const std::size_t scratch = executor_bytes + layout.total_bytes;
+        out.workspace             = ArenaMemorySummary{scratch, scratch, scratch};
+        out.kv_payload_bytes      = session_bytes;
+        return out;
+    }
+};
+
+} // namespace detail
+
+RequestBasePlan::RequestBasePlan(std::shared_ptr<detail::RequestBasePlanImpl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+RequestBasePlan::RequestBasePlan(RequestBasePlan&&) noexcept            = default;
+RequestBasePlan& RequestBasePlan::operator=(RequestBasePlan&&) noexcept = default;
+RequestBasePlan::~RequestBasePlan()                                     = default;
+
+const runtime::RequestPlanSummary& RequestBasePlan::summary() const noexcept {
+    static const runtime::RequestPlanSummary empty;
+    return impl_ != nullptr ? impl_->summary : empty;
+}
+
+Program::Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept : impl_(std::move(impl)) {}
+
+Program::~Program() noexcept = default;
+
+RequestBasePlan Program::plan_request(PreparedPrompt&& prompt,
+                                      const runtime::ResolvedExecutionOptions& options) {
+    return impl_->plan_request(std::move(prompt), options);
+}
+
+std::optional<SequenceHandle> Program::bind(const RequestBasePlan& base, runtime::LaneId lane) {
+    return impl_->bind(base, lane);
+}
+
+ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {
+    return impl_->reserve_units(units);
+}
+
+PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* timing,
+                                         runtime::TokenMaskProvider* masks) {
+    return impl_->advance_prefill(sequence, timing, masks);
+}
+
+PendingBatch Program::decode(std::span<const SequenceHandle> sequences,
+                             std::span<const runtime::RoundBudget> budgets,
+                             runtime::ExecutionTiming* timing, runtime::TokenMaskProvider* masks) {
+    return impl_->decode(sequences, budgets, timing, masks);
+}
+
+runtime::ExecutionTiming Program::append_forced_tokens(
+    std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t,
+    std::span<const std::optional<std::uint32_t>>, runtime::ExecutionTiming*) {
+    throw std::logic_error("Inkling-2 does not support thinking control");
+}
+
+CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::CommitDecision> d,
+                             runtime::CommitObservation observation,
+                             runtime::ExecutionTiming* failed) {
+    return impl_->commit(std::move(pending), d, observation, failed);
+}
+
+DiscardResult Program::abort_pending(PendingBatch&& pending) noexcept {
+    return impl_->abort_pending(std::move(pending));
+}
+
+FinishResult Program::finish(SequenceHandle sequence) noexcept { return impl_->finish(sequence); }
+
+AbortResult Program::abort(SequenceHandle sequence) noexcept { return impl_->abort(sequence); }
+
+void Program::fail_all_cleanup() noexcept { impl_->fail_all_cleanup(); }
+
+PhysicalUsageSnapshot Program::physical_usage() const noexcept {
+    PhysicalUsageSnapshot out;
+    out.capacity.state_slots = 1;
+    out.occupied.state_slots = impl_->lane.lifecycle != detail::Lifecycle::Empty ? 1U : 0U;
+    return out;
+}
+
+MemorySummary Program::memory_summary() const { return impl_->memory_summary(); }
+
+void Program::reset_memory_peaks() noexcept {}
+
+std::unique_ptr<Program> create_program(const execution::Parameters& parameters, SequencePlan&& plan,
+                                        DeviceContext& device, const StartupObserver&) {
+    if (plan.impl_ == nullptr) { throw std::invalid_argument("sequence plan is empty"); }
+    if (plan.impl_->profile != parameters.profile) {
+        throw std::invalid_argument("sequence plan belongs to another model instance");
+    }
+    const auto before = device_memory_snapshot(device.device());
+    auto impl         = std::make_unique<detail::ProgramImpl>(parameters, *plan.impl_, device);
+    device.synchronize();
+    const auto after = device_memory_snapshot(device.device());
+    const std::int64_t growth = device_memory_growth(before, after);
+    const auto grown        = static_cast<std::size_t>(std::max<std::int64_t>(0, growth));
+    const auto accounted    = impl->session_bytes + impl->layout.total_bytes;
+    impl->executor_bytes    = grown > accounted ? grown - accounted : 0;
+    plan.impl_.reset();
+    return std::unique_ptr<Program>(new Program(std::move(impl)));
+}
+
+} // namespace ninfer::models::inkling2
