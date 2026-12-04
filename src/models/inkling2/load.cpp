@@ -25,6 +25,7 @@ struct LoadPlan::Impl {
     const artifact::Reader* reader = nullptr;
     artifact::PreparedResources prepared_resources;
     qwen::FrontendResources resources;
+    InstanceInfo info;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -51,6 +52,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     out->weights.text       = loading::bind_text(bindings, out->config);
     out->pending            = std::move(bindings.weights);
     out->resources          = loading::bind_resources(binder, out->config);
+    out->info.name          = reader.directory().metadata.value(
+        "name", std::string(architecture_name(out->config.architecture)));
     out->prepared_resources = std::move(binder).finish();
     return LoadPlan(std::move(out));
 }
@@ -98,6 +101,7 @@ std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&& plan, DeviceContext&
                                          device.transfer_view(), observer);
     auto bound   = resolve_weights(std::move(data->pending), backing, plan.devices_);
     return std::unique_ptr<Model>(new Model(std::move(data->config), data->options,
+                                            std::move(data->info),
                                             std::move(data->weights), std::move(bound),
                                             std::move(data->resources), std::move(backing)));
 }

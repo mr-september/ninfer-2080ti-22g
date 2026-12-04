@@ -9,6 +9,7 @@
 
 #include <memory>
 #include <span>
+#include <string>
 
 namespace ninfer {
 class DeviceContext;
@@ -18,6 +19,10 @@ struct StartupObserver;
 namespace ninfer::models::inkling2 {
 
 class ResolvedLoadPlan;
+
+struct InstanceInfo {
+    std::string name;
+};
 
 // Frozen weights plus the materialized backing they borrow from.
 class Model {
@@ -31,6 +36,8 @@ public:
     [[nodiscard]] const Config& config() const noexcept { return config_; }
 
     [[nodiscard]] const LoadOptions& options() const noexcept { return options_; }
+
+    [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
 
     [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
 
@@ -48,13 +55,15 @@ public:
 private:
     friend std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                     const StartupObserver*);
-    Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
-          qwen::FrontendResources resources, artifact::MaterializedArtifact backing);
+    Model(Config config, LoadOptions options, InstanceInfo info, ModelWeights weights,
+          std::vector<BoundWeight> bound, qwen::FrontendResources resources,
+          artifact::MaterializedArtifact backing);
 
     // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
     artifact::MaterializedArtifact backing_;
     Config config_;
     LoadOptions options_;
+    InstanceInfo info_;
     ModelWeights weights_;
     std::vector<BoundWeight> bound_;
     qwen::FrontendResources resources_;
