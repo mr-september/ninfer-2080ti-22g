@@ -1,4 +1,4 @@
-// inkling2_dspark: checks and timing of the DSpark drafter (Executor::draft) on an artifact that
+// inkling2_dspark: checks and timing of the DSpark drafter and verifier (Executor::draft, verify) on an artifact that
 // carries the `dspark` component.
 //
 // Usage: inkling2_dspark <artifact> [--context N] <mode>
@@ -13,6 +13,20 @@
 //                                that follow (what a verification accepts).
 //   --bench IDS [--tokens N]     draft() timings per width at a context of N tokens of IDS, and the
 //                                decode step with and without the drafter's injection.
+//   --verify-check IDS [--tokens N] [--prefix P] [--seed S] [--width W] [--poison]
+//                                Executor::verify and commit against decode steps over the first N
+//                                tokens of IDS (after a P-token prefill): random rounds of 1 to 8 rows
+//                                with random partial acceptance, every row's logits and greedy token
+//                                compared bit for bit with the decode step at its position, and, after
+//                                each commit, the drafter's drafts (ids and probabilities) with those of
+//                                the decode-only session at the same length.
+//   --verify-bench IDS [--tokens N]
+//                                verify() timings for 1 to 8 rows at a context of N tokens of IDS, and
+//                                decode steps, with and without the drafter's injection (--no-dspark).
+//                                --poison also verifies random tokens at the new length after each commit,
+//                                without committing: position-indexed writes past the length that the
+//                                following rounds must make irrelevant.
+// --rows N sets the executor's max_rows (default kPrefillChunk).
 // --decode-prompt runs the oracle's prompt through decode steps rather than a prefill.
 // --no-dspark loads the artifact without the drafter (the decode timing of --bench only).
 #include "artifact/reader.h"
@@ -96,9 +110,9 @@ int main(int argc, char** argv) {
         }
         const std::filesystem::path artifact = argv[1];
         std::uint32_t context = 4096, rounds_limit = 16, width = 3, tokens_limit = 300,
-                      prompt_round = 0;
-        std::string oracle, acceptance, bench;
-        bool dspark = true, decode_prompt = false;
+                      prompt_round = 0, rows = exec::kPrefillChunk, prefix = 0, seed = 1;
+        std::string oracle, acceptance, bench, verify_check, verify_bench;
+        bool dspark = true, decode_prompt = false, poison = false;
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
             const auto value         = [&] {
@@ -109,11 +123,17 @@ int main(int argc, char** argv) {
             else if (option == "--oracle") { oracle = value(); }
             else if (option == "--acceptance") { acceptance = value(); }
             else if (option == "--bench") { bench = value(); }
+            else if (option == "--verify-check") { verify_check = value(); }
+            else if (option == "--verify-bench") { verify_bench = value(); }
+            else if (option == "--rows") { rows = std::stoul(value()); }
+            else if (option == "--prefix") { prefix = std::stoul(value()); }
+            else if (option == "--seed") { seed = std::stoul(value()); }
             else if (option == "--rounds") { rounds_limit = std::stoul(value()); }
             else if (option == "--width") { width = std::stoul(value()); }
             else if (option == "--tokens") { tokens_limit = std::stoul(value()); }
             else if (option == "--prompt-round") { prompt_round = std::stoul(value()); }
             else if (option == "--no-dspark") { dspark = false; }
+            else if (option == "--poison") { poison = true; }
             else if (option == "--decode-prompt") { decode_prompt = true; }
             else { throw std::invalid_argument("unknown option: " + option); }
         }
@@ -128,7 +148,7 @@ int main(int argc, char** argv) {
         const auto model = models::inkling2::materialize_model(
             models::inkling2::resolve_load(std::move(plan), device.device()), device);
         exec::Executor executor(config, model->weight_data(), device, device.stream(), context,
-                                true, exec::kPrefillChunk);
+                                true, rows);
         const std::size_t vocab = config.unpadded_vocab_size;
         std::vector<__nv_bfloat16> logits(vocab);
         const auto greedy = [&] {
@@ -290,7 +310,174 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        throw std::invalid_argument("choose --oracle, --acceptance or --bench");
+        const auto read_ids = [](const std::string& path) {
+            std::ifstream in(path);
+            if (!in) { throw std::runtime_error("cannot open " + path); }
+            std::vector<std::uint32_t> ids;
+            for (long long t; in >> t;) { ids.push_back(std::uint32_t(t)); }
+            return ids;
+        };
+        // FNV-1a over the bf16 logits of one row, and its first maximum.
+        const auto row_hash = [&](const void* device_logits, std::int32_t& best) {
+            cudaStreamSynchronize(device.stream());
+            cudaMemcpy(logits.data(), device_logits, vocab * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
+            std::uint64_t hash = 1469598103934665603ull;
+            const auto* bytes  = reinterpret_cast<const unsigned char*>(logits.data());
+            for (std::size_t b = 0; b < vocab * sizeof(__nv_bfloat16); ++b) {
+                hash = (hash ^ bytes[b]) * 1099511628211ull;
+            }
+            best = 0;
+            for (std::size_t v = 1; v < vocab; ++v) {
+                if (float(logits[v]) > float(logits[std::size_t(best)])) { best = std::int32_t(v); }
+            }
+            return hash;
+        };
+
+        if (!verify_check.empty()) {
+            const std::vector<std::uint32_t> ids = read_ids(verify_check);
+            const std::size_t n = tokens_limit;
+            if (n + exec::kVerifyRows > ids.size() || n + exec::kVerifyRows > context || prefix >= n) {
+                throw std::invalid_argument("--tokens (and --prefix) must fit the ids stream and --context");
+            }
+            const bool drafts_on = executor.draft_width() != 0;
+            if (drafts_on && width > executor.draft_width()) {
+                throw std::invalid_argument("--width exceeds the drafter's block");
+            }
+            struct Reference {
+                std::uint64_t hash = 0;
+                std::int32_t best  = 0;
+                std::vector<std::int32_t> drafts;
+                std::vector<float> confidence;
+            };
+            std::vector<Reference> ref(n + 1);
+            const auto draft_at = [&](exec::Session& session, std::size_t at, Reference& out) {
+                out.drafts.assign(width, 0);
+                out.confidence.assign(width, 0.0f);
+                executor.draft(session, std::int32_t(ids[at]), out.drafts, out.confidence);
+            };
+            {   // the reference: one decode step per position, the drafts at every length
+                auto session = executor.make_session();
+                if (prefix != 0) {
+                    executor.prefill(*session, std::span<const std::uint32_t>(ids.data(), prefix), 0);
+                    if (drafts_on) { draft_at(*session, prefix, ref[prefix]); }
+                }
+                for (std::size_t at = prefix; at < n; ++at) {
+                    executor.decode_step(*session, ids[at], std::int64_t(at));
+                    ref[at].hash = row_hash(executor.logits(), ref[at].best);
+                    if (drafts_on && at + 1 < n) { draft_at(*session, at + 1, ref[at + 1]); }
+                }
+            }
+            // the rounds: verify(k rows) and commit(a of them), or a decode step
+            std::uint64_t state = 0x9E3779B97F4A7C15ull * (seed + 1);
+            const auto next = [&](std::uint32_t bound) {
+                state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                return std::uint32_t(state % bound);
+            };
+            auto session = executor.make_session();
+            if (prefix != 0) {
+                executor.prefill(*session, std::span<const std::uint32_t>(ids.data(), prefix), 0);
+            }
+            std::size_t at = prefix, rounds = 0, rows_checked = 0, row_mismatch = 0, greedy_mismatch = 0,
+                        draft_checked = 0, draft_mismatch = 0, steps = 0;
+            std::vector<std::size_t> by_rows(exec::kVerifyRows + 1), by_accept(exec::kVerifyRows + 1);
+            while (at < n) {
+                const std::uint32_t k = std::min<std::uint32_t>(1 + next(std::min(rows, exec::kVerifyRows)),
+                                                                std::uint32_t(n - at));
+                if (next(5) == 0) {  // a plain step between rounds: decode after a commit
+                    executor.decode_step(*session, ids[at], std::int64_t(at));
+                    std::int32_t best = 0;
+                    const std::uint64_t hash = row_hash(executor.logits(), best);
+                    ++rows_checked;
+                    ++steps;
+                    if (hash != ref[at].hash) { ++row_mismatch; }
+                    ++at;
+                } else {
+                    std::vector<std::int32_t> greedy_ids(k);
+                    executor.verify(*session, std::span<const std::uint32_t>(ids.data() + at, k),
+                                    std::int64_t(at), greedy_ids);
+                    for (std::uint32_t i = 0; i < k; ++i) {
+                        std::int32_t best = 0;
+                        const std::uint64_t hash = row_hash(executor.logits(i), best);
+                        ++rows_checked;
+                        if (hash != ref[at + i].hash) { ++row_mismatch; }
+                        if (greedy_ids[i] != ref[at + i].best || best != ref[at + i].best) { ++greedy_mismatch; }
+                    }
+                    const std::uint32_t accepted = 1 + next(k);
+                    executor.commit(*session, accepted);
+                    ++by_rows[k];
+                    ++by_accept[accepted];
+                    at += accepted;
+                }
+                if (poison && at + exec::kVerifyRows <= n && next(2) == 0) {
+                    std::vector<std::uint32_t> junk(1 + next(exec::kVerifyRows));
+                    for (auto& token : junk) { token = next(std::uint32_t(vocab)); }
+                    std::vector<std::int32_t> junk_greedy(junk.size());
+                    executor.verify(*session, junk, std::int64_t(at), junk_greedy);
+                }
+                ++rounds;
+                if (drafts_on && at < n) {
+                    Reference now;
+                    draft_at(*session, at, now);
+                    ++draft_checked;
+                    if (now.drafts != ref[at].drafts ||
+                        std::memcmp(now.confidence.data(), ref[at].confidence.data(),
+                                    width * sizeof(float)) != 0) {
+                        ++draft_mismatch;
+                    }
+                }
+            }
+            std::printf("rows %u prefix %zu tokens %zu seed %u | %zu rounds (%zu decode steps) | %zu rows "
+                        "checked: logits mismatches %zu, greedy mismatches %zu | drafts checked %zu: "
+                        "mismatches %zu\n  verified rows by width:",
+                        rows, std::size_t(prefix), n, seed, rounds, steps, rows_checked, row_mismatch,
+                        greedy_mismatch, draft_checked, draft_mismatch);
+            for (std::uint32_t k = 1; k <= exec::kVerifyRows; ++k) { std::printf(" %zu", by_rows[k]); }
+            std::printf("\n  accepted rows:        ");
+            for (std::uint32_t k = 1; k <= exec::kVerifyRows; ++k) { std::printf(" %zu", by_accept[k]); }
+            std::printf("\n");
+            return row_mismatch + greedy_mismatch + draft_mismatch == 0 ? 0 : 1;
+        }
+
+        if (!verify_bench.empty()) {
+            const std::vector<std::uint32_t> ids = read_ids(verify_bench);
+            const std::size_t n = std::min<std::size_t>(tokens_limit, ids.size());
+            auto session        = executor.make_session();
+            executor.prefill(*session, std::span<const std::uint32_t>(ids.data(), n), 0);
+            cudaStreamSynchronize(device.stream());
+            constexpr int kRepeat = 100;
+            for (std::uint32_t k = 1; k <= exec::kVerifyRows; ++k) {
+                std::vector<std::int32_t> greedy_ids(k);
+                const std::span<const std::uint32_t> rows_in(ids.data() + n, k);
+                for (int i = 0; i < 3; ++i) { executor.verify(*session, rows_in, std::int64_t(n), greedy_ids); }
+                const auto start = std::chrono::steady_clock::now();
+                for (int i = 0; i < kRepeat; ++i) {
+                    executor.verify(*session, rows_in, std::int64_t(n), greedy_ids);
+                }
+                std::printf("verify %u rows (drafter %s): %.3f ms per call, synchronized\n", k,
+                            dspark ? "on" : "off", seconds(start) * 1000.0 / kRepeat);
+            }
+            // Decode steps from the same length: pipelined (synchronized once at the end), and one
+            // synchronization per step as a verification call has.
+            for (int i = 0; i < 3; ++i) {
+                executor.decode_step(*session, ids[n + i], session->length());
+            }
+            cudaStreamSynchronize(device.stream());
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < kRepeat; ++i) {
+                executor.decode_step(*session, ids[n + 3 + i], session->length());
+            }
+            cudaStreamSynchronize(device.stream());
+            std::printf("decode step (drafter %s): %.3f ms pipelined", dspark ? "on" : "off",
+                        seconds(start) * 1000.0 / kRepeat);
+            start = std::chrono::steady_clock::now();
+            for (int i = 0; i < kRepeat; ++i) {
+                executor.decode_step(*session, ids[n + 103 + i], session->length());
+                cudaStreamSynchronize(device.stream());
+            }
+            std::printf(", %.3f ms synchronized per step\n", seconds(start) * 1000.0 / kRepeat);
+            return 0;
+        }
+        throw std::invalid_argument("choose --oracle, --acceptance, --bench, --verify-check or --verify-bench");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "inkling2_dspark: %s\n", e.what());
         return 1;
