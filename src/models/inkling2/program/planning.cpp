@@ -26,7 +26,9 @@ SamplingLayout sampling_layout(std::uint32_t token_domain) {
     out.workspace_bytes  = ops::sampling_workspace_capacity_bytes(
         static_cast<std::int32_t>(token_domain), 1, 1);
     out.counts_offset = out.workspace_offset + round_up(out.workspace_bytes, kAlign);
-    out.total_bytes   = out.counts_offset + round_up(std::size_t(token_domain) * 4, kAlign);
+    out.mask_offset   = out.counts_offset + round_up(std::size_t(token_domain) * 4, kAlign);
+    out.forced_offset = out.mask_offset + round_up(std::size_t(mask_words(token_domain)) * 4, kAlign);
+    out.total_bytes   = out.forced_offset + round_up(kMaxForcedTokens * 4, kAlign);
     return out;
 }
 

@@ -256,7 +256,8 @@ public:
                                       std::span<const runtime::RoundBudget> budgets,
                                       runtime::ExecutionTiming* failed_timing = nullptr,
                                       runtime::TokenMaskProvider* masks       = nullptr);
-    // Thinking control is not supported by the family's OutputSession; always throws.
+    // Thinking control: the newest token and all but the last of the forced tokens go through the
+    // model in one call, and the last forced token becomes the newest. Nothing is sampled.
     [[nodiscard]] runtime::ExecutionTiming
     append_forced_tokens(std::span<const SequenceHandle> sequences,
                          std::span<const TokenId> row_major_tokens, std::uint32_t row_stride,

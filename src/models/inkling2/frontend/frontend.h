@@ -64,8 +64,9 @@ public:
 };
 
 // Mirrors qwen::Frontend, the surface the Engine core calls, for Inkling-2-Mini: text input
-// only, the model's own chat template, no output constraints, no thinking budget, no tool-choice
-// constraints. Context-cache hints in a PromptInput are ignored.
+// only, the model's own chat template, no output constraints, no tool-choice constraints.
+// A thinking budget is enforced by the OutputSession. Context-cache hints in a PromptInput are
+// ignored.
 class Frontend {
 public:
     Frontend(const Frontend&);

@@ -57,6 +57,7 @@ struct ProgramImpl {
     DeviceBuffer sampling_backing;
     MemoryArena sampling_workspace;
     PinnedHostBuffer host_backing;
+    PinnedHostBuffer mask_host; // the packed vocabulary mask of a masked round, before upload
     std::size_t executor_bytes = 0; // device growth of the executor, measured at construction
     std::size_t session_bytes  = 0;
 
@@ -85,7 +86,8 @@ struct ProgramImpl {
           sampling_workspace(MemorySpan{static_cast<char*>(sampling_backing.data()) +
                                             layout.workspace_offset,
                                         layout.workspace_bytes, device_context.device()}),
-          host_backing(sizeof(HostOperands)) {
+          host_backing(sizeof(HostOperands)),
+          mask_host(std::size_t(mask_words(source.model.resources().public_token_count)) * 4) {
         if (logit_rows < token_domain) {
             throw std::invalid_argument("the head scores fewer rows than the token domain");
         }
@@ -146,6 +148,31 @@ struct ProgramImpl {
                     sampling_workspace, view);
         CUDA_CHECK(cudaMemcpyAsync(&operands.token, at<void>(layout.token_offset),
                                    sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+    }
+
+    // Puts the sampler under the round's vocabulary mask, or lifts a mask a previous round set. The
+    // mask belongs to the output session (the shared TokenMaskProvider path); the device config is
+    // rewritten only when it must change.
+    void bind_mask(runtime::TokenMaskProvider* masks) {
+        HostOperands& operands = host();
+        const bool masked      = masks != nullptr && masks->constrained(0);
+        if (!masked && operands.config.mask.words == nullptr) { return; }
+        const cudaStream_t stream = device.stream();
+        if (masked) {
+            const std::uint32_t words = mask_words(token_domain);
+            const std::span<std::uint32_t> staged(static_cast<std::uint32_t*>(mask_host.data()),
+                                                  words);
+            (void)masks->fill(0, {}, staged);
+            CUDA_CHECK(cudaMemcpyAsync(at<void>(layout.mask_offset), staged.data(),
+                                       staged.size_bytes(), cudaMemcpyHostToDevice, stream));
+            masks->uploaded(0, staged.size_bytes());
+            operands.config.mask = ops::SamplingMask{at<const std::uint32_t>(layout.mask_offset),
+                                                     static_cast<std::int32_t>(words)};
+        } else {
+            operands.config.mask = {};
+        }
+        CUDA_CHECK(cudaMemcpyAsync(at<void>(layout.config_offset), &operands.config,
+                                   sizeof(operands.config), cudaMemcpyHostToDevice, stream));
     }
 
     void install_sampling(const ops::SamplingConfig& requested) {
@@ -239,9 +266,15 @@ struct ProgramImpl {
                     throw std::logic_error("decode unit exceeds the sequence context");
                 }
                 break;
-            case ExecutionUnitKind::Replay:
             case ExecutionUnitKind::Control:
-                throw std::logic_error("Inkling-2 has no replay or thinking control unit");
+                if (lane.lifecycle != Lifecycle::Active || lane.pending_open || unit.tokens == 0 ||
+                    unit.tokens > kMaxForcedTokens ||
+                    static_cast<std::uint64_t>(session->length()) + unit.tokens > capacity) {
+                    throw std::logic_error("control unit exceeds the sequence context");
+                }
+                break;
+            case ExecutionUnitKind::Replay:
+                throw std::logic_error("Inkling-2 has no replay unit");
             }
         }
         return {.reserved = true, .shortage = {}};
@@ -269,9 +302,6 @@ struct ProgramImpl {
         if (lane.lifecycle != Lifecycle::Prefill) {
             throw std::logic_error("prefill for a sequence that is not prefilling");
         }
-        if (masks != nullptr && masks->constrained(0)) {
-            throw std::logic_error("Inkling-2 does not support constrained decoding");
-        }
         const auto& prompt        = lane.base->prompt;
         const std::uint32_t total = static_cast<std::uint32_t>(prompt.size());
         const std::uint32_t rows  = std::min(chunk, total - lane.cursor);
@@ -284,6 +314,7 @@ struct ProgramImpl {
                          static_cast<std::int64_t>(lane.cursor),
                          last ? execution::kLastRow : std::size_t(rows));
         if (last) {
+            bind_mask(masks);
             sample_next(static_cast<std::int32_t>(total), ops::kSamplePurposePrefill);
         }
         timing.begin_wait();
@@ -315,9 +346,6 @@ struct ProgramImpl {
         if (lane.lifecycle != Lifecycle::Active || lane.pending_open) {
             throw std::logic_error("decode for a sequence that is not active");
         }
-        if (masks != nullptr && masks->constrained(0)) {
-            throw std::logic_error("Inkling-2 does not support constrained decoding");
-        }
         const std::int64_t position = session->length();
         if (position >= static_cast<std::int64_t>(capacity)) {
             throw std::logic_error("decode position exceeds the sequence context");
@@ -326,12 +354,68 @@ struct ProgramImpl {
         runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed);
         session_dirty = true;
         executor.decode_step(*session, static_cast<std::uint32_t>(lane.last_token), position);
+        bind_mask(masks);
         sample_next(static_cast<std::int32_t>(position + 1), ops::kSamplePurposeDecode);
         timing.begin_wait();
         device.synchronize();
         timing.end_wait();
         lane.timings.decode_seconds += seconds_since(started);
         return make_pending(host().token, timing.finish());
+    }
+
+    // Runs the sequence's newest token and all but the last of the forced tokens through the model
+    // in one multi-row call, and makes the last forced token the newest, as `row_stride` rounds of
+    // decode would. Nothing is sampled. The Engine has already committed the tokens to the output.
+    runtime::ExecutionTiming
+    append_forced_tokens(std::span<const SequenceHandle> sequences,
+                         std::span<const TokenId> forced, std::uint32_t row_stride,
+                         std::span<const std::optional<std::uint32_t>> prefix_execution_splits,
+                         runtime::ExecutionTiming* failed) {
+        runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed);
+        if (sequences.size() != 1 || row_stride == 0 || row_stride > kMaxForcedTokens ||
+            forced.size() != row_stride || prefix_execution_splits.size() != 1 ||
+            prefix_execution_splits[0]) {
+            throw std::invalid_argument("forced-token membership is invalid");
+        }
+        if (!valid(sequences[0]) || lane.lifecycle != Lifecycle::Active || lane.pending_open) {
+            throw std::logic_error("forced tokens for a sequence that is not active");
+        }
+        const std::int64_t position = session->length();
+        if (position + row_stride > capacity) {
+            throw std::logic_error("forced tokens exceed the sequence context");
+        }
+        std::vector<std::uint32_t> fed;
+        fed.reserve(row_stride);
+        fed.push_back(static_cast<std::uint32_t>(lane.last_token));
+        for (std::uint32_t i = 0; i + 1 < row_stride; ++i) {
+            fed.push_back(static_cast<std::uint32_t>(forced[i]));
+        }
+        for (const TokenId token : forced) {
+            if (token < 0 || static_cast<std::uint32_t>(token) >= token_domain) {
+                throw std::invalid_argument("forced token is outside the token domain");
+            }
+        }
+        const auto started = Clock::now();
+        session_dirty      = true;
+        const cudaStream_t stream = device.stream();
+        if (host().config.token_counts != nullptr) {
+            // The penalties count every generated token, forced ones included.
+            CUDA_CHECK(cudaMemcpyAsync(at<void>(layout.forced_offset), forced.data(),
+                                       forced.size_bytes(), cudaMemcpyHostToDevice, stream));
+            const Device dev = device.device();
+            const Tensor ids(at<void>(layout.forced_offset), dev, DType::I32,
+                             {static_cast<std::int32_t>(row_stride)});
+            Tensor counts(at<void>(layout.counts_offset), dev, DType::I32,
+                          {static_cast<std::int32_t>(token_domain)});
+            ops::increment_token_counts(ids, counts, view);
+        }
+        executor.prefill(*session, fed, position, fed.size());
+        timing.begin_wait();
+        device.synchronize();
+        timing.end_wait();
+        lane.last_token = forced.back();
+        lane.timings.decode_seconds += seconds_since(started);
+        return timing.finish();
     }
 
     CommitResult commit(PendingBatch&& pending, std::span<const runtime::CommitDecision> decisions,
@@ -479,9 +563,11 @@ PendingBatch Program::decode(std::span<const SequenceHandle> sequences,
 }
 
 runtime::ExecutionTiming Program::append_forced_tokens(
-    std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t,
-    std::span<const std::optional<std::uint32_t>>, runtime::ExecutionTiming*) {
-    throw std::logic_error("Inkling-2 does not support thinking control");
+    std::span<const SequenceHandle> sequences, std::span<const TokenId> row_major_tokens,
+    std::uint32_t row_stride, std::span<const std::optional<std::uint32_t>> prefix_execution_splits,
+    runtime::ExecutionTiming* failed_timing) {
+    return impl_->append_forced_tokens(sequences, row_major_tokens, row_stride,
+                                       prefix_execution_splits, failed_timing);
 }
 
 CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::CommitDecision> d,

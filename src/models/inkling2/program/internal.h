@@ -35,8 +35,8 @@ struct RequestBasePlanImpl {
     ops::SamplingConfig sampling;
 };
 
-// The device sampler's operands: parameters, position, token, the Op's workspace and the
-// penalty occurrence counts.
+// The device sampler's operands: parameters, position, token, the Op's workspace, the penalty
+// occurrence counts, the vocabulary mask and the forced span.
 struct SamplingLayout {
     std::size_t config_offset    = 0;
     std::size_t position_offset  = 0;
@@ -44,8 +44,18 @@ struct SamplingLayout {
     std::size_t workspace_offset = 0;
     std::size_t workspace_bytes  = 0;
     std::size_t counts_offset    = 0;
+    std::size_t mask_offset      = 0; // packed vocabulary mask of a masked round
+    std::size_t forced_offset    = 0; // the ids of a forced span, for the penalty counts
     std::size_t total_bytes      = 0;
 };
+
+// Words of a packed mask over the token domain.
+[[nodiscard]] constexpr std::uint32_t mask_words(std::uint32_t token_domain) noexcept {
+    return (token_domain + 31U) / 32U;
+}
+
+// The most tokens one forced span carries.
+inline constexpr std::size_t kMaxForcedTokens = 256;
 
 [[nodiscard]] SamplingLayout sampling_layout(std::uint32_t token_domain);
 

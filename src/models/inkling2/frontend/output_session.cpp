@@ -137,6 +137,17 @@ struct CallState {
     std::size_t literal_begin = 0;
 };
 
+// The thinking budget and what has been spent against it.
+struct ThinkingState {
+    std::optional<std::uint32_t> budget;
+    // Inside a thinking message, whether or not its text is published (raw output keeps no phase).
+    bool open                     = false;
+    std::uint32_t model_tokens    = 0; // the model's own tokens inside thinking messages
+    std::uint32_t injected_tokens = 0;
+    bool control_pending          = false;
+    bool applied                  = false;
+};
+
 struct State {
     Phase phase = Phase::Between;
     std::string utf8_pending;
@@ -146,6 +157,7 @@ struct State {
     std::uint32_t next_call_index = 0;
     std::uint64_t decoded_bytes   = 0;
     std::uint32_t reasoning_tokens = 0;
+    ThinkingState thinking;
     bool terminal                  = false;
     std::optional<std::uint32_t> matched_stop_order;
     std::vector<GeneratedToolCall> calls;
@@ -596,6 +608,16 @@ void process_token(State& state, const Context& ctx, PublishedOutput& events, To
     feed_bytes(state, ctx, events, decoded.bytes, committed_tokens, best_match);
 }
 
+// Whether a thinking message is open after `token`.
+void track_thinking(State& state, const frontend::MessageMarkers& m, TokenId token) {
+    if (token == m.thinking) {
+        state.thinking.open = true;
+    } else if (token == m.header || token == m.end || token == m.text || token == m.tool_error ||
+               token == m.tool_text || token == m.call) {
+        state.thinking.open = false;
+    }
+}
+
 void terminalize(State& state, const Context& ctx, PublishedOutput& events,
                  std::uint32_t committed_tokens) {
     flush_utf8(state, ctx, events, committed_tokens);
@@ -642,12 +664,22 @@ class OutputSession::Impl {
 public:
     Impl(std::shared_ptr<const qfi::Tokenizer> tokenizer_,
          std::shared_ptr<const frontend::MessageMarkers> markers_, StopPolicy policy_,
-         OutputOptions output, std::shared_ptr<const frontend::DeclaredTools> tools_)
+         OutputOptions output, std::shared_ptr<const frontend::DeclaredTools> tools_,
+         ThinkingControlOptions thinking,
+         std::shared_ptr<const std::vector<TokenId>> control_tokens)
         : tokenizer(std::move(tokenizer_)), markers(std::move(markers_)),
           policy(std::move(policy_)), tools(std::move(tools_)),
+          thinking_control_tokens(std::move(control_tokens)),
           preserve_special(output.raw || output.preserve_special_tokens),
           name_limit(output.tool_name_max_length) {
-        state.phase = output.raw ? Phase::Raw : Phase::Between;
+        if (thinking.budget && *thinking.budget == 0) {
+            throw std::invalid_argument("thinking budget must be positive");
+        }
+        if (thinking.budget && (!thinking_control_tokens || thinking_control_tokens->empty())) {
+            throw std::logic_error("a thinking budget needs its closing tokens");
+        }
+        state.phase           = output.raw ? Phase::Raw : Phase::Between;
+        state.thinking.budget = thinking.budget;
     }
 
     [[nodiscard]] Context context() const {
@@ -658,6 +690,7 @@ public:
     std::shared_ptr<const frontend::MessageMarkers> markers;
     StopPolicy policy;
     std::shared_ptr<const frontend::DeclaredTools> tools;
+    std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     bool preserve_special = false;
     std::uint32_t name_limit = 0;
     State state;
@@ -674,11 +707,17 @@ OutputSession& OutputSession::operator=(OutputSession&&) noexcept = default;
 OutputSession::OutputSession(std::shared_ptr<const qfi::Tokenizer> tokenizer,
                              std::shared_ptr<const frontend::MessageMarkers> markers,
                              StopPolicy policy, OutputOptions output,
-                             std::shared_ptr<const frontend::DeclaredTools> tools)
+                             std::shared_ptr<const frontend::DeclaredTools> tools,
+                             ThinkingControlOptions thinking,
+                             std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(markers), std::move(policy),
-                                   output, std::move(tools))) {}
+                                   output, std::move(tools), thinking,
+                                   std::move(thinking_control_tokens))) {}
 
-bool OutputSession::constrained() const noexcept { return false; }
+// Once the thinking budget has been applied, one token is masked out of sampling.
+bool OutputSession::constrained() const noexcept {
+    return impl_ != nullptr && impl_->state.thinking.applied;
+}
 
 void OutputSession::observe_constraint(bool, double) noexcept {}
 
@@ -686,8 +725,19 @@ void OutputSession::constraint_uploaded(std::size_t) noexcept {}
 
 std::optional<ConstraintObservation> OutputSession::constraint_observation() const { return {}; }
 
-std::uint32_t OutputSession::grammar_masks(std::span<const TokenId>, std::span<std::uint32_t>) {
-    throw std::logic_error("mask requested for unconstrained output");
+// Every token but `<|content_thinking|>` may be sampled; bits past the vocabulary are never read.
+// No position is a dead end.
+std::uint32_t OutputSession::grammar_masks(std::span<const TokenId> drafts,
+                                           std::span<std::uint32_t> words) {
+    if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
+    if (!drafts.empty()) { throw std::logic_error("Inkling-2-Mini output has no draft positions"); }
+    const auto thinking = static_cast<std::size_t>(impl_->markers->thinking);
+    if (words.size() <= thinking / 32) {
+        throw std::invalid_argument("mask words do not cover the thinking marker");
+    }
+    std::fill(words.begin(), words.end(), 0xFFFFFFFFU);
+    words[thinking / 32] &= ~(1U << (thinking % 32));
+    return 0;
 }
 
 void OutputSession::discard_preview() {
@@ -701,6 +751,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
     if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
     if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
+    if (impl_->state.thinking.control_pending) {
+        throw std::logic_error("model output cannot advance while thinking control is pending");
+    }
     if (tokens.empty()) {
         throw std::invalid_argument("cannot preview an empty generated-token round");
     }
@@ -718,9 +771,13 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     state = impl_->state;
     events.clear();
 
-    const auto complete = [&](std::uint32_t count, FinishReason reason) {
+    const auto complete = [&](std::uint32_t count, FinishReason reason,
+                              runtime::ContinuationAction continuation =
+                                  runtime::ContinuationAction::Decode) {
+        if (reason != FinishReason::None) { state.thinking.control_pending = false; }
         impl_->preview_ready = true;
-        return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason};
+        return runtime::OutputDecision{
+            .accepted_tokens = count, .finish_reason = reason, .continuation = continuation};
     };
 
     for (std::size_t index = 0; index < tokens.size(); ++index) {
@@ -728,6 +785,12 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const TokenId token                 = tokens[index];
         const qfi::DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
         if (state.phase == Phase::Thinking) { ++state.reasoning_tokens; }
+        if (state.thinking.open) {
+            ++state.thinking.model_tokens;
+            if (state.thinking.budget && state.thinking.model_tokens > *state.thinking.budget) {
+                throw std::logic_error("model output exceeded the licensed thinking budget");
+            }
+        }
 
         const bool stop_token =
             std::find(impl_->policy.token_ids.begin(), impl_->policy.token_ids.end(), token) !=
@@ -747,6 +810,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             terminalize(state, ctx, events, count);
             return complete(count, FinishReason::StopToken);
         }
+        track_thinking(state, *impl_->markers, token);
     }
 
     const auto count = static_cast<std::uint32_t>(tokens.size());
@@ -754,22 +818,79 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         terminalize(state, ctx, events, count);
         return complete(count, limit_reason);
     }
+    if (!state.thinking.applied && state.thinking.open && state.thinking.budget &&
+        state.thinking.model_tokens >= *state.thinking.budget) {
+        state.thinking.control_pending = true;
+        return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
+    }
     return complete(count, FinishReason::None);
 }
 
 std::uint32_t
 OutputSession::model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept {
-    return total_budget_remaining;
+    if (impl_ == nullptr || !impl_->state.thinking.budget || !impl_->state.thinking.open ||
+        impl_->state.thinking.applied) {
+        return total_budget_remaining;
+    }
+    const ThinkingState& thinking = impl_->state.thinking;
+    if (thinking.control_pending || thinking.model_tokens >= *thinking.budget) { return 0; }
+    return std::min(total_budget_remaining, *thinking.budget - thinking.model_tokens);
 }
 
-std::span<const TokenId> OutputSession::pending_control_tokens() const noexcept { return {}; }
-
-runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId>, std::uint32_t) {
-    throw std::logic_error("Inkling-2-Mini output has no thinking control");
+std::span<const TokenId> OutputSession::pending_control_tokens() const noexcept {
+    if (impl_ == nullptr || !impl_->state.thinking.control_pending) { return {}; }
+    return *impl_->thinking_control_tokens;
 }
 
-void OutputSession::validate_generation_capacity(std::uint32_t) const {
+runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> tokens,
+                                                       std::uint32_t total_budget_remaining) {
     if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
+    if (impl_->state.terminal) { throw std::logic_error("output session is already terminal"); }
+    if (impl_->preview_ready) { throw std::logic_error("output session already has a preview"); }
+    const std::span<const TokenId> expected = pending_control_tokens();
+    if (expected.empty() || tokens.size() != expected.size() ||
+        !std::equal(tokens.begin(), tokens.end(), expected.begin())) {
+        throw std::invalid_argument("thinking control preview requires the exact pending span");
+    }
+    if (tokens.size() > total_budget_remaining) {
+        throw std::invalid_argument("thinking control span exceeds the remaining output budget");
+    }
+
+    const Context ctx = impl_->context();
+    State& state      = impl_->preview_state;
+    state             = impl_->state;
+    impl_->preview_output.clear();
+    for (const TokenId token : tokens) {
+        const qfi::DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
+        if (state.phase == Phase::Thinking) { ++state.reasoning_tokens; }
+        // The appended text is not matched against stop strings, as for Qwen.
+        process_token(state, ctx, impl_->preview_output, token, decoded,
+                      static_cast<std::uint32_t>(tokens.size()), nullptr);
+        track_thinking(state, *impl_->markers, token);
+    }
+    if (state.thinking.open || state.phase == Phase::Thinking) {
+        throw std::logic_error("canonical thinking control did not close the thinking message");
+    }
+    state.thinking.control_pending  = false;
+    state.thinking.applied          = true;
+    state.thinking.injected_tokens  = static_cast<std::uint32_t>(tokens.size());
+    impl_->preview_ready            = true;
+    return runtime::OutputDecision{.accepted_tokens = static_cast<std::uint32_t>(tokens.size())};
+}
+
+// The control span, then at least one more token for the model, must fit in what the output limit
+// leaves after the budget.
+void OutputSession::validate_generation_capacity(std::uint32_t effective_output_tokens) const {
+    if (impl_ == nullptr) { throw std::logic_error("output session is empty"); }
+    const auto& budget = impl_->state.thinking.budget;
+    if (!budget || effective_output_tokens <= *budget) { return; }
+    const std::uint64_t remaining = static_cast<std::uint64_t>(effective_output_tokens) - *budget;
+    const std::uint64_t required  = static_cast<std::uint64_t>(impl_->thinking_control_tokens->size()) + 1U;
+    if (remaining < required) {
+        throw std::invalid_argument(
+            "effective output capacity after the thinking budget must fit the complete control "
+            "suffix and one post-close model token");
+    }
 }
 
 runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
@@ -780,7 +901,8 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
         reason == FinishReason::StopToken) {
         throw std::invalid_argument("invalid between-round terminal decoder reason");
     }
-    impl_->preview_state = impl_->state;
+    impl_->preview_state                          = impl_->state;
+    impl_->preview_state.thinking.control_pending = false;
     impl_->preview_output.clear();
     terminalize(impl_->preview_state, impl_->context(), impl_->preview_output, 0);
     impl_->preview_ready = true;
@@ -814,7 +936,14 @@ std::uint32_t OutputSession::reasoning_tokens() const noexcept {
     return impl_ != nullptr ? impl_->state.reasoning_tokens : 0;
 }
 
-ThinkingBudgetStats OutputSession::thinking_stats() const noexcept { return {}; }
+ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
+    if (impl_ == nullptr) { return {}; }
+    const ThinkingState& thinking = impl_->state.thinking;
+    return ThinkingBudgetStats{.configured_budget     = thinking.budget,
+                               .model_thinking_tokens = thinking.model_tokens,
+                               .injected_tokens       = thinking.injected_tokens,
+                               .applied               = thinking.applied};
+}
 
 std::optional<std::string> OutputSession::matched_stop_string() const {
     if (impl_ == nullptr || !impl_->state.matched_stop_order) { return std::nullopt; }

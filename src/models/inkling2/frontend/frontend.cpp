@@ -1,6 +1,7 @@
 #include "models/inkling2/frontend/frontend.h"
 
 #include "models/common/qwen/frontend/media_cache.h"
+#include "models/common/qwen/frontend/thinking_guidance.h"
 #include "models/inkling2/frontend/chat_template.h"
 #include "text/unicode.h"
 
@@ -155,11 +156,29 @@ public:
             throw std::invalid_argument(
                 "generation_config.json does not stop at <|content_model_end_sampling|>");
         }
+        std::vector<TokenId> control = tokenizer->encode(qfi::kEarlyCloseGuidance);
+        if (control.empty() ||
+            tokenizer->decode(control, qfi::DecodeOptions{.skip_special_tokens = false}) !=
+                qfi::kEarlyCloseGuidance) {
+            throw std::invalid_argument(
+                "the Inkling-2-Mini tokenizer cannot encode the thinking budget guidance");
+        }
+        for (const TokenId token : control) {
+            if (std::find(defaults.token_ids.begin(), defaults.token_ids.end(), token) !=
+                defaults.token_ids.end()) {
+                throw std::invalid_argument(
+                    "the thinking budget guidance contains a default terminal token");
+            }
+        }
+        control.push_back(markers->end);
+        thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(control));
     }
 
     frontend::CompiledChatTemplate chat_template;
     std::shared_ptr<const qfi::Tokenizer> tokenizer;
     std::shared_ptr<const frontend::MessageMarkers> markers;
+    // The guidance text and `<|end_message|>`: what the Engine appends when a budget is spent.
+    std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
     std::uint32_t max_context = 0;
@@ -185,9 +204,12 @@ PreparedPrompt& PreparedPrompt::operator=(PreparedPrompt&&) noexcept = default;
 
 PromptSummary PreparedPrompt::summary() const {
     if (data_ == nullptr) { throw std::logic_error("prepared prompt is empty"); }
-    return PromptSummary{.starts_in_reasoning = false,
-                         .prompt_tokens       = checked_token_count(data_->token_ids.size()),
-                         .has_media           = false};
+    // The model opens its own thinking message, so the prompt does not start in one, and a
+    // thinking budget applies whatever the effort level.
+    return PromptSummary{.starts_in_reasoning     = false,
+                         .thinking_budget_applies = true,
+                         .prompt_tokens           = checked_token_count(data_->token_ids.size()),
+                         .has_media               = false};
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
@@ -306,13 +328,10 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         throw RequestError::unsupported_parameter(
             "parallel_tool_calls", "Inkling-2-Mini cannot limit a turn to one tool call");
     }
-    if (thinking.budget) {
-        throw std::invalid_argument("Inkling-2-Mini does not support a thinking budget");
-    }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
     return OutputSession(impl_->tokenizer, impl_->markers, std::move(policy), output,
-                         prompt.data_->tools);
+                         prompt.data_->tools, thinking, impl_->thinking_control_tokens);
 }
 
 } // namespace ninfer::models::inkling2

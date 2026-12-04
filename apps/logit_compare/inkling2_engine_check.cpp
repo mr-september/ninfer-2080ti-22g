@@ -13,6 +13,7 @@
 // too. Two processes, never two models in one: the weights take most of the card.
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "models/common/qwen/frontend/thinking_guidance.h"
 #include "models/inkling2/execution/executor.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/frontend/resources.h"
@@ -392,6 +393,66 @@ int run_scenarios(const Args& args) {
         k.execution.sampling.top_k = 1;
         const auto k1 = engine.generate(engine.prepare(chat_input("Write one sentence about the sea.")), k);
         out["top_k_1_equals_greedy"] = k1.generated_token_ids == plain.generated_token_ids;
+    }
+
+    // Thinking budgets: the model's thinking is closed with the guidance and `<|end_message|>` once
+    // the budget is spent, thinking cannot reopen, and the model answers.
+    {
+        const auto think = engine.tokenize_text("<|content_thinking|>").at(0);
+        const std::string guidance(ninfer::models::qwen::frontend::kEarlyCloseGuidance);
+        const auto control = engine.tokenize_text(guidance + "<|end_message|>");
+        const std::string question = "Prove that the square root of 2 is irrational.";
+        const auto unbudgeted =
+            engine.generate(engine.prepare(chat_input(question)), request(300, 0.0F));
+        out["budget_none"] = summarize(unbudgeted);
+        for (const std::uint32_t budget : {1U, 4U, 24U}) {
+            auto r                       = request(300, 0.0F);
+            r.execution.thinking.budget  = budget;
+            const auto result = engine.generate(engine.prepare(chat_input(question)), r);
+            auto j            = summarize(result);
+            j.erase("ids");
+            const auto& ids = result.generated_token_ids;
+            const auto at   = std::search(ids.begin(), ids.end(), control.begin(), control.end());
+            j["control_found"] = at != ids.end();
+            if (at != ids.end()) {
+                const auto first_think = std::find(ids.begin(), ids.end(), think);
+                j["model_tokens_before_control"] =
+                    first_think == ids.end() ? -1 : (at - first_think) - 1;
+                j["thinking_marker_after_control"] =
+                    std::find(at + static_cast<std::ptrdiff_t>(control.size()), ids.end(), think) !=
+                    ids.end();
+            }
+            j["stats_budget"]         = result.thinking.configured_budget.value_or(0);
+            j["stats_model_tokens"]   = result.thinking.model_thinking_tokens;
+            j["stats_injected"]       = result.thinking.injected_tokens;
+            j["stats_applied"]        = result.thinking.applied;
+            j["control_size"]         = control.size();
+            out["budget_" + std::to_string(budget)] = std::move(j);
+        }
+        // Same budget twice, greedy: identical; and a following unbudgeted request is unchanged.
+        auto r                      = request(300, 0.0F);
+        r.execution.thinking.budget = 4;
+        const auto a = engine.generate(engine.prepare(chat_input(question)), r);
+        const auto b = engine.generate(engine.prepare(chat_input(question)), r);
+        out["budget_repeat_equal"] = a.generated_token_ids == b.generated_token_ids;
+        const auto after = engine.generate(engine.prepare(chat_input(question)), request(300, 0.0F));
+        out["budget_after_unbudgeted_equal"] =
+            after.generated_token_ids == unbudgeted.generated_token_ids;
+        // Penalties count the forced tokens too: the run still completes.
+        auto penalized                      = request(300, 0.0F);
+        penalized.execution.thinking.budget = 4;
+        penalized.execution.sampling.frequency_penalty = 0.3F;
+        out["budget_with_penalty"] =
+            summarize(engine.generate(engine.prepare(chat_input(question)), penalized));
+        // A budget the output limit cannot honor is refused at submission.
+        try {
+            auto small                  = request(static_cast<std::uint32_t>(control.size()) + 4, 0.0F);
+            small.execution.thinking.budget = 4;
+            (void)engine.generate(engine.prepare(chat_input(question)), small);
+            out["budget_capacity"] = "accepted";
+        } catch (const ninfer::RequestError& error) {
+            out["budget_capacity"] = error.what();
+        }
     }
 
     // A prompt beyond max_context is refused at preparation, and the Engine stays usable.

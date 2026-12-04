@@ -2,6 +2,7 @@
 // a synthetic byte-level one (one token per byte, no merges) with the model's marker tokens, so
 // the test needs no pack.
 #include "models/common/qwen/frontend/resources.h"
+#include "models/common/qwen/frontend/thinking_guidance.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/frontend/resources.h"
 #include "models/inkling2/frontend/tokenizer_spec.h"
@@ -614,6 +615,181 @@ int run_tests() {
         session.validate_generation_capacity(5);
     }
 
+    // Thinking budgets: tokens inside thinking messages are counted; when the budget is spent the
+    // session asks for the guidance and `<|end_message|>`, then masks `<|content_thinking|>`.
+    {
+        const std::string guidance(ninfer::models::qwen::frontend::kEarlyCloseGuidance);
+        const std::string closing = "<|end_message|>";
+        const auto make = [&](std::uint32_t budget, ninfer::StopPolicy stop = {},
+                              ninfer::OutputOptions output = {}) {
+            ninfer::PromptInput input;
+            input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {{.text = "x"}}});
+            const auto prompt = frontend.prepare(input);
+            return frontend.make_output_session(prompt, stop, output, {.budget = budget});
+        };
+        struct Budgeted {
+            std::string events;
+            FinishReason finish = FinishReason::None;
+            std::uint32_t accepted = 0;
+            int controls           = 0;
+        };
+        // One token per round, as the Program decodes; the Engine's control step in between.
+        const auto drive = [&](ink::OutputSession& session, std::string_view stream,
+                               std::uint32_t limit = 1U << 20) {
+            Budgeted result;
+            ink::PublishedOutput all;
+            for (const TokenId token : env.script(stream)) {
+                const auto left = limit - result.accepted;
+                const auto decision =
+                    session.preview_model(std::span<const TokenId>(&token, 1), left,
+                                          FinishReason::OutputLimit);
+                auto published = session.commit_preview();
+                all.insert(all.end(), published.begin(), published.end());
+                result.accepted += decision.accepted_tokens;
+                if (decision.finished()) {
+                    result.finish = decision.finish_reason;
+                    break;
+                }
+                if (decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl) {
+                    const Toks control(session.pending_control_tokens().begin(),
+                                       session.pending_control_tokens().end());
+                    expect(session.model_token_budget_remaining(left) == 0,
+                           "no model tokens are licensed while control is pending");
+                    expect(throws_logic([&] {
+                               (void)session.preview_model(std::span<const TokenId>(&token, 1), left,
+                                                           FinishReason::OutputLimit);
+                           }),
+                           "model output cannot advance while control is pending");
+                    (void)session.preview_control(control, limit - result.accepted);
+                    auto forced = session.commit_preview();
+                    all.insert(all.end(), forced.begin(), forced.end());
+                    result.accepted += static_cast<std::uint32_t>(control.size());
+                    ++result.controls;
+                    expect(session.pending_control_tokens().empty(), "control span is consumed");
+                }
+            }
+            result.events = render(all);
+            return result;
+        };
+        const Toks control_tokens = env.script(guidance + closing);
+
+        // Spent in the middle of a message: the budget-th token, then the guidance.
+        {
+            auto session = make(3);
+            expect(session.model_token_budget_remaining(100) == 100, "budget not yet entered");
+            // The guidance closes the message after the third body token; the model then goes on
+            // with a text message.
+            const auto r = drive(session,
+                                 "<|message_model|><|content_thinking|>abc<|message_model|>"
+                                 "<|content_text|>answer<|end_message|>"
+                                 "<|content_model_end_sampling|>");
+            expect(r.controls == 1 && r.finish == FinishReason::StopToken, "control applied once");
+            expect_eq(r.events, "R:abc" + guidance + "|C:answer|", "events around the control");
+            expect(session.constrained(), "the thinking marker is masked after control");
+            const auto stats = session.thinking_stats();
+            expect(stats.configured_budget == 3U && stats.model_thinking_tokens == 3 &&
+                       stats.injected_tokens == control_tokens.size() && stats.applied,
+                   "thinking stats");
+            expect(session.reasoning_tokens() == 3 + control_tokens.size(),
+                   "the closing end_message and guidance count in reasoning_tokens");
+        }
+        // The mask removes exactly the thinking marker.
+        {
+            auto session = make(1);
+            (void)drive(session, "<|message_model|><|content_thinking|>a");
+            expect(session.constrained(), "budget one masks after one thinking token");
+            std::vector<std::uint32_t> words(10, 0);
+            expect(session.grammar_masks({}, words) == 0, "no dead-end positions");
+            const auto marker = static_cast<std::size_t>(env.script("<|content_thinking|>")[0]);
+            bool exact = true;
+            for (std::size_t v = 0; v < words.size() * 32; ++v) {
+                const bool allowed = (words[v / 32] >> (v % 32)) & 1U;
+                exact &= allowed == (v != marker);
+            }
+            expect(exact, "the mask allows every token but the thinking marker");
+            auto fresh = make(1);
+            expect(throws_logic([&] { (void)fresh.grammar_masks({}, words); }),
+                   "no mask before the budget is applied");
+        }
+        // The model closes its own message with the budget-th token: nothing to force.
+        {
+            auto session = make(4);
+            const auto r = drive(session,
+                                 "<|message_model|><|content_thinking|>abc<|end_message|>"
+                                 "<|message_model|><|content_text|>x<|content_model_end_sampling|>");
+            expect(r.controls == 0 && !session.constrained() &&
+                       !session.thinking_stats().applied,
+                   "a budget met by the closing marker forces nothing");
+            expect_eq(r.events, "R:abc|C:x|", "own close under budget events");
+            expect(session.thinking_stats().model_thinking_tokens == 4, "closing marker counts");
+        }
+        // Thinking after text counts against the same budget: a spent budget closes a new
+        // thinking message as soon as it opens.
+        {
+            auto session = make(3);
+            const auto r = drive(session,
+                                 "<|message_model|><|content_thinking|>ab<|end_message|>"
+                                 "<|message_model|><|content_thinking|>");
+            expect(r.controls == 1, "a spent budget closes the next thinking message at once");
+            expect_eq(r.events, "R:ab" + guidance + "|",
+                      "the second thinking message carries only the guidance");
+        }
+        // A multibyte sequence open at the budget: tokens are counted, not bytes, so the budget
+        // lands between its bytes and the dangling prefix is published as U+FFFD.
+        {
+            auto session = make(3);
+            const auto r = drive(session, "<|message_model|><|content_thinking|>p\xe2\x82");
+            expect(r.controls == 1, "budget inside a code point");
+            expect_eq(r.events, "R:p\xef\xbf\xbd" + guidance + "|",
+                      "a dangling code point is published as U+FFFD before the guidance");
+        }
+        // Stop strings are not matched in the appended text.
+        {
+            ninfer::StopPolicy stop;
+            stop.strings.push_back({.text = "Considering", .channel = ninfer::OutputChannel::Reasoning});
+            auto session = make(2, stop);
+            const auto r = drive(session, "<|message_model|><|content_thinking|>ab");
+            expect(r.controls == 1 && r.finish == FinishReason::None &&
+                       r.events == "R:ab" + guidance + "|",
+                   "a stop string in the appended guidance does not stop the request");
+        }
+        // The total output limit wins over a pending budget.
+        {
+            auto session = make(2);
+            const auto r = drive(session, "<|message_model|><|content_thinking|>ab", 4);
+            expect(r.finish == FinishReason::OutputLimit && r.controls == 0 &&
+                       !session.constrained(),
+                   "output limit reached with the budget");
+        }
+        // Raw output keeps no phases but the budget is still enforced.
+        {
+            auto session = make(2, {}, {.raw = true});
+            const auto r = drive(session, "<|message_model|><|content_thinking|>ab");
+            expect(r.controls == 1 && session.constrained(), "raw output enforces the budget");
+        }
+        // Capacity: the control span and one model token must fit after the budget.
+        {
+            auto session = make(5);
+            const auto control = static_cast<std::uint32_t>(control_tokens.size());
+            session.validate_generation_capacity(5);
+            expect(throws_invalid([&] { session.validate_generation_capacity(5 + control); }),
+                   "no room for the control span and a token");
+            session.validate_generation_capacity(5 + control + 1);
+        }
+        expect(throws_invalid([&] { (void)make(0); }), "a zero budget is refused");
+        // A terminal preview drops a pending control.
+        {
+            auto session = make(1);
+            const Toks head = env.script("<|message_model|><|content_thinking|>a");
+            const auto decision = session.preview_model(head, 100, FinishReason::OutputLimit);
+            expect(decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl, "control requested");
+            (void)session.commit_preview();
+            (void)session.preview_terminal(FinishReason::Cancelled);
+            (void)session.commit_preview();
+            expect(session.pending_control_tokens().empty(), "terminal clears the pending control");
+        }
+    }
+
     // The Frontend refuses what the session cannot honor.
     {
         ninfer::PromptInput input;
@@ -626,10 +802,6 @@ int run_tests() {
                    },
                    "response_format"),
                "constraint is refused as response_format");
-        expect(throws_invalid([&] {
-                   (void)frontend.make_output_session(prompt, {}, {}, {.budget = 8});
-               }),
-               "thinking budget is refused");
         expect(throws_unsupported(
                    [&] {
                        (void)frontend.make_output_session(

@@ -49,8 +49,16 @@ struct DeclaredTools {
 // published on the Reasoning channel and text bodies on the Content channel; a call to a declared
 // tool becomes ToolCallStart, ToolArgumentsDelta (the `args` object, verbatim) and ToolCallEnd.
 // Bytes outside any message are published as content. A call to an undeclared function, or with
-// a name outside the output contract, is published as content text. Constrained decoding, thinking
-// budgets and tool-choice constraints are not supported and are refused when the session is made.
+// a name outside the output contract, is published as content text. Constrained decoding and
+// tool-choice constraints are not supported and are refused when the session is made.
+//
+// A thinking budget counts the model's own tokens inside thinking messages, the closing
+// `<|end_message|>` included and the `<|content_thinking|>` that opens one not. When the count
+// reaches the budget in an open thinking message, the session asks the Engine to append the
+// closing tokens (pending_control_tokens: a short guidance text, then `<|end_message|>`) and from
+// then on masks `<|content_thinking|>` out of sampling (grammar_masks), so the rest of the
+// response is text. The appended tokens count in reasoning_tokens and the output limit, not in the
+// budget.
 class OutputSession {
 public:
     OutputSession() noexcept;
@@ -90,7 +98,9 @@ private:
     class Impl;
     OutputSession(std::shared_ptr<const qwen::frontend::Tokenizer> tokenizer,
                   std::shared_ptr<const frontend::MessageMarkers> markers, StopPolicy policy,
-                  OutputOptions output, std::shared_ptr<const frontend::DeclaredTools> tools);
+                  OutputOptions output, std::shared_ptr<const frontend::DeclaredTools> tools,
+                  ThinkingControlOptions thinking,
+                  std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens);
     std::unique_ptr<Impl> impl_;
 
     friend class Frontend;
