@@ -404,6 +404,13 @@ struct Executor::Impl {
     };
     std::unique_ptr<Spark> spark;
 
+    // The rank-1 residual edit (null: none), its directions on the device, the entry each visit
+    // applies (-1: none), and the state probe.
+    std::shared_ptr<const ResidualEdit> edit;
+    DeviceBuffer edit_directions;
+    std::vector<int> edit_at;
+    StateProbe state_probe;
+
     struct StateBook {
         std::vector<int> blocks, prelude_blocks, bank;
         int cur = -1, prelude_cur = -1, bank_last = -1;
@@ -421,7 +428,8 @@ struct Executor::Impl {
     } st;
 
     Impl(const Config& cfg, std::span<const BoundWeight> weights, DeviceContext& device,
-         cudaStream_t s, std::uint32_t max_context, bool mxfp8, std::uint32_t rows)
+         cudaStream_t s, std::uint32_t max_context, bool mxfp8, std::uint32_t rows,
+         std::shared_ptr<const ResidualEdit> residual_edit)
         : config(cfg), bound(weights), stream(s), dev(device.device()),
           view(device.execution_view()),
           hidden(int(cfg.hidden_size)), q_heads(int(cfg.num_attention_heads)),
@@ -431,7 +439,7 @@ struct Executor::Impl {
           top_k(int(cfg.moe.num_experts_per_tok)), width(int(cfg.moe.intermediate_size)),
           eps(cfg.rms_norm_eps), softcap(cfg.final_logit_softcapping),
           scale(1.0f / std::sqrt(float(cfg.head_dim))), max_ctx(max_context), mxfp8_kv(mxfp8),
-          max_rows(rows) {
+          max_rows(rows), edit(std::move(residual_edit)) {
         kvd = kv_heads * head_dim;
 
         const auto vlayers = visit_layers(cfg);
@@ -447,6 +455,20 @@ struct Executor::Impl {
             vp.restart      = looped && vp.layer == cfg.loop.start && vp.pass > 0;
             vp.control      = looped && vp.pass > 0;
             vp.start        = vp.layer % cfg.attn_res_block_size == 0;
+        }
+
+        if (edit) {
+            if (edit->hidden != std::uint32_t(hidden) || edit->entries() == 0 ||
+                edit->directions.size() != edit->entries() * std::size_t(hidden) ||
+                edit->scales.size() != edit->entries() || edit->offsets.size() != edit->entries() ||
+                edit->visits.back() >= visits.size()) {
+                throw std::invalid_argument("inkling2: the residual edit does not fit the model");
+            }
+            edit_at.assign(visits.size(), -1);
+            for (std::size_t e = 0; e < edit->entries(); ++e) { edit_at[edit->visits[e]] = int(e); }
+            edit_directions = DeviceBuffer(dev, edit->directions.size() * 4);
+            cudaMemcpy(edit_directions.data(), edit->directions.data(), edit->directions.size() * 4,
+                       cudaMemcpyHostToDevice);
         }
 
         logits_f32  = DeviceBuffer(dev, std::size_t(kVerifyRows) * unpadded * 4);
@@ -1577,14 +1599,31 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
         ra.mix.split = c.split;  // a mix-less update spreads its rows too
         if (chunk) { experts_chunk(p, c, ra); } else { experts_vector(p, c, ra); }
         const bool last = v + 1 == visits.size();
+        kern::MixArgs next;  // the mix that follows the update: the output mix, or the next visit's
+        bool mixed = false;
         if (last) {
-            ra.mix = output_mix(c);
+            next  = output_mix(c);
+            mixed = true;
         } else if (!visits[v + 1].restart && visits[v + 1].layer > 0) {
-            ra.mix = attention_mix(c, layers[visits[v + 1].layer], visits[v + 1].control);
+            next  = attention_mix(c, layers[visits[v + 1].layer], visits[v + 1].control);
+            mixed = true;
             inputs_ready = true;
         }
+        // The residual edit takes the state the visit leaves before anything mixes it, so the
+        // update and the mix run apart; without an edit they stay one fused call.
+        const int entry   = edit ? edit_at[v] : -1;
+        const bool edited = entry >= 0;
+        if (mixed && !edited) { ra.mix = next; }
         kern::residual(ra, stream);
         if (chunk) { kern::keep_products(ra, keep_begin, t, stream); }
+        if (edited) {
+            kern::project_out(c.state[st.cur],
+                              static_cast<const float*>(edit_directions.data()) +
+                                  std::size_t(entry) * std::size_t(hidden),
+                              edit->scales[std::size_t(entry)], edit->offsets[std::size_t(entry)],
+                              edit->cap, t, hidden, stream);
+            if (mixed) { kern::mix(next, stream); }
+        }
     }
 }
 
@@ -1825,6 +1864,10 @@ void Executor::Impl::run_call(Session& session, Call& c) {
             fflush(stdout);
         }
         visit(session, v, c);
+        if (state_probe) {
+            cudaStreamSynchronize(stream);
+            state_probe(v, c.state[st.cur], std::size_t(t));
+        }
         if (spark && spark->tap_after[v] >= 0) {  // the state this visit leaves, a drafter tap
             cudaMemcpyAsync(taps + std::size_t(spark->tap_after[v]) * std::size_t(c.plane),
                             c.state[st.cur], std::size_t(c.plane) * 4, cudaMemcpyDeviceToDevice,
@@ -1892,8 +1935,10 @@ void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> t
 
 Executor::Executor(const Config& cfg, std::span<const BoundWeight> weights,
                    DeviceContext& device, cudaStream_t stream, std::uint32_t max_context,
-                   bool mxfp8_kv, std::uint32_t max_rows)
-    : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, mxfp8_kv, max_rows)) {}
+                   bool mxfp8_kv, std::uint32_t max_rows,
+                   std::shared_ptr<const ResidualEdit> residual_edit)
+    : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, mxfp8_kv, max_rows,
+                                  std::move(residual_edit))) {}
 
 Executor::~Executor() = default;
 
@@ -1994,6 +2039,12 @@ void Executor::prefill(Session& session, std::span<const std::uint32_t> tokens,
 const void* Executor::logits(std::size_t row) const noexcept {
     return static_cast<const char*>(impl->logits_bf16.data()) + row * std::size_t(impl->unpadded) * 2;
 }
+
+void Executor::set_state_probe(StateProbe probe) { impl->state_probe = std::move(probe); }
+
+std::uint32_t Executor::visit_layer(std::size_t visit) const { return impl->visits.at(visit).layer; }
+
+std::size_t Executor::visit_count() const noexcept { return impl->visits.size(); }
 
 std::uint32_t Executor::draft_width() const noexcept {
     return impl->spark ? std::uint32_t(impl->spark->block - 1) : 0;

@@ -1407,6 +1407,26 @@ __global__ void __launch_bounds__(32) residual_split_kernel(ResidualArgs a) {
     keep_warp_sums(split_terms(m, t, w), v);
 }
 
+// Block per row: the row's component along `direction`, less `offset` (and not below zero when
+// `cap`), removed (scaled).
+__global__ void __launch_bounds__(kRowBlock) project_out_kernel(float* state, const float* direction,
+                                                                float scale, float offset, bool cap,
+                                                                int hidden) {
+    const int i = int(threadIdx.x);
+    float* row  = state + std::int64_t(blockIdx.x) * hidden;
+    float4 h = make_float4(0.0f, 0.0f, 0.0f, 0.0f), r = h;
+    if (i < (hidden >> 2)) {
+        h = ld4(row, i);
+        r = ld4(direction, i);
+    }
+    float along = block_sum(dot4(h, r)) - offset;
+    if (cap) { along = fmaxf(along, 0.0f); }
+    along *= scale;
+    if (i < (hidden >> 2)) {
+        reinterpret_cast<float4*>(row)[i] = add4(h, scale4(r, -along));
+    }
+}
+
 // Block per row: its raw inputs into its history slot.
 __global__ void keep_history_kernel(const float* __restrict__ x, std::int64_t stride, int channels,
                                     const std::int32_t* __restrict__ positions, int begin,
@@ -2204,6 +2224,14 @@ void residual(const ResidualArgs& args, cudaStream_t stream) {
     }
     residual_kernel<<<args.rows.tokens, threads, 0, stream>>>(args);
     check_launch("residual");
+}
+
+void project_out(float* state, const float* direction, float scale, float offset, bool cap, int rows,
+                 int hidden, cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    project_out_kernel<<<rows, row_threads(hidden), 0, stream>>>(state, direction, scale, offset,
+                                                                 cap, hidden);
+    check_launch("project_out");
 }
 
 void keep_products(const ResidualArgs& args, int begin, int end, cudaStream_t stream) {

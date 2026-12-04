@@ -23,3 +23,7 @@ set_tests_properties(ninfer_inkling2_frontend_artifact_test PROPERTIES SKIP_RETU
 ninfer_add_test(ninfer_inkling2_sequence_plan_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sequence_plan.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core)
+
+ninfer_add_test(ninfer_inkling2_residual_edit_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_residual_edit.cpp"
+  LIBRARIES ninfer_model_loading ninfer_core)
