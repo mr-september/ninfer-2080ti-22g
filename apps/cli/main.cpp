@@ -1,5 +1,6 @@
 #include "core/os.h"
 #include "options.h"
+#include "product/artifact_family.h"
 #include "product/context_fit.h"
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
@@ -167,7 +168,7 @@ private:
 
 void print_generation_summary(const ninfer::GenerationResult& result,
                               const ninfer::ResolvedSamplingParameters& sampling,
-                              const ninfer::MemorySummary& memory) {
+                              const ninfer::MemorySummary& memory, bool inkling2) {
     print_stage("prepare", "request preparation", result.timings.prepare_seconds);
     print_stage("generate", "vision", result.timings.vision_seconds);
     print_stage("generate", "text prefill", result.timings.prefill_seconds);
@@ -223,7 +224,9 @@ void print_generation_summary(const ninfer::GenerationResult& result,
         print_metric("expert CPU workers", std::to_string(memory.moe->cpu_workers));
     }
     print_metric("gpu sequence used", format_arena_used(memory.sequence));
-    print_metric("kv cache dtype", format_kv_cache(memory.kv_cache));
+    // Inkling-2 fixes its own KV encoding; the Engine option and its summary field do not apply.
+    print_metric("kv cache dtype", inkling2 ? "mxfp8 on full-attention visits (fixed by the family)"
+                                            : format_kv_cache(memory.kv_cache));
     print_metric("kv cache payload", format_bytes(memory.kv_payload_bytes));
     print_metric("gpu workspace peak", format_arena_peak(memory.workspace));
     print_metric("runtime reservation", format_bytes(memory.runtime_reservation_bytes));
@@ -332,14 +335,20 @@ int main(int argc, char** argv) {
 
         ninfer::EngineOptions engine_options;
         engine_options.artifact_path      = cli.artifact_path;
-        ninfer::product::select_chat_template(engine_options, cli.chat_template_path,
-                                      cli.artifact_chat_template);
+        // Inkling-2 has its own chat template and no speculative decoding: unless a flag chose
+        // otherwise, it takes the artifact's template and runs without a draft.
+        const bool inkling2 = ninfer::product::artifact_architecture(cli.artifact_path) ==
+                              ninfer::models::Architecture::Inkling2;
+        ninfer::product::select_chat_template(
+            engine_options, cli.chat_template_path,
+            cli.artifact_chat_template || (inkling2 && cli.chat_template_path.empty()));
         engine_options.device             = cli.device;
         engine_options.max_context        = cli.max_context;
         engine_options.kv_capacity        = cli.kv_capacity;
         engine_options.prefill_chunk      = cli.prefill_chunk;
         engine_options.kv_cache           = cli.kv_cache;
-        engine_options.speculative        = cli.speculative;
+        engine_options.speculative =
+            inkling2 && !cli.speculative_explicit ? ninfer::SpeculativeOptions{} : cli.speculative;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_max_item_tokens = cli.vision_max_item_tokens;
         engine_options.use_cuda_graph     = cli.use_cuda_graph;
@@ -386,7 +395,7 @@ int main(int argc, char** argv) {
             }
             std::cerr << '\n';
         }
-        print_generation_summary(result, sampling, engine.memory_summary());
+        print_generation_summary(result, sampling, engine.memory_summary(), inkling2);
         return 0;
     } catch (const std::exception& error) {
         logger->error("{}", ninfer::product::format_pretty_text(error.what()));

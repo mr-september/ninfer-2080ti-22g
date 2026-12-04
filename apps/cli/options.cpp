@@ -169,13 +169,17 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value(arg));
         } else if (arg == "--spec") {
-            options.speculative.backend = product::parse_speculative_backend(value(arg));
+            options.speculative_explicit = true;
+            options.speculative.backend  = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {
+            options.speculative_explicit     = true;
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
             draft_tokens_explicit            = true;
         } else if (arg == "--lm-head-draft") {
+            options.speculative_explicit      = true;
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--no-lm-head-draft") {
+            options.speculative_explicit      = true;
             options.speculative.proposal_head = ProposalHead::Full;
         } else if (arg == "--raw-output") {
             options.raw_output = true;

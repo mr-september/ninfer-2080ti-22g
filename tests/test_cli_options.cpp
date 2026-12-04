@@ -104,6 +104,13 @@ int main() {
                           plain.speculative.draft_tokens == 0 &&
                           plain.speculative.proposal_head == ninfer::ProposalHead::Full,
                       "--spec none did not clear the speculative defaults");
+    // A family without speculative decoding runs with no draft unless a flag asked for one, so
+    // the CLI must tell the product default from a speculative flag.
+    failures += check(plain.speculative_explicit &&
+                          !parse({"ninfer", "model.ninfer", "--prompt", "hello"}).speculative_explicit &&
+                          parse({"ninfer", "model.ninfer", "--prompt", "hello", "--lm-head-draft"})
+                              .speculative_explicit,
+                      "speculative_explicit does not follow the speculative flags");
     failures += check(rejects([] {
                           (void)parse({"ninfer", "model.ninfer", "--prompt", "hello", "--spec",
                                        "none", "--draft-tokens", "3"});
