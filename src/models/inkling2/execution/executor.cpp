@@ -443,7 +443,6 @@ struct Executor::Impl {
         add(4 * plane * 4); add(3 * plane * 4); add(plane * 4);
         add(3 * plane * 2); add(3 * plane * 4); add(plane * 2); add(plane * 4);
         add(plane * 2);                                          // embedding rows
-        if (T <= std::size_t(kern::kSplitRows)) { add(kern::mix_split_floats(int(T), hidden) * 4); }
         // a visit's
         const std::size_t rank = config.loop.controller_rank;
         add(3 * T * 2 * hidden * 4); add(3 * T * rank * 4); add(2 * 3 * plane * 4);

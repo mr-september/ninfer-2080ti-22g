@@ -1,6 +1,11 @@
 // inkling2_ppl: teacher-forced perplexity over a token-id stream through the M3 executor.
 //
 // Usage: inkling2_ppl <artifact-dir> <ids-file> [--context N] [--stride N] [--output file]
+//        [--kv-dtype f16|mxfp8] [--unpadded-vocab N] [--cap-targets N] [--trace N]
+//        [--prefill] [--chunk N]   score windows through Executor::prefill (rows per call N)
+//        [--fingerprint N]         FNV hash of the logits of N decode steps (decode-path identity)
+//        [--compare N] [--reference-rows M]   prefill vs decode (or vs M-row prefill calls) logits
+//        [--bench N]               prefill timing of N tokens
 // <ids-file> holds whitespace-separated token ids (no text tokenization here: the pinned
 // parity corpus ids are fed directly, so port and donor runs score the identical stream).
 // Windowing and scoring mirror apps/perplexity/evaluation.cpp exactly (shared source):
