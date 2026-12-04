@@ -15,6 +15,10 @@ namespace ninfer::models::inkling2::loading {
                                                std::uint32_t layer);
 [[nodiscard]] TextWeights bind_text(Bindings& bindings, const Config& config);
 
+// The DSpark drafter's weights; `dspark` is the component's config.
+[[nodiscard]] DSparkWeights bind_dspark(Bindings& bindings, const Config& config,
+                                        const DSparkConfig& dspark);
+
 // The tokenizer, chat template and generation config stored with the text component.
 [[nodiscard]] qwen::FrontendResources bind_resources(artifact::Binder& binder, const Config& config);
 

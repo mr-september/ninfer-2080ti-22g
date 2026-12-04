@@ -57,9 +57,27 @@ struct TextWeights {
     std::vector<AttentionLayerWeights> layers;
 };
 
+// The DSpark drafter (component `dspark`): the fusion weights of its feature mixes [layers + 1][taps],
+// the norms, the mask rows' embedding, the Markov embedding [vocab][rank] (BF16), the recurrent head's
+// joint projection [3 rank][2 rank + 2 hidden] with its bias and its output [hidden][rank] with its
+// bias (FP32), and the blocks.
+struct DSparkLayerWeights {
+    WeightId context_norm, attention_norm, ffn_norm;
+    WeightId query, key, value, output, context_key, context_value;
+    WeightId query_norm, key_norm, context_key_norm;
+    WeightId gate, up, down;
+};
+
+struct DSparkWeights {
+    WeightId fuse, context_norm, final_norm, mask_embedding, markov_embed, joint, joint_bias,
+        hidden_out, hidden_out_bias;
+    std::vector<DSparkLayerWeights> layers;
+};
+
 // Handles into the frozen weight array; no artifact-id lookup during execution.
 struct ModelWeights {
     TextWeights text;
+    std::optional<DSparkWeights> dspark;
 };
 
 } // namespace ninfer::models::inkling2

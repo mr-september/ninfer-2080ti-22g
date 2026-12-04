@@ -50,6 +50,18 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     artifact::Binder binder(reader);
     Bindings bindings(binder);
     out->weights.text       = loading::bind_text(bindings, out->config);
+    if (options.speculative == SpeculativeBackend::DSpark) {
+        if (!reader.directory().components.contains("dspark")) {
+            throw artifact::ArtifactError(
+                "the artifact carries no DSpark drafter (convert with --components text,dspark)");
+        }
+        out->config.dspark =
+            dspark_config_from_directory(reader.directory(), out->config);
+        out->weights.dspark =
+            loading::bind_dspark(bindings, out->config, *out->config.dspark);
+    } else if (options.speculative != SpeculativeBackend::None) {
+        throw std::invalid_argument("Inkling-2 drafts with its DSpark drafter only");
+    }
     out->pending            = std::move(bindings.weights);
     out->resources          = loading::bind_resources(binder, out->config);
     out->info.name          = reader.directory().metadata.value(
