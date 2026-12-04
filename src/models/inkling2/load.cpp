@@ -1,0 +1,87 @@
+#include "models/inkling2/load.h"
+
+#include "artifact/reader.h"
+#include "core/device.h"
+#include "models/common/bindings.h"
+#include "models/inkling2/load/bindings.h"
+
+#include <utility>
+
+namespace ninfer::models::inkling2 {
+
+struct LoadPlan::Impl {
+    Config config;
+    LoadOptions options;
+    ModelWeights weights;
+    std::vector<PendingWeight> pending;
+    const artifact::Reader* reader = nullptr;
+    artifact::PreparedResources prepared_resources;
+};
+
+LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+LoadPlan::~LoadPlan()                              = default;
+LoadPlan::LoadPlan(LoadPlan&&) noexcept            = default;
+LoadPlan& LoadPlan::operator=(LoadPlan&&) noexcept = default;
+
+const Config& LoadPlan::config() const { return impl_->config; }
+
+const LoadOptions& LoadPlan::options() const { return impl_->options; }
+
+const ModelWeights& LoadPlan::weights() const { return impl_->weights; }
+
+LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
+                   std::uint32_t unpadded_vocab_override) {
+    auto out     = std::make_unique<LoadPlan::Impl>();
+    out->reader  = &reader;
+    out->options = options;
+    out->config  = config_from_directory(reader.directory());
+    if (unpadded_vocab_override != 0) { out->config.unpadded_vocab_size = unpadded_vocab_override; }
+    artifact::Binder binder(reader);
+    Bindings bindings(binder);
+    out->weights.text       = loading::bind_text(bindings, out->config);
+    out->pending            = std::move(bindings.weights);
+    out->prepared_resources = std::move(binder).finish();
+    return LoadPlan(std::move(out));
+}
+
+artifact::MaterializationPlan LoadPlan::placement(Device cuda) const {
+    if (cuda.type() != DeviceType::CUDA) {
+        throw artifact::ArtifactError("weight placement requires the selected GPU");
+    }
+    std::vector<artifact::PlacementRequest> requests;
+    for (const auto& pending : impl_->pending) {
+        for (const auto& part : pending.reference.binding.parts) {
+            requests.push_back({part.object, cuda, artifact::HostAccess::CpuOnly});
+        }
+    }
+    return artifact::plan_materialization(*impl_->reader, requests);
+}
+
+ResolvedLoadPlan::ResolvedLoadPlan(LoadPlan&& logical,
+                                   artifact::MaterializationPlan&& materialization,
+                                   std::vector<Device>&& devices)
+    : materialization_(std::move(materialization)), logical_(std::move(logical)),
+      devices_(std::move(devices)) {}
+
+ResolvedLoadPlan resolve_load(LoadPlan&& plan, Device cuda) {
+    if (!plan.impl_) throw artifact::ArtifactError("load plan was already consumed");
+    auto storage      = plan.placement(cuda);
+    storage.resources = std::move(plan.impl_->prepared_resources);
+    std::vector<Device> devices(plan.impl_->pending.size(), cuda);
+    return ResolvedLoadPlan(std::move(plan), std::move(storage), std::move(devices));
+}
+
+std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&& plan, DeviceContext& device,
+                                         const StartupObserver* observer) {
+    if (!plan.logical_.impl_) { throw artifact::ArtifactError("load plan was already consumed"); }
+    auto data    = std::move(plan.logical_.impl_);
+    auto backing = artifact::materialize(*data->reader, std::move(plan.materialization_),
+                                         device.transfer_view(), observer);
+    auto bound   = resolve_weights(std::move(data->pending), backing, plan.devices_);
+    return std::unique_ptr<Model>(new Model(std::move(data->config), data->options,
+                                            std::move(data->weights), std::move(bound),
+                                            std::move(backing)));
+}
+
+} // namespace ninfer::models::inkling2

@@ -1,0 +1,58 @@
+#pragma once
+
+#include "artifact/materializer.h"
+#include "models/common/weights.h"
+#include "models/inkling2/port_config.h"
+#include "models/inkling2/weights.h"
+#include "models/load_options.h"
+
+#include <memory>
+#include <span>
+
+namespace ninfer {
+class DeviceContext;
+struct StartupObserver;
+} // namespace ninfer
+
+namespace ninfer::models::inkling2 {
+
+class ResolvedLoadPlan;
+
+// Frozen weights plus the materialized backing they borrow from.
+class Model {
+public:
+    ~Model();
+    Model(const Model&)            = delete;
+    Model& operator=(const Model&) = delete;
+    Model(Model&&)                 = delete;
+    Model& operator=(Model&&)      = delete;
+
+    [[nodiscard]] const Config& config() const noexcept { return config_; }
+
+    [[nodiscard]] const LoadOptions& options() const noexcept { return options_; }
+
+    [[nodiscard]] const ModelWeights& weights() const noexcept { return weights_; }
+
+    [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
+
+    [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
+
+    [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
+        return backing_.stats();
+    }
+
+private:
+    friend std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
+                                                    const StartupObserver*);
+    Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
+          artifact::MaterializedArtifact backing);
+
+    // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
+    artifact::MaterializedArtifact backing_;
+    Config config_;
+    LoadOptions options_;
+    ModelWeights weights_;
+    std::vector<BoundWeight> bound_;
+};
+
+} // namespace ninfer::models::inkling2

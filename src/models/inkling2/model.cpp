@@ -1,0 +1,14 @@
+#include "models/inkling2/model.h"
+
+#include <utility>
+
+namespace ninfer::models::inkling2 {
+
+Model::Model(Config config, LoadOptions options, ModelWeights weights,
+             std::vector<BoundWeight> bound, artifact::MaterializedArtifact backing)
+    : backing_(std::move(backing)), config_(std::move(config)), options_(options),
+      weights_(std::move(weights)), bound_(std::move(bound)) {}
+
+Model::~Model() = default;
+
+} // namespace ninfer::models::inkling2

@@ -23,7 +23,7 @@ target_include_directories(ninfer_model_runtime SYSTEM PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
 
 target_sources(ninfer_model_loading PRIVATE common/moe/weights.cpp inkling2/port_config.cpp
-    inkling2/load/text.cpp)
+    inkling2/load/text.cpp inkling2/model.cpp inkling2/load.cpp)
 target_sources(ninfer_model_runtime PRIVATE
   common/context/state_store.cpp
   common/context/logical_kv_store.cpp
