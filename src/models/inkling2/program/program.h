@@ -3,8 +3,8 @@
 // Inkling-2-Mini Program: one sequence on one lane, fixed linear KV, no context cache.
 //
 // The contract EngineCore requires of a model family whose RuntimeTypes::kContextCache is false:
-// plan a request, bind it to the lane synchronously, advance its prefill in chunks, decode one
-// token per round, commit or abort, finish. There is no checkpoint, reclaim, pause, capture or
+// plan a request, bind it to the lane synchronously, advance its prefill in chunks, decode a round
+// (one token, or with the DSpark drafter the accepted drafts and one more), commit or abort, finish. There is no checkpoint, reclaim, pause, capture or
 // replay, and a unit never fails to reserve (the Session holds every context position).
 
 #include "models/inkling2/frontend/frontend.h"
@@ -137,14 +137,18 @@ struct ExecutionUnit {
     std::uint32_t tokens = 0;
 };
 
-// The token one round produced, awaiting the Engine's commit decision.
+// Most tokens one round yields: an anchor-and-drafts verification of 8 rows (execution::kVerifyRows)
+// yields up to 8 (the accepted drafts and the token after them); a plain decode round yields 1.
+inline constexpr std::uint32_t kMaxRoundTokens = 8;
+
+// The tokens one round produced, awaiting the Engine's commit decision.
 class PendingBatch {
 public:
     PendingBatch() noexcept = default;
 
     PendingBatch(PendingBatch&& other) noexcept
-        : owner_(std::exchange(other.owner_, nullptr)), epoch_(other.epoch_), token_(other.token_),
-          timing_(other.timing_) {}
+        : owner_(std::exchange(other.owner_, nullptr)), epoch_(other.epoch_),
+          tokens_(other.tokens_), count_(other.count_), timing_(other.timing_) {}
 
     PendingBatch& operator=(PendingBatch&&)      = delete;
     PendingBatch(const PendingBatch&)            = delete;
@@ -153,14 +157,16 @@ public:
     [[nodiscard]] std::size_t row_count() const noexcept { return owner_ != nullptr ? 1 : 0; }
 
     [[nodiscard]] std::span<const TokenId> tokens() const noexcept {
-        return owner_ != nullptr ? std::span<const TokenId>(&token_, 1)
-                                 : std::span<const TokenId>{};
+        return owner_ != nullptr ? std::span<const TokenId>(tokens_) : std::span<const TokenId>{};
     }
 
-    // Empty: every row produces exactly one token.
-    [[nodiscard]] std::span<const std::int32_t> row_counts() const noexcept { return {}; }
+    // The round's token count: the licensed prefix of the row's `row_stride()` slots.
+    [[nodiscard]] std::span<const std::int32_t> row_counts() const noexcept {
+        return owner_ != nullptr ? std::span<const std::int32_t>(&count_, 1)
+                                 : std::span<const std::int32_t>{};
+    }
 
-    [[nodiscard]] std::uint32_t row_stride() const noexcept { return 1; }
+    [[nodiscard]] std::uint32_t row_stride() const noexcept { return kMaxRoundTokens; }
 
     [[nodiscard]] bool constraint_failed(std::size_t) const noexcept { return false; }
 
@@ -169,7 +175,8 @@ public:
 private:
     const void* owner_   = nullptr;
     std::uint64_t epoch_ = 0;
-    TokenId token_       = 0;
+    std::array<TokenId, kMaxRoundTokens> tokens_{};
+    std::int32_t count_ = 0;
     runtime::ExecutionTiming timing_;
 
     friend struct detail::ProgramImpl;

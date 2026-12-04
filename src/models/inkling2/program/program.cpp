@@ -34,9 +34,11 @@ enum class Lifecycle : std::uint8_t { Empty, Prefill, Pending, Active, Finishabl
 // Host-pinned operands of one sampler launch, laid out once.
 struct HostOperands {
     ops::SamplingConfig config;
-    std::int32_t position = 0;
-    std::int32_t token    = 0;
+    std::int32_t positions[kMaxRoundTokens] = {};
+    std::int32_t tokens[kMaxRoundTokens]    = {};
 };
+
+static_assert(kMaxRoundTokens == execution::kVerifyRows);
 
 } // namespace
 
@@ -47,6 +49,7 @@ struct ProgramImpl {
     const std::uint32_t capacity;
     const std::uint32_t kv_capacity;
     const std::uint32_t chunk;
+    const std::uint32_t draft_tokens; // DSpark drafts per round; 0: plain decoding
     const std::uint32_t token_domain;
     const std::uint32_t logit_rows;
     const SamplingLayout layout;
@@ -67,7 +70,10 @@ struct ProgramImpl {
         std::shared_ptr<RequestBasePlanImpl> base;
         std::uint32_t cursor = 0;     // prompt tokens already in the Session
         TokenId last_token   = 0;     // the newest sampled token, not yet fed to the model
+        bool speculate       = false; // the request's sampling admits a speculative round
+        std::uint32_t pending_rows = 0; // verified rows the pending round commits; 0: decode step
         GenerationTimings timings;
+        SpeculativeStats speculative;
         bool pending_open = false;
     } lane;
     std::uint64_t next_epoch = 1;
@@ -77,7 +83,7 @@ struct ProgramImpl {
                 DeviceContext& device_context)
         : parameters(source), device(device_context), capacity(plan.capacity),
           kv_capacity(plan.kv_capacity), chunk(plan.chunk),
-          token_domain(source.model.resources().public_token_count),
+          draft_tokens(plan.draft_tokens), token_domain(source.model.resources().public_token_count),
           logit_rows(source.model.config().unpadded_vocab_size),
           layout(sampling_layout(token_domain)), view(device_context.execution_view()),
           executor(source.model.config(), source.model.weight_data(), device_context,
@@ -90,6 +96,9 @@ struct ProgramImpl {
           mask_host(std::size_t(mask_words(source.model.resources().public_token_count)) * 4) {
         if (logit_rows < token_domain) {
             throw std::invalid_argument("the head scores fewer rows than the token domain");
+        }
+        if (draft_tokens > executor.draft_width()) {
+            throw std::invalid_argument("the drafter proposes fewer tokens than requested");
         }
         new (host_backing.data()) HostOperands{};
         session = executor.make_session();
@@ -129,25 +138,32 @@ struct ProgramImpl {
         lane.cursor       = 0;
     }
 
-    // Samples the next token from the executor's newest logits row on the device and reads it
-    // back; `position` is the index the token will take in the sequence.
-    void sample_next(std::int32_t position, std::int32_t purpose) {
-        HostOperands& operands = host();
-        operands.position      = position;
+    // Samples one token from each of the executor's newest `rows` logits rows on the device and
+    // reads them back into host().tokens; row r takes index `first_position + r` in the sequence.
+    // Each row is its own B=1 launch keyed by its position, so a row's draw is the one a plain
+    // decode round at that position makes.
+    void sample_rows(std::uint32_t rows, std::int32_t first_position, std::int32_t purpose) {
+        HostOperands& operands    = host();
         const cudaStream_t stream = device.stream();
-        CUDA_CHECK(cudaMemcpyAsync(at<void>(layout.position_offset), &operands.position,
-                                   sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
-        sampling_workspace.reset();
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            operands.positions[r] = first_position + static_cast<std::int32_t>(r);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(at<void>(layout.position_offset), operands.positions,
+                                   rows * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
         const Device dev = device.device();
-        Tensor logits(const_cast<void*>(executor.logits()), dev, DType::BF16,
-                      {static_cast<std::int32_t>(logit_rows), 1});
-        Tensor out(at<void>(layout.token_offset), dev, DType::I32, {1});
-        const Tensor positions(at<void>(layout.position_offset), dev, DType::I32, {1});
-        ops::sample(logits, out, static_cast<std::int32_t>(token_domain),
-                    at<const ops::SamplingConfig>(layout.config_offset), positions, purpose,
-                    sampling_workspace, view);
-        CUDA_CHECK(cudaMemcpyAsync(&operands.token, at<void>(layout.token_offset),
-                                   sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            sampling_workspace.reset();
+            Tensor logits(const_cast<void*>(executor.logits(r)), dev, DType::BF16,
+                          {static_cast<std::int32_t>(logit_rows), 1});
+            Tensor out(at<std::int32_t>(layout.token_offset) + r, dev, DType::I32, {1});
+            const Tensor positions(at<std::int32_t>(layout.position_offset) + r, dev, DType::I32,
+                                   {1});
+            ops::sample(logits, out, static_cast<std::int32_t>(token_domain),
+                        at<const ops::SamplingConfig>(layout.config_offset), positions, purpose,
+                        sampling_workspace, view);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(operands.tokens, at<void>(layout.token_offset),
+                                   rows * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
     }
 
     // Puts the sampler under the round's vocabulary mask, or lifts a mask a previous round set. The
@@ -180,6 +196,9 @@ struct ProgramImpl {
         operands.config        = requested;
         const bool penalties =
             requested.presence_penalty != 0.0F || requested.frequency_penalty != 0.0F;
+        // A round samples every verification row before it knows how many are accepted, so a
+        // penalty's counts would include rows that are then rejected.
+        lane.speculate            = draft_tokens != 0 && !penalties;
         const cudaStream_t stream = device.stream();
         if (penalties) {
             operands.config.token_counts = at<std::int32_t>(layout.counts_offset);
@@ -249,6 +268,14 @@ struct ProgramImpl {
         lane.epoch     = next_epoch++;
         lane.cursor    = 0;
         lane.timings   = {};
+        lane.pending_rows = 0;
+        lane.speculative  = SpeculativeStats{
+            .backend               = draft_tokens != 0 ? SpeculativeBackend::DSpark
+                                                       : SpeculativeBackend::None,
+            .enabled               = draft_tokens != 0,
+            .draft_window          = draft_tokens,
+            .accepted_per_position = std::vector<std::uint64_t>(draft_tokens, 0),
+        };
         return handle();
     }
 
@@ -280,12 +307,17 @@ struct ProgramImpl {
         return {.reserved = true, .shortage = {}};
     }
 
-    PendingBatch make_pending(TokenId token, runtime::ExecutionTiming timing) {
+    // The round's first `count` host().tokens; commit advances the session by `rows` verified rows
+    // (0 after a decode step, which has advanced it already).
+    PendingBatch make_pending(std::uint32_t count, std::uint32_t rows,
+                              runtime::ExecutionTiming timing) {
         PendingBatch out;
         out.owner_        = this;
         out.epoch_        = lane.epoch;
-        out.token_        = token;
+        std::copy_n(host().tokens, count, out.tokens_.begin());
+        out.count_        = static_cast<std::int32_t>(count);
         out.timing_       = timing;
+        lane.pending_rows = rows;
         lane.pending_open = true;
         lane.lifecycle    = Lifecycle::Pending;
         return out;
@@ -315,7 +347,7 @@ struct ProgramImpl {
                          last ? execution::kLastRow : std::size_t(rows));
         if (last) {
             bind_mask(masks);
-            sample_next(static_cast<std::int32_t>(total), ops::kSamplePurposePrefill);
+            sample_rows(1, static_cast<std::int32_t>(total), ops::kSamplePurposePrefill);
         }
         timing.begin_wait();
         device.synchronize();
@@ -330,7 +362,7 @@ struct ProgramImpl {
         out.complete                = last;
         if (last) {
             out.timing = timing.finish();
-            out.pending.emplace(make_pending(host().token, out.timing));
+            out.pending.emplace(make_pending(1, 0, out.timing));
         } else {
             out.timing = timing.finish();
         }
@@ -353,14 +385,64 @@ struct ProgramImpl {
         const auto started = Clock::now();
         runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed);
         session_dirty = true;
-        executor.decode_step(*session, static_cast<std::uint32_t>(lane.last_token), position);
         bind_mask(masks);
-        sample_next(static_cast<std::int32_t>(position + 1), ops::kSamplePurposeDecode);
+        // A round yields at most one token more than it has drafts, so the drafts stay under the
+        // round's output budget (the Engine's output limit and thinking budget); the drafter's
+        // block must lie inside the context. The vocabulary mask of a round (the thinking marker
+        // after the thinking budget applied) is one mask for every position of the round, which each
+        // row's sampler launch applies, so a masked round speculates like any other.
+        const std::uint32_t remaining = budgets[0].generated_tokens_remaining;
+        const std::uint32_t drafts =
+            lane.speculate && remaining >= 2 && position + executor.draft_width() + 1 <= kv_capacity
+                ? std::min(draft_tokens, remaining - 1)
+                : 0;
+        std::uint32_t produced = 1;
+        std::uint32_t rows     = 0;
+        if (drafts != 0) {
+            produced = speculative_round(position, drafts);
+            rows     = produced;
+        } else {
+            executor.decode_step(*session, static_cast<std::uint32_t>(lane.last_token), position);
+            sample_rows(1, static_cast<std::int32_t>(position + 1), ops::kSamplePurposeDecode);
+            if (draft_tokens != 0) { ++lane.speculative.fallback_steps; }
+        }
         timing.begin_wait();
         device.synchronize();
         timing.end_wait();
         lane.timings.decode_seconds += seconds_since(started);
-        return make_pending(host().token, timing.finish());
+        return make_pending(produced, rows, timing.finish());
+    }
+
+    // One speculative round at `position` (the session's length): the drafter proposes `drafts`
+    // tokens after the newest token, the target verifies that token and the drafts as one call, and
+    // every row's token is sampled as a plain decode round at its position samples it. Draft i
+    // stands when the token sampled after the rows before it equals it. The round yields the
+    // sampled tokens of the rows through the first draft that does not stand (all of them when every
+    // draft does), which are the tokens plain decoding yields, and commits those rows. Returns the
+    // token count; the tokens are in host().tokens once the stream has drained.
+    std::uint32_t speculative_round(std::int64_t position, std::uint32_t drafts) {
+        std::int32_t proposed[kMaxRoundTokens];
+        float confidence[kMaxRoundTokens];
+        executor.draft(*session, lane.last_token, std::span(proposed, drafts),
+                       std::span(confidence, drafts));
+        std::uint32_t fed[kMaxRoundTokens];
+        std::int32_t greedy[kMaxRoundTokens];
+        fed[0] = static_cast<std::uint32_t>(lane.last_token);
+        for (std::uint32_t i = 0; i < drafts; ++i) {
+            fed[i + 1] = static_cast<std::uint32_t>(proposed[i]);
+        }
+        executor.verify(*session, std::span<const std::uint32_t>(fed, drafts + 1), position,
+                        std::span(greedy, drafts + 1));
+        sample_rows(drafts + 1, static_cast<std::int32_t>(position + 1), ops::kSamplePurposeDecode);
+        device.synchronize();
+        std::uint32_t accepted = 0;
+        while (accepted < drafts && host().tokens[accepted] == proposed[accepted]) { ++accepted; }
+        SpeculativeStats& stats = lane.speculative;
+        ++stats.rounds;
+        stats.drafted_tokens += drafts;
+        stats.accepted_tokens += accepted;
+        for (std::uint32_t i = 0; i < accepted; ++i) { ++stats.accepted_per_position[i]; }
+        return accepted + 1;
     }
 
     // Runs the sequence's newest token and all but the last of the forced tokens through the model
@@ -422,7 +504,8 @@ struct ProgramImpl {
                         runtime::CommitObservation observation, runtime::ExecutionTiming* failed) {
         runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Post, failed);
         const bool valid_batch = valid_pending(pending);
-        const TokenId token    = pending.token_;
+        const auto tokens      = pending.tokens_;
+        const auto count       = static_cast<std::uint32_t>(pending.count_);
         pending.owner_         = nullptr;
         if (!valid_batch || decisions.size() != 1) {
             if (valid_batch) { release(); }
@@ -432,7 +515,9 @@ struct ProgramImpl {
         const bool discarded                    = decision.cancelled || decision.failed;
         if ((decision.cancelled && decision.failed) ||
             (discarded && (decision.accepted_tokens != 0 || !decision.terminal)) ||
-            (!discarded && decision.accepted_tokens != 1) || decision.prefix_execution_split_after) {
+            (!discarded && (decision.accepted_tokens == 0 || decision.accepted_tokens > count ||
+                            (!decision.terminal && decision.accepted_tokens != count))) ||
+            decision.prefix_execution_split_after) {
             release();
             throw std::logic_error("pending transaction decision is invalid");
         }
@@ -442,6 +527,7 @@ struct ProgramImpl {
         CommitRowResult& row = out.rows[0];
         if (discarded) {
             row.timings     = lane.timings;
+            row.speculative = lane.speculative;
             row.disposition = decision.failed ? runtime::CommitDisposition::FailedReleased
                                               : runtime::CommitDisposition::CancelledReleased;
             release();
@@ -449,13 +535,20 @@ struct ProgramImpl {
             lane.lifecycle  = Lifecycle::Finishable;
             row.disposition = runtime::CommitDisposition::Finishable;
         } else {
+            // Everything the round verified past the accepted rows lies beyond the new length and
+            // is rewritten by the next round.
+            if (lane.pending_rows != 0) { executor.commit(*session, decision.accepted_tokens); }
             lane.lifecycle  = Lifecycle::Active;
-            lane.last_token = token;
+            lane.last_token = tokens[decision.accepted_tokens - 1];
             row.disposition = runtime::CommitDisposition::Active;
         }
         if (!discarded && observation == runtime::CommitObservation::AllRows) {
-            row.timings = lane.timings;
+            row.timings     = lane.timings;
+            row.speculative = lane.speculative;
         }
+        row.speculative_counters = {lane.speculative.rounds, lane.speculative.drafted_tokens,
+                                    lane.speculative.accepted_tokens,
+                                    lane.speculative.fallback_steps};
         out.timing = timing.finish();
         return out;
     }
@@ -477,7 +570,8 @@ struct ProgramImpl {
         if (!valid(sequence) || lane.pending_open || lane.lifecycle != Lifecycle::Finishable) {
             return out;
         }
-        out.timings = lane.timings;
+        out.timings     = lane.timings;
+        out.speculative = std::move(lane.speculative);
         release();
         out.status = runtime::ConsumeStatus::Consumed;
         return out;
@@ -486,7 +580,8 @@ struct ProgramImpl {
     AbortResult abort(SequenceHandle sequence) noexcept {
         AbortResult out;
         if (!valid(sequence) || lane.pending_open) { return out; }
-        out.timings = lane.timings;
+        out.timings     = lane.timings;
+        out.speculative = lane.speculative;
         try {
             device.synchronize();
         } catch (...) { return out; }
