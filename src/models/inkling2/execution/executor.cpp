@@ -1624,7 +1624,11 @@ void Executor::Impl::experts_vector(const LPlan& p, const Call& c, kern::Residua
         auto* fixed  = static_cast<unsigned long long*>(
             chunk_ws->alloc_bytes(std::size_t(t) * hidden * 8).data);
         const int active = std::min(pairs, experts);
-        const int chunk  = t <= 1 ? 1 : t <= 2 ? 2 : t <= 4 ? 4 : 8;  // an expert's columns per pass
+        // An expert's columns per pass over its rows. Rows route to mostly different experts (one or
+        // two columns each), and the wider passes (4, 8) cost registers and occupancy for columns
+        // that are not there: verification of 5 to 8 rows ran 4 to 6 ms faster at 2 than at 8.
+        // Experts with more columns take further passes; every column's arithmetic is the same.
+        const int chunk = t <= 1 ? 1 : 2;
         cudaMemsetAsync(fixed, 0, std::size_t(t) * hidden * 8, stream);
         ops::gguf::MoeOutput rows;
         rows.f32 = gu;
