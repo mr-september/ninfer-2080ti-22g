@@ -22,7 +22,8 @@ struct RenderedChat {
 // Inkling-2-Mini's chat_template.jinja. The template has no generation prompt: the prompt ends
 // after the last message and the model writes its own `<|message_model|>` header. It renders
 // assistant history as `<|message_model|>` blocks closed by `<|content_model_end_sampling|>`, and
-// its `reasoning_effort` defaults to 0.9. Developer messages are rendered as system messages.
+// its `reasoning_effort` defaults to 0.9. Developer messages are rendered as system messages. A
+// tool choice of none renders no tool declarations; calls and results in the history still render.
 // Vision, continuation of a final assistant message and preserve_thinking have no template
 // support and are rejected.
 class CompiledChatTemplate {

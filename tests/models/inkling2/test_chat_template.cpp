@@ -141,6 +141,7 @@ int main() {
             options.chat_template_kwargs_json =
                 Json{{"reasoning_effort", golden["reasoning_effort_string"]}}.dump();
         }
+        options.tool_choice_none = golden.value("tool_choice_none", false);
         for (const auto& tool : golden.value("tools", Json::array())) {
             options.tool_jsons.push_back(tool.dump());
         }

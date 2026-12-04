@@ -147,7 +147,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         if (!message.tool_call_id.empty()) value["tool_call_id"] = message.tool_call_id;
         context["messages"].push_back(std::move(value));
     }
-    if (!options.tool_jsons.empty()) {
+    if (!options.tool_jsons.empty() && !options.tool_choice_none) {
         context["tools"] = Json::array();
         for (const std::string& tool : options.tool_jsons) {
             context["tools"].push_back(Json::parse(tool));

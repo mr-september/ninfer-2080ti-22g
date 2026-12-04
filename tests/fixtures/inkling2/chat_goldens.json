@@ -1481,6 +1481,229 @@
    ]
   },
   {
+   "name": "tool choice none",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use tools."
+    },
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather by city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "name": "search",
+     "description": "Zoek über alles — 搜索",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       },
+       "opts": {
+        "type": "object",
+        "properties": {
+         "z": {
+          "type": "number"
+         },
+         "a": {
+          "type": "boolean"
+         }
+        }
+       }
+      }
+     }
+    }
+   ],
+   "tool_choice_none": true,
+   "expected_text": "<|message_system|><|content_text|>Use tools.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Weather in Paris?<|end_message|>",
+   "expected_ids": [
+    200002,
+    200004,
+    1795,
+    152804,
+    13,
+    200010,
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200004,
+    35120,
+    149881,
+    152717,
+    30,
+    200010
+   ]
+  },
+  {
+   "name": "tool choice none with tool history",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Need the weather.",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "name": "get_weather",
+       "arguments_json": "{\"city\":\"Paris\"}"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "Sunny, 21C",
+     "tool_call_id": "c1"
+    },
+    {
+     "role": "user",
+     "content": "Summarise without calling anything."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather by city",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "tool_choice_none": true,
+   "expected_text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Weather in Paris?<|end_message|><|message_model|><|content_thinking|>Need the weather.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>Sunny, 21C<|end_message|><|message_user|><|content_text|>Summarise without calling anything.<|end_message|>",
+   "expected_ids": [
+    200002,
+    200004,
+    34182,
+    279,
+    154554,
+    150628,
+    25,
+    220,
+    15,
+    13,
+    24,
+    200010,
+    200000,
+    200004,
+    35120,
+    149881,
+    152717,
+    30,
+    200010,
+    200001,
+    200008,
+    33175,
+    149876,
+    154046,
+    13,
+    200010,
+    200001,
+    832,
+    62,
+    30847,
+    200049,
+    90,
+    1,
+    930,
+    1,
+    25,
+    1,
+    832,
+    62,
+    30847,
+    1,
+    11,
+    1,
+    70747,
+    1,
+    25,
+    90,
+    1,
+    2958,
+    1,
+    25,
+    1,
+    3967,
+    1,
+    92,
+    92,
+    200010,
+    200006,
+    200003,
+    832,
+    62,
+    30847,
+    200004,
+    61574,
+    11,
+    220,
+    68251,
+    34,
+    200010,
+    200000,
+    200004,
+    31488,
+    1227,
+    150471,
+    164685,
+    153672,
+    13,
+    200010
+   ]
+  },
+  {
    "name": "tool call numbers",
    "messages": [
     {

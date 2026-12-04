@@ -106,9 +106,10 @@ StopPolicy merge_stop_policy(const qfi::Tokenizer& tokenizer, const StopPolicy& 
     return result;
 }
 
-// The names the prompt declares: `function.name` of an OpenAI tool, or `name` of a bare one.
+// The names the prompt declares: `function.name` of an OpenAI tool, or `name` of a bare one; none
+// when the tool choice is none, which leaves the declarations out of the prompt.
 std::shared_ptr<const frontend::DeclaredTools>
-declared_tools(const std::vector<std::string>& tool_jsons) {
+declared_tools(const std::vector<std::string>& tool_jsons, bool choice_none) {
     auto tools = std::make_shared<frontend::DeclaredTools>();
     for (const std::string& text : tool_jsons) {
         const auto tool         = Json::parse(text, nullptr, false);
@@ -120,7 +121,7 @@ declared_tools(const std::vector<std::string>& tool_jsons) {
             throw std::invalid_argument(
                 "a tool declaration must be an object with a function name");
         }
-        tools->names.push_back(declaration->at("name").get<std::string>());
+        if (!choice_none) { tools->names.push_back(declaration->at("name").get<std::string>()); }
     }
     return tools;
 }
@@ -231,7 +232,7 @@ const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_-
 PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
     qfi::check_preparation_control(control);
     const auto start    = Clock::now();
-    auto tools          = declared_tools(input.options.tool_jsons);
+    auto tools          = declared_tools(input.options.tool_jsons, input.options.tool_choice_none);
     const auto rendered = impl_->chat_template.render(input.messages, input.options, control);
     const auto tokenize_started = Clock::now();
     auto ids = impl_->encode_prompt(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
@@ -250,7 +251,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     qfi::check_preparation_control(control);
-    (void)declared_tools(input.options.tool_jsons);
+    (void)declared_tools(input.options.tool_jsons, input.options.tool_choice_none);
     const auto rendered = impl_->chat_template.render(input.messages, input.options, control);
     const auto count    = checked_token_count(
         impl_->encode_prompt(rendered, std::numeric_limits<std::size_t>::max()).size());
@@ -297,9 +298,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         throw RequestError::unsupported_parameter(
             "response_format", "Inkling-2-Mini does not support output constraints");
     }
-    if (tool_choice.mode != ToolChoiceMode::Auto || tool_choice.allowed_names) {
+    if (tool_choice.mode == ToolChoiceMode::Required || tool_choice.allowed_names) {
         throw RequestError::unsupported_parameter(
-            "tool_choice", "Inkling-2-Mini supports only automatic tool choice");
+            "tool_choice", "Inkling-2-Mini supports only automatic tool choice and none");
     }
     if (!tool_choice.parallel) {
         throw RequestError::unsupported_parameter(

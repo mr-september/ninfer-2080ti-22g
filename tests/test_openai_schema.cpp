@@ -414,8 +414,12 @@ int test_tools() {
     body["parallel_tool_calls"]  = false;
     const OpenAIChatRequest none = parse(body);
     failures += check(!none.generation.uses_tools() &&
-                          prompt(none.generation).options.tool_jsons.size() == 1,
-                      "tool_choice none keeps declarations in the prompt");
+                          prompt(none.generation).options.tool_jsons.size() == 1 &&
+                          prompt(none.generation).options.tool_choice_none,
+                      "tool_choice none keeps declarations in the prompt and marks the choice");
+    body["tool_choice"] = "auto";
+    failures += check(!prompt(parse(body).generation).options.tool_choice_none,
+                      "an automatic tool choice does not mark the prompt");
 
     body["tool_choice"] = "required";
     failures += check(parse(body).generation.tool_choice.mode == ToolChoiceMode::Required,

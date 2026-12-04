@@ -393,8 +393,9 @@ int test_tools() {
     body["tools"][0]["defer_loading"] = true;
     body["tools"][0]["allowed_callers"] = Json::array({"code_execution"});
     const GenerationRequest disabled    = parse(body).generation;
-    failures += check(!disabled.uses_tools() && prompt(disabled).options.tool_jsons.size() == 1,
-                      "tool_choice:none keeps prompt declarations");
+    failures += check(!disabled.uses_tools() && prompt(disabled).options.tool_jsons.size() == 1 &&
+                          prompt(disabled).options.tool_choice_none,
+                      "tool_choice:none keeps prompt declarations and marks the choice");
 
     body                = base_request();
     body["tools"]       = Json::array({ordinary_tool()});

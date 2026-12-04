@@ -640,10 +640,11 @@ int run_tests() {
         expect(throws_unsupported(
                    [&] {
                        (void)frontend.make_output_session(
-                           prompt, {}, {}, {}, {}, {.mode = ninfer::ToolChoiceMode::None});
+                           prompt, {}, {}, {}, {},
+                           {.mode = ninfer::ToolChoiceMode::Auto, .allowed_names = std::vector<std::string>{"f"}});
                    },
                    "tool_choice"),
-               "tool_choice none is refused until the template can omit the tools");
+               "a named tool choice is refused as tool_choice");
         expect(throws_unsupported(
                    [&] {
                        (void)frontend.make_output_session(prompt, {}, {}, {}, {},
@@ -659,6 +660,37 @@ int run_tests() {
         tools.options.tool_jsons  = {R"({"type":"function"})"};
         expect(throws_invalid([&] { (void)frontend.prepare(tools); }),
                "a nameless tool declaration is refused");
+    }
+
+    // tool_choice none declares no tools: a call the model writes anyway is content text.
+    {
+        ninfer::PromptInput input;
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {{.text = "x"}}});
+        input.options.tool_jsons        = {std::string(kWeather)};
+        input.options.tool_choice_none = true;
+        const auto prompt = frontend.prepare(input);
+        auto session      = frontend.make_output_session(prompt, {}, {}, {}, {},
+                                                         {.mode = ninfer::ToolChoiceMode::None});
+        const auto r      = run(session,
+                                env.script("<|message_model|>get_weather<|content_invoke_tool_json|>"
+                                           "{\"name\":\"get_weather\",\"args\":{}}<|end_message|>"),
+                                4);
+        expect_eq(r.events, "C:{\"name\":\"get_weather\",\"args\":{}}|", "tool call under none");
+        expect(r.calls.empty() && !r.error &&
+                   r.diagnostics.fallback_reason == ninfer::ToolCallParseFallbackReason::UndeclaredTool,
+               "tool call under none is not a call");
+        input.options.tool_choice_none = false;
+        auto declared                  = frontend.make_output_session(frontend.prepare(input), {});
+        const auto d                   = run(declared,
+                                             env.script("<|message_model|>get_weather<|content_invoke_tool_json|>"
+                                                        "{\"name\":\"get_weather\",\"args\":{}}<|end_message|>"),
+                                             4);
+        expect(d.calls.size() == 1, "the same stream is a call when the tool is declared");
+        ninfer::PromptInput nameless = input;
+        nameless.options.tool_jsons  = {R"({"type":"function"})"};
+        nameless.options.tool_choice_none = true;
+        expect(throws_invalid([&] { (void)frontend.prepare(nameless); }),
+               "a nameless declaration is refused under none too");
     }
 
     // Prompt surface.

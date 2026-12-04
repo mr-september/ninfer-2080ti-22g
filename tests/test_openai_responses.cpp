@@ -625,6 +625,9 @@ int test_tools_and_effective_subset() {
     failures += check(disabled.prompt.generation.tool_choice.mode == ToolChoiceMode::None &&
                           !disabled.prompt.generation.uses_tools(),
                       "tool_choice none disables generation tools without deleting their echo");
+    failures += check(to_prompt_input(disabled.prompt.generation, ResolvedPromptSemantics{}, {})
+                          .options.tool_choice_none,
+                      "Responses tool_choice none marks the prompt");
 
     const Json ordered = Json::parse(
         R"({"model":"m","input":"probe","tools":[{"type":"function","name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}]})");

@@ -144,6 +144,30 @@ CASES = [
         ],
     },
     {
+        # tool_choice none renders as if no tools were declared (vLLM's exclude-tools-when-none);
+        # the history's calls and results still render.
+        "name": "tool choice none",
+        "tools": [WEATHER, SEARCH_BARE],
+        "tool_choice_none": True,
+        "messages": [{"role": "system", "content": "Use tools."}, {"role": "user", "content": "Weather in Paris?"}],
+    },
+    {
+        "name": "tool choice none with tool history",
+        "tools": [WEATHER],
+        "tool_choice_none": True,
+        "messages": [
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "Need the weather.",
+                "tool_calls": [call("c1", "get_weather", {"city": "Paris"})],
+            },
+            {"role": "tool", "content": "Sunny, 21C", "tool_call_id": "c1"},
+            {"role": "user", "content": "Summarise without calling anything."},
+        ],
+    },
+    {
         "name": "tool call numbers",
         "messages": [
             {"role": "user", "content": "x"},
@@ -267,15 +291,18 @@ def main(pack, output):
             kwargs["reasoning_effort"] = effort
         hf_messages = [hf_message(m, role_map) for m in case["messages"]]
         tools = case.get("tools")
+        hf_tools = None if case.get("tool_choice_none") else tools
         entry = {"name": case["name"], "messages": [golden_message(m) for m in case["messages"]]}
         if tools:
             entry["tools"] = tools
+        if case.get("tool_choice_none"):
+            entry["tool_choice_none"] = True
         for key in ("reasoning_effort", "reasoning_effort_number", "reasoning_effort_string", "enable_thinking"):
             if key in case:
                 entry[key] = case[key]
         try:
-            text = tok.apply_chat_template(hf_messages, tools=tools, tokenize=False, **kwargs)
-            ids = tok.apply_chat_template(hf_messages, tools=tools, tokenize=True, return_dict=True, **kwargs)["input_ids"]
+            text = tok.apply_chat_template(hf_messages, tools=hf_tools, tokenize=False, **kwargs)
+            ids = tok.apply_chat_template(hf_messages, tools=hf_tools, tokenize=True, return_dict=True, **kwargs)["input_ids"]
         except Exception as error:
             if not case.get("error"):
                 raise RuntimeError(f"{case['name']}: unexpected error {error!r}")

@@ -498,6 +498,10 @@ struct PromptOptions {
     std::string chat_template_kwargs_json;
     bool add_vision_id = false;
     std::vector<std::string> tool_jsons;
+    // The request's tool choice is none. A family whose template can leave the declarations out
+    // (Inkling-2-Mini, as vLLM does) renders no tools and declares none to the output session;
+    // Qwen renders the declarations regardless and suppresses calls when output is parsed.
+    bool tool_choice_none = false;
 };
 
 enum class PromptCacheMarkerKind : std::uint8_t {
