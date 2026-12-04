@@ -58,10 +58,16 @@ artifact::MaterializationPlan LoadPlan::placement(Device cuda) const {
         throw artifact::ArtifactError("weight placement requires the selected GPU");
     }
     std::vector<artifact::PlacementRequest> requests;
-    for (const auto& pending : impl_->pending) {
-        for (const auto& part : pending.reference.binding.parts) {
-            const std::size_t tail =
-                is_gguf(impl_->reader->geometry(part.object).format) ? kRowTail : 0;
+    for (std::size_t i = 0; i < impl_->pending.size(); ++i) {
+        for (const auto& part : impl_->pending[i].reference.binding.parts) {
+            const auto format = impl_->reader->geometry(part.object).format;
+            std::size_t tail  = is_gguf(format) ? kRowTail : 0;
+            if (i == impl_->weights.text.output_head.index && is_gguf(format)) {
+                // The head's rows are not a whole number of 128-row tiles: the matrix kernel's
+                // last tile reads up to 127 rows past the object.
+                const auto block = gguf_block_shape(format);
+                tail += 127 * std::size_t(impl_->config.hidden_size / block.elements) * block.bytes;
+            }
             requests.push_back({part.object, cuda, artifact::HostAccess::CpuOnly, tail});
         }
     }
