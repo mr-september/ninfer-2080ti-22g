@@ -134,11 +134,11 @@ std::string serve_usage_text(const char* argv0) {
            "[--device-state-slots N] [--host-context-mib N] "
            "[--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8] [--spec none|mtp|dflash|dflash2] [--draft-tokens "
+           "[--kv-dtype bf16|int8] [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens "
            "N] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
            "[--vision] [--vision-max-item-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
-           "[--chat-template FILE | --artifact-chat-template] [--lm-head-draft|--no-lm-head-draft] "
+           "[--chat-template FILE | --artifact-chat-template] [--lm-head-draft|--no-lm-head-draft] [--residual-edit FILE] "
            "[--no-thinking] [--reasoning-effort NAME|NUMBER] [--preserve-thinking] "
            "[--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
@@ -321,6 +321,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.speculative_explicit = true;
             options.speculative.backend =
                 product::parse_speculative_backend(require_value("--spec"));
+        } else if (arg == "--residual-edit") {
+            options.residual_edit = require_value("--residual-edit");
         } else if (arg == "--draft-tokens") {
             options.speculative_explicit     = true;
             options.speculative.draft_tokens = static_cast<std::uint32_t>(

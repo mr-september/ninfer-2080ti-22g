@@ -18,10 +18,25 @@ Startup::Startup(const artifact::Reader& reader, const EngineOptions& options, D
     if (options.max_concurrency > 1)
         throw std::invalid_argument("Inkling-2 serves one sequence at a time; max_concurrency must be 1");
     if (options.enable_vision) throw std::invalid_argument("Inkling-2 does not support vision input");
-    if (options.speculative.backend != SpeculativeBackend::None)
-        throw std::invalid_argument("Inkling-2 does not support speculative decoding");
+    const SpeculativeOptions& speculative = options.speculative;
+    if (speculative.backend != SpeculativeBackend::None &&
+        speculative.backend != SpeculativeBackend::DSpark)
+        throw std::invalid_argument("Inkling-2 drafts with its DSpark drafter only (--spec dspark)");
+    if (speculative.backend == SpeculativeBackend::None && speculative.draft_tokens != 0)
+        throw std::invalid_argument("draft_tokens requires the DSpark drafter");
     source_.emplace(plan_load(reader_, selection_));
     profile = execution::describe_model(*source_);
+    if (speculative.backend == SpeculativeBackend::DSpark) {
+        const std::uint32_t chunk = options.prefill_chunk ? options.prefill_chunk : execution::kPrefillChunk;
+        const std::uint32_t most  = profile->config.dspark->block_size - 1;
+        if (speculative.draft_tokens == 0 || speculative.draft_tokens > most)
+            throw std::invalid_argument("DSpark draft_tokens must be in [1," + std::to_string(most) +
+                                        "]");
+        if (speculative.proposal_head != ProposalHead::Full)
+            throw std::invalid_argument("DSpark has no optimized proposal head");
+        if (chunk < speculative.draft_tokens + 1)
+            throw std::invalid_argument("prefill_chunk must hold the anchor and the drafts");
+    }
     placements_.push_back(
         {WeightPlacement::Resident, source_->placement(device).device_capacity_bytes});
 }

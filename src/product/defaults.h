@@ -72,6 +72,12 @@ inline void select_chat_template(EngineOptions& engine, const std::filesystem::p
     engine.chat_template_source_name = kDefaultChatTemplateName;
 }
 
+// DSpark draft width of Inkling-2-Mini (anchor + this many drafts verified per round). Widths 1 to 3
+// measure within noise of each other on the 2080 Ti; 2 is the default (port/m6/engine-seam.md).
+inline constexpr std::uint32_t kDefaultDsparkDraftTokens = 2;
+// Drafts per round the verification supports: kVerifyRows - 1 (the call cost jumps at 5 rows).
+inline constexpr std::uint32_t kMaximumDsparkDraftTokens = 7;
+
 // MTP draft window: best for code (acceptance 79% at 3); prose prefers 1 to 2.
 inline constexpr std::uint32_t kDefaultDraftTokens = 3;
 

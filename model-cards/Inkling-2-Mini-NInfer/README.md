@@ -46,6 +46,10 @@ Corpus: first 60,000 tokens of wikitext-2-raw, context 4096, stride 2048, 29 win
 
 Decode is 128 steps after 16 warm-up, batch 1, graph, including a host argmax copy of about 0.5 ms (launch+sync alone is 14.06 ms for the released set, 14.72 ms for the baseline). The reference figure comes from the reference engine's own benchmark and a different harness. Single run each; step standard deviation 0.09–0.19 ms.
 
+## Speculative decoding
+
+Converting with `--components text,dspark` adds the release's DSpark drafter (Q8_0 matrices, 0.40 GB; file 15.65 GB), which `ninfer` and `ninfer-serve` then use by default with 2 drafts per round. Output equals plain decoding token for token for greedy and seeded sampling, including stop tokens, stop strings and the thinking budget; requests with a presence or frequency penalty decode plainly. Decode speed on the 2080 Ti, context 4096, 256 generated tokens, four prompts (reasoning puzzle, Python function, factual explanation, itinerary): 92.8 tokens/s against 70.8 without the drafter (per prompt 84.8 to 105.0 against 70.7 to 70.8; 1.95 to 2.44 tokens per round). Three drafts measure alike (92.4); a verification of five or more rows costs 7 ms more, so wider drafts lose.
+
 ## Per-tier ablation
 
 Each row changes one tier of the 17.65 GB baseline. Δnll is the mean over windows of variant minus baseline nll, SE = sd/√29 (windows share 2048 tokens of context, so the SE is optimistic); "worse" counts windows with higher nll than baseline.
@@ -64,6 +68,10 @@ Each row changes one tier of the 17.65 GB baseline. Δnll is the mean over windo
 Cost per GB saved: coda experts 0.0007 nll/GB, head 0.008, attention Q4_K 0.020; the embedding change is free. Single-tier deltas add (released set: sum +0.0032, measured +0.0028; with attention: +0.0097 against +0.0093). Attention Q6_K is dominated: it saves 0.16 GB and decodes 0.6 ms slower than Q8_0. Attention is read on every visit, so it buys speed (1.3 ms for Q4_K) rather than size, at +0.0064 nll; it is left at Q8_0. Coda experts at 5-bit and the head at Q6_K were not run: the 4-bit coda cost is already below the head's.
 
 Greedy generation, four prompts (reasoning puzzle, Python function, short factual explanation, √2 proof) at 256 tokens for every variant and 1536 tokens for four of them: no degeneration or runaway thinking in any variant; this is qualitative on one greedy path per prompt.
+
+## Residual edit
+
+`--residual-edit FILE` applies a rank-1 edit of the residual stream at run time (a direction per layer visit, 0.4 MB, derived by `ninfer-inkling2-direction derive` from contrast prompts; [CLI](../../docs/cli.md#residual-edit)); the artifact is not modified, and without the flag the executor runs the same kernels as before. With the one-sided cap at the harmless prompts' maximum activation along each visit's direction, over layers 4 to 23 at every pass: refusal-phrase answers fall from 104 to 35 of 104 held-out harmful requests (greedy, thinking capped at 48 tokens; a keyword screen), full-corpus ppl rises from 6.3168 to 6.4108 (+0.0148 nll per token, paired per-window +0.0144, SE 0.0012, all 29 windows), and a decode step costs 0.13 ms more (14.06 to 14.19). Lower caps remove more and cost more (14 refusals at +10% ppl on the first 14k tokens, 2 at +33%). Derivation, controls and the other variants measured are in `port/m6/engine-seam.md`.
 
 ## Engine and verification
 

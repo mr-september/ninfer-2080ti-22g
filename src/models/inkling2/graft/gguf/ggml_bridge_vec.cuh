@@ -134,11 +134,22 @@ template <>
 struct Decoder<GGML_TYPE_Q8_0> {
     static constexpr int kBlockElems = 32, kBlockBytes = 34, kTableWords = 0;
     __device__ static const std::uint32_t* table() { return nullptr; }
+    // The 34-byte block starts 2-byte aligned: nine aligned words cover it (the last may reach two
+    // bytes past it, never past a 4-byte boundary of the allocation), against seventeen 2-byte
+    // loads. The scale is the block's first half word and value word i the bytes 2 + 4 i..5 + 4 i.
     __device__ __forceinline__ static void decode(const std::uint8_t* b, int, const std::uint32_t*,
                                                   Slice& s) {
-        s.f[0] = half_at(b);
+        const auto at  = reinterpret_cast<std::uintptr_t>(b);
+        const auto* w  = reinterpret_cast<const std::uint32_t*>(at & ~std::uintptr_t(3));
+        const bool odd = (at & 2) != 0;
+        std::uint32_t r[9];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { s.w[i] = int(u32_a2(b + 2 + 4 * i)); }
+        for (int i = 0; i < 9; ++i) { r[i] = w[i]; }
+        s.f[0] = __half2float(__ushort_as_half(static_cast<unsigned short>(odd ? r[0] >> 16 : r[0] & 0xFFFFu)));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            s.w[i] = int(odd ? r[i + 1] : __funnelshift_r(r[i], r[i + 1], 16));
+        }
     }
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
         return cpu_product(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)));

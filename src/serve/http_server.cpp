@@ -511,6 +511,8 @@ void HttpServer::attach(GenerationService& service) {
     const ninfer::RuntimeStats baseline = service.runtime_stats();
     // The service may have lowered the default context to fit free device memory.
     options_.max_context                = service.options().max_context;
+    // The family's own default effort (Inkling-2-Mini: medium) is chosen by the service.
+    options_.default_reasoning_effort   = service.options().default_reasoning_effort;
     public_model_id_                    = resolve_public_model_id(options_, load.model_name);
     service_                            = &service;
     metrics_.configure(public_model_id_, service.engine_options(), memory, baseline);

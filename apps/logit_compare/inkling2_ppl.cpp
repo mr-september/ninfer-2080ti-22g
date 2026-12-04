@@ -4,8 +4,10 @@
 //        [--kv-dtype f16|mxfp8] [--cap-targets N] [--trace N]
 //        [--prefill] [--chunk N]   score windows through Executor::prefill (rows per call N)
 //        [--fingerprint N]         FNV hash of the logits of N decode steps (decode-path identity)
+//        [--fingerprint-mixed P D] FNV hash of the logits of a P-row prefill (every row), then D decode steps
 //        [--compare N] [--reference-rows M]   prefill vs decode (or vs M-row prefill calls) logits
 //        [--bench N]               prefill timing of N tokens
+//        [--residual-edit FILE]    run with the rank-1 residual edit of FILE
 // <ids-file> holds whitespace-separated token ids (no text tokenization here: the pinned
 // parity corpus ids are fed directly, so port and donor runs score the identical stream).
 // Windowing and scoring mirror apps/perplexity/evaluation.cpp exactly (shared source):
@@ -54,10 +56,13 @@ int main(int argc, char** argv) {
     std::string output;
     bool mxfp8_kv = false;  // --kv-dtype mxfp8: the release's KV format on full-attention visits
     std::uint64_t fingerprint_steps = 0;  // --fingerprint N: hash the logits of N decode steps, then exit
+    std::uint64_t mixed_prefill     = 0;  // --fingerprint-mixed P D: hash the logits of a P-row prefill, then D decode steps
+    std::uint64_t mixed_decode      = 0;
     std::uint64_t compare_rows      = 0;  // --compare N: prefill vs decode logits of the first N tokens, then exit
     std::uint64_t bench_rows        = 0;  // --bench N: time prefill of the first N tokens (no scoring), then exit
     bool prefill = false;                 // --prefill: score each window through Executor::prefill
     std::uint32_t chunk = 0;              // --chunk N: rows per call (kPrefillChunk with --prefill/--compare)
+    std::filesystem::path edit_path;      // --residual-edit FILE
     std::uint32_t reference_rows = 0;     // --reference-rows M: --compare against prefill calls of M rows, not decode
     for (int i = 3; i < argc; ++i) {
         const std::string option = argv[i];
@@ -75,11 +80,16 @@ int main(int argc, char** argv) {
             else if (dtype != "f16") { throw std::invalid_argument("--kv-dtype must be f16 or mxfp8"); }
         }
         else if (option == "--fingerprint") { fingerprint_steps = std::stoull(value()); }
+        else if (option == "--fingerprint-mixed") {
+            mixed_prefill = std::stoull(value());
+            mixed_decode  = std::stoull(value());
+        }
         else if (option == "--compare") { compare_rows = std::stoull(value()); }
         else if (option == "--prefill") { prefill = true; }
         else if (option == "--bench") { bench_rows = std::stoull(value()); }
         else if (option == "--chunk") { chunk = std::stoul(value()); }
         else if (option == "--reference-rows") { reference_rows = std::stoul(value()); }
+        else if (option == "--residual-edit") { edit_path = value(); }
         else if (option == "--output") { output = value(); }
         else { throw std::invalid_argument("unknown option: " + option); }
     }
@@ -105,14 +115,20 @@ int main(int argc, char** argv) {
     const auto model = models::inkling2::materialize_model(
         models::inkling2::resolve_load(std::move(plan), device.device()), device);
     stage("executor");
-    const bool uses_prefill = prefill || compare_rows != 0 || bench_rows != 0;
+    const bool uses_prefill = prefill || compare_rows != 0 || bench_rows != 0 || mixed_prefill != 0;
     if (chunk == 0) {
         chunk = uses_prefill ? models::inkling2::execution::kPrefillChunk
                              : models::inkling2::execution::kVerifyRows;
     }
     if (prefill && cap_targets != 0) { throw std::invalid_argument("--prefill does not take --cap-targets"); }
+    std::shared_ptr<const models::inkling2::ResidualEdit> edit;
+    if (!edit_path.empty()) {
+        edit = std::make_shared<const models::inkling2::ResidualEdit>(
+            models::inkling2::read_residual_edit(edit_path, config));
+    }
     models::inkling2::execution::Executor executor(config, model->weight_data(), device,
-                                                   device.stream(), context, mxfp8_kv, chunk);
+                                                   device.stream(), context, mxfp8_kv, chunk,
+                                                   edit);
 
     // The donor head is cut to the unpadded vocabulary; executor.logits() honors that cut.
     std::vector<__nv_bfloat16> logits(std::size_t(config.unpadded_vocab_size));
@@ -135,6 +151,34 @@ int main(int argc, char** argv) {
         }
         std::printf("fingerprint %016llx steps %llu\n", static_cast<unsigned long long>(hash),
                     static_cast<unsigned long long>(fingerprint_steps));
+        return 0;
+    }
+    if (mixed_prefill != 0) {
+        // Bit-identity probe for a prefill followed by decode steps on one session.
+        if (mixed_prefill + mixed_decode > tokens.size() || mixed_prefill + mixed_decode > context) {
+            throw std::invalid_argument("--fingerprint-mixed exceeds the ids stream or --context");
+        }
+        auto session       = executor.make_session();
+        std::uint64_t hash = 1469598103934665603ull;
+        const auto fold    = [&](const void* data, std::size_t count) {
+            const auto* bytes = static_cast<const unsigned char*>(data);
+            for (std::size_t b = 0; b < count; ++b) { hash = (hash ^ bytes[b]) * 1099511628211ull; }
+        };
+        std::vector<__nv_bfloat16> rows;
+        executor.prefill(*session, std::span<const std::uint32_t>(tokens.data(), mixed_prefill), 0, 0,
+                         [&](std::size_t, std::size_t count, const void* device_logits) {
+                             rows.resize(count * logits.size());
+                             cudaMemcpy(rows.data(), device_logits, rows.size() * 2, cudaMemcpyDeviceToHost);
+                             fold(rows.data(), rows.size() * 2);
+                         });
+        for (std::uint64_t i = 0; i < mixed_decode; ++i) {
+            executor.decode_step(*session, tokens[mixed_prefill + i], std::int64_t(mixed_prefill + i));
+            cudaStreamSynchronize(device.stream());
+            cudaMemcpy(logits.data(), executor.logits(), logits.size() * 2, cudaMemcpyDeviceToHost);
+            fold(logits.data(), logits.size() * 2);
+        }
+        std::printf("fingerprint %016llx prefill %llu decode %llu\n", static_cast<unsigned long long>(hash),
+                    static_cast<unsigned long long>(mixed_prefill), static_cast<unsigned long long>(mixed_decode));
         return 0;
     }
     // -log p(next) of one row of bf16 logits (the scoring of both paths).

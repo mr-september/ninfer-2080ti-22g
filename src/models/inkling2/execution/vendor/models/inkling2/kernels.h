@@ -289,6 +289,12 @@ void residual(const ResidualArgs& args, cudaStream_t stream);
 // residual(), whose reads of the ring it would otherwise overwrite.
 void keep_products(const ResidualArgs& args, int begin, int end, cudaStream_t stream);
 
+// state[t] -= scale a direction for rows 0..rows-1 (FP32 rows of `hidden` values, `direction` unit
+// length), with a = state[t] . direction - offset, clipped below at zero when `cap`: the rank-1
+// edit of the residual stream.
+void project_out(float* state, const float* direction, float scale, float offset, bool cap, int rows,
+                 int hidden, cudaStream_t stream);
+
 // A prompt chunk's history: the raw inputs of its rows [begin, end) (FP32 rows `stride` apart,
 // `channels` wide) into their slots of one sequence's ring (position: the row's logical one).
 void keep_history(const float* x, std::int64_t stride, int channels, const std::int32_t* positions,

@@ -74,8 +74,8 @@ std::string usage_text(const char* argv0) {
            "N]\n"
            "       [--device N]\n"
            "       [--kv-dtype bf16|int8]\n"
-           "       [--spec none|mtp|dflash|dflash2] [--draft-tokens N]\n"
-           "       [--lm-head-draft | --no-lm-head-draft]\n"
+           "       [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens N]\n"
+           "       [--lm-head-draft | --no-lm-head-draft] [--residual-edit FILE]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
@@ -100,6 +100,12 @@ std::string usage_text(const char* argv0) {
            "larger media is downscaled, and a smaller N shrinks the Vision workspace.\n"
            "--thinking-budget caps model-origin thinking tokens; inserted control tokens count "
            "toward --max-new.\n"
+           "--spec dspark (Inkling-2-Mini's own drafter, the default when the artifact carries "
+           "it) takes --draft-tokens 1..7 (default 2); it speculates when the request has no penalties and "
+           "yields the tokens plain decoding would.\n"
+           "--residual-edit FILE (Inkling-2-Mini) applies a rank-1 edit of the residual stream, "
+           "h -= s (h.r) r, over the layer range and with the scale stored in FILE; without it the "
+           "model runs unedited.\n"
            "--reasoning-effort NUMBER (0..0.99) is for Inkling-2-Mini, whose default is medium "
            "(0.7; none 0, minimal 0.1, low 0.2, high 0.9, xhigh and max 0.99). Level 0 (and "
            "--no-thinking) does not stop that model from reasoning briefly; reasoning counts "
@@ -169,6 +175,8 @@ Options parse_options(int argc, char** argv) {
             options.speculative_explicit     = true;
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
             draft_tokens_explicit            = true;
+        } else if (arg == "--residual-edit") {
+            options.residual_edit = value(arg);
         } else if (arg == "--lm-head-draft") {
             options.speculative_explicit      = true;
             options.speculative.proposal_head = ProposalHead::Optimized;

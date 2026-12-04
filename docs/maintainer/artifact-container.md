@@ -196,7 +196,8 @@ Framing 版本已经确定 JSON 语法，根记录直接使用上述字段。完
 ### 4.2 组件记录
 
 `components` 的键是组件 ID。`text` 是主模型；当前可选组件使用 `vision`、`mtp`、`dflash`、
-`dflash2`。新的实际架构或后端可以使用同一记录结构，由对应编译代码解释其 ID 和 config。
+`dflash2`；Inkling-2 另有 `dspark`（草稿器，config 为 Inkling2DSpark，target 为 text）。
+新的实际架构或后端可以使用同一记录结构，由对应编译代码解释其 ID 和 config。
 
 | 字段 | 类型 / 必需性 | 含义 |
 |---|---|---|

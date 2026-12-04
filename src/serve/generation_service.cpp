@@ -334,8 +334,8 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     : options_(std::move(options)) {
     ninfer::EngineOptions engine_options;
     engine_options.artifact_path            = options_.artifact_path;
-    // Inkling-2 has its own chat template and no speculative decoding: unless a flag chose
-    // otherwise, it takes the artifact's template and runs without a draft.
+    // Inkling-2 has its own chat template and its own drafter: unless a flag chose otherwise, it
+    // takes the artifact's template and speculates with its DSpark drafter when it has one.
     const bool inkling2 = product::artifact_architecture(options_.artifact_path) ==
                           models::Architecture::Inkling2;
     inkling2_ = inkling2;
@@ -358,12 +358,12 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
     engine_options.prefill_chunk            = options_.prefill_chunk;
     engine_options.kv_cache                 = options_.kv_cache;
+    engine_options.residual_edit            = options_.residual_edit;
     engine_options.enable_vision            = options_.enable_vision;
     engine_options.vision_max_item_tokens   = options_.vision_max_item_tokens;
     engine_options.use_cuda_graph           = options_.use_cuda_graph;
-    engine_options.speculative = inkling2 && !options_.speculative_explicit
-                                     ? ninfer::SpeculativeOptions{}
-                                     : options_.speculative;
+    engine_options.speculative = product::resolve_speculative(
+        options_.artifact_path, options_.speculative, options_.speculative_explicit);
     engine_options.context_cache            = options_.context_cache;
     engine_options.context_cost.preset_path = options_.context_cost_presets;
     engine_options.media_cache_bytes        = options_.media_cache_bytes;

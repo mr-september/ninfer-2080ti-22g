@@ -2,6 +2,7 @@
 
 #include "models/inkling2/execution/profile.h"
 #include "models/inkling2/program/program.h"
+#include "models/inkling2/residual_edit.h"
 #include "ninfer/ops/sampling.h"
 
 #include <cstddef>
@@ -24,6 +25,8 @@ struct SequencePlanImpl {
     std::uint32_t capacity    = 0;
     std::uint32_t kv_capacity = 0;
     std::uint32_t chunk       = 0;
+    std::uint32_t draft_tokens = 0; // DSpark drafts per round; 0: plain decoding
+    std::shared_ptr<const ResidualEdit> residual_edit; // null: no edit
     std::size_t session_bytes = 0;
     std::size_t scratch_bytes = 0;
     std::size_t device_reservation_bytes = 0;

@@ -350,8 +350,8 @@ int main(int argc, char** argv) {
 
         ninfer::EngineOptions engine_options;
         engine_options.artifact_path      = cli.artifact_path;
-        // Inkling-2 has its own chat template and no speculative decoding: unless a flag chose
-        // otherwise, it takes the artifact's template and runs without a draft.
+        // Inkling-2 has its own chat template and its own drafter: unless a flag chose otherwise,
+        // it takes the artifact's template and speculates with its DSpark drafter when it has one.
         ninfer::product::select_chat_template(
             engine_options, cli.chat_template_path,
             cli.artifact_chat_template || (inkling2 && cli.chat_template_path.empty()));
@@ -360,8 +360,9 @@ int main(int argc, char** argv) {
         engine_options.kv_capacity        = cli.kv_capacity;
         engine_options.prefill_chunk      = cli.prefill_chunk;
         engine_options.kv_cache           = cli.kv_cache;
-        engine_options.speculative =
-            inkling2 && !cli.speculative_explicit ? ninfer::SpeculativeOptions{} : cli.speculative;
+        engine_options.speculative = ninfer::product::resolve_speculative(
+            cli.artifact_path, cli.speculative, cli.speculative_explicit);
+        engine_options.residual_edit      = cli.residual_edit;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_max_item_tokens = cli.vision_max_item_tokens;
         engine_options.use_cuda_graph     = cli.use_cuda_graph;

@@ -789,6 +789,9 @@ void validate_target_options(const execution::ModelProfile& profile, DeviceConte
                                         std::to_string(kDFlashDecodeMaximumDrafts) + "]");
         }
         break;
+    case SpeculativeBackend::DSpark:
+    case SpeculativeBackend::DSpine:
+        throw std::invalid_argument("Qwen3.5 does not support this speculative backend");
     }
     if (device.compute_capability() != core::CurrentArchTraits::compute_capability) {
         throw std::invalid_argument(

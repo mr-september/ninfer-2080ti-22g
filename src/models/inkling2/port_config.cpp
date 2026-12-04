@@ -166,4 +166,66 @@ Config config_from_directory(const artifact::Directory& directory) {
     return out;
 }
 
+DSparkConfig dspark_config_from_directory(const artifact::Directory& directory, const Config& text) {
+    const auto& config = directory.component("dspark").config;
+    for (std::string_view name :
+         {"model_type", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim",
+          "intermediate_size", "block_size", "markov_rank", "sliding_window_size", "rope_theta",
+          "rms_norm_eps", "layer_types", "target_layer_ids"}) {
+        if (!config.contains(name)) {
+            throw ArtifactError(std::string("dspark config: missing member ") + std::string(name));
+        }
+    }
+    if (artifact::require_id(config.at("model_type"), "dspark model_type") != "inkling2_dspark") {
+        throw ArtifactError("dspark config: model_type must be inkling2_dspark");
+    }
+    DSparkConfig out;
+    out.num_hidden_layers   = dimension(config, "num_hidden_layers");
+    out.num_attention_heads = dimension(config, "num_attention_heads");
+    out.num_key_value_heads = dimension(config, "num_key_value_heads");
+    out.head_dim            = dimension(config, "head_dim");
+    out.intermediate_size   = dimension(config, "intermediate_size");
+    out.block_size          = dimension(config, "block_size");
+    out.markov_rank         = dimension(config, "markov_rank");
+    out.sliding_window      = dimension(config, "sliding_window_size");
+    out.rope_theta          = positive_float(config, "rope_theta");
+    out.rms_norm_eps        = positive_float(config, "rms_norm_eps");
+
+    const auto& types = config.at("layer_types");
+    if (!types.is_array() || types.size() != out.num_hidden_layers) {
+        throw ArtifactError("dspark config: layer_types must name every layer");
+    }
+    for (const auto& entry : types) {
+        const auto name = artifact::require_id(entry, "dspark layer_types entry");
+        if (name != "full_attention" && name != "sliding_attention") {
+            throw ArtifactError("dspark config: layer_types entry must be full_attention or "
+                                "sliding_attention");
+        }
+        out.full_attention.push_back(name == "full_attention");
+    }
+    const auto& targets = config.at("target_layer_ids");
+    if (!targets.is_array() || targets.size() < 2) {
+        throw ArtifactError("dspark config: target_layer_ids must name its taps");
+    }
+    for (const auto& target : targets) {
+        out.target_visits.push_back(integer(target, "dspark target_layer_ids entry"));
+    }
+    const std::uint64_t visits = text.loop.visits_per_token(text.num_hidden_layers);
+    for (std::size_t i = 0; i < out.target_visits.size(); ++i) {
+        if (i > 0 && out.target_visits[i] <= out.target_visits[i - 1]) {
+            throw ArtifactError("dspark config: target_layer_ids must ascend");
+        }
+    }
+    const std::uint32_t group = out.num_attention_heads / out.num_key_value_heads;
+    if (out.target_visits.back() != visits || out.target_visits.front() == 0 ||
+        out.target_visits.size() > 8 || out.num_hidden_layers + 1 > 8 ||
+        out.head_dim != text.head_dim || out.num_key_value_heads != text.num_key_value_heads ||
+        out.num_attention_heads != text.num_attention_heads || group == 0 || group > 4 ||
+        out.num_attention_heads != group * out.num_key_value_heads || out.block_size < 2 ||
+        out.block_size > 8 || out.markov_rank != 256 || out.intermediate_size % 32 != 0) {
+        throw ArtifactError("dspark config: geometry outside the implemented kernels");
+    }
+    return out;
+}
+
 } // namespace ninfer::models::inkling2

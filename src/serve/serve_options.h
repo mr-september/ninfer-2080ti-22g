@@ -51,6 +51,7 @@ struct ServeOptions {
     int device                             = 0;
     KvCacheStorage kv_cache                = product::default_kv_cache();
     SpeculativeOptions speculative         = product::default_speculative();
+    std::filesystem::path residual_edit; // --residual-edit FILE (Inkling-2-Mini)
     bool speculative_explicit              = false; // --spec, --draft-tokens or --lm-head-draft given
     ContextCacheOptions context_cache;
     bool enable_vision      = false;

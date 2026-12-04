@@ -3,6 +3,7 @@
 #include "models/registry.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -56,6 +57,26 @@ struct MoeConfig {
     float situ_linear_beta            = 0;
 };
 
+// The release's DSpark drafter (component `dspark`): `num_hidden_layers` non-causal blocks over a block
+// of `block_size` rows (the anchor, then mask rows), each projecting the target's tapped hidden states
+// into its own keys and values, then a recurrent Markov head of rank `markov_rank` that corrects the
+// target head's logits draft by draft. `target_visits` are the visits whose input it taps; the last
+// is the visit count: the final hidden state, after every visit.
+struct DSparkConfig {
+    std::uint32_t num_hidden_layers   = 0;
+    std::uint32_t num_attention_heads = 0;
+    std::uint32_t num_key_value_heads = 0;
+    std::uint32_t head_dim            = 0;
+    std::uint32_t intermediate_size   = 0;
+    std::uint32_t block_size          = 0;
+    std::uint32_t markov_rank         = 0;
+    std::uint32_t sliding_window      = 0;
+    float rope_theta                  = 0;
+    float rms_norm_eps                = 0;
+    std::vector<bool> full_attention;
+    std::vector<std::uint32_t> target_visits;
+};
+
 struct Config {
     Architecture architecture = Architecture::Inkling2;
     std::uint32_t hidden_size             = 0;
@@ -80,6 +101,9 @@ struct Config {
     LoopConfig loop;
     MoeConfig moe;
 
+    // Set when the model loads with the DSpark drafter (LoadOptions::speculative).
+    std::optional<DSparkConfig> dspark;
+
     [[nodiscard]] std::uint64_t query_width() const noexcept {
         return std::uint64_t(num_attention_heads) * head_dim;
     }
@@ -93,5 +117,10 @@ struct Config {
 
 // Reads components.text.config from an artifact directory written by tools/convert (inkling2 recipe).
 [[nodiscard]] Config config_from_directory(const artifact::Directory&);
+
+// Reads components.dspark.config against the text config; throws ArtifactError for a geometry the
+// drafter kernels do not implement.
+[[nodiscard]] DSparkConfig dspark_config_from_directory(const artifact::Directory&,
+                                                        const Config& text);
 
 } // namespace ninfer::models::inkling2
