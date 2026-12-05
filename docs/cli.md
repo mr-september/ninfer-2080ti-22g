@@ -191,7 +191,17 @@ Only one speculative backend can be enabled per Engine. The measured configurati
   --prompt "What is 17 * 23? Answer briefly." --greedy --max-new 400
 ```
 
-For this family the CLI renders prompts with the artifact's own chat template (unless `--chat-template` names a file) and speculates with the artifact's own DSpark drafter when it carries one (an artifact converted with `--components text,dspark`; see [DSpark](#dspark)); otherwise it decodes plainly. `--spec none` turns the drafter off, `--spec mtp|dflash|dflash2` is rejected at startup. `--vision`, `--grammar-file`, `--json-object`, `--json-schema-file`, `--regex` and `--choice` are rejected with an error naming the missing support. Thinking cannot be turned off: `--reasoning-effort none|minimal|low|medium|high|xhigh|max` (levels 0, 0.1, 0.2, 0.7, 0.9, 0.99, 0.99) or a number in [0, 0.99] sets the effort the chat template carries, default `medium` (0.7, against the template's 0.9); `--no-thinking` and effort 0 select level 0, after which the model still usually writes a short thought. Reasoning streams to stderr and counts toward `--max-new`. `--thinking-budget N` is enforced: after N model tokens inside thinking messages the Engine appends a short closing text and `<|end_message|>` and masks the thinking marker for the rest of the response, so the model answers.
+For this family the CLI renders prompts with the artifact's own chat template (unless `--chat-template` names a file) and speculates with the artifact's own DSpark drafter when it carries one (an artifact converted with `--components text,dspark`; see [DSpark](#dspark)); otherwise it decodes plainly. `--spec none` turns the drafter off, `--spec mtp|dflash|dflash2` is rejected at startup. `--grammar-file`, `--json-object`, `--json-schema-file`, `--regex` and `--choice` are rejected with an error naming the missing support. Thinking cannot be turned off: `--reasoning-effort none|minimal|low|medium|high|xhigh|max` (levels 0, 0.1, 0.2, 0.7, 0.9, 0.99, 0.99) or a number in [0, 0.99] sets the effort the chat template carries, default `medium` (0.7, against the template's 0.9); `--no-thinking` and effort 0 select level 0, after which the model still usually writes a short thought. Reasoning streams to stderr and counts toward `--max-new`. `--thinking-budget N` is enforced: after N model tokens inside thinking messages the Engine appends a short closing text and `<|end_message|>` and masks the thinking marker for the rest of the response, so the model answers.
+
+### Images
+
+`--vision` loads the release's vision tower, which an artifact carries when it was converted with `--components text,vision` (BF16, 0.64 GB; without the component the flag fails at startup). `--image PATH|URL|DATA_URI` (repeatable, with `--prompt`) puts images ahead of the prompt text; a `--messages` file takes image parts as for Qwen. Video is refused.
+
+```bash
+./build/release/apps/ninfer out/inkling2/inkling_2_mini_official.ninfer --vision   --image photo.png --prompt "Describe this image." --max-context 4096 --max-new 400
+```
+
+An image keeps its size and is padded on the right and bottom to whole 40 x 40 pixel cells, one prompt token per cell (an 800 x 600 image is 300 tokens). One image takes at most the least of `--vision-max-item-tokens`, 4096 and `--max-context` cells; a larger image is resized to fit (aspect kept, to whole cells), or refused when the request sets `oversized_image` to `error`. The cells count against `--max-context` and `--max-new` as any prompt tokens. The tower encodes each image at the start of its request's prefill and its rows then replace the placeholders' embeddings in the prefill chunks that carry them; decoding, the DSpark drafter and the residual edit are as for text. Startup plans the tower's buffers (the encode scratch, the patches and the rows) for the largest image the options allow: 159 MiB at 256 cells, 278 MiB at 1,024 and 631 MiB at 4,096, on top of the 0.64 GB of weights. Images are preprocessed on the request thread (no media cache: `--media-cache-mib`, `--media-live-mib` and `--media-preprocess-threads` do not apply).
 
 ### DSpark
 
@@ -229,6 +239,7 @@ The table lists the executable defaults of this build.
 | `--lm-head-draft` / `--no-lm-head-draft` | force the optimized or the full proposal head | automatic: optimized when the artifact has one |
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--vision-max-item-tokens N` | with `--vision`, largest single image or video item in merged tokens (`256..16384`); larger media is downscaled by the processor's resize rule, and a smaller value shrinks the Vision workspace | `16384` |
+| `--image PATH\|URL\|DATA_URI` | with `--prompt` and `--vision`, an image placed ahead of the prompt text; repeatable. A `--messages` file carries its own image parts | none |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--chat-template FILE` | use a local Jinja template | vendored Sharp v22.5.0 |
 | `--artifact-chat-template` | use the template stored in the artifact | off |

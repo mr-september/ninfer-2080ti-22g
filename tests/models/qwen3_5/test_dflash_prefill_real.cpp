@@ -1,3 +1,4 @@
+#include "artifact_component.h"
 #include "core/device.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/program/execution_context.h"
@@ -250,6 +251,10 @@ int main(int argc, char** argv) {
     try {
         const std::string_view backend = argc > 1 ? argv[1] : "dflash2";
         require(backend == "dflash" || backend == "dflash2", "expected dflash or dflash2");
+        if (!ninfer::test::artifact_has_component(artifact, backend)) {
+            std::cout << "skip: the artifact has no " << backend << " component\n";
+            return 77;
+        }
         run(artifact,
             backend == "dflash" ? SpeculativeBackend::DFlash : SpeculativeBackend::DFlash2);
         return 0;

@@ -1,11 +1,10 @@
 #pragma once
 
 // GGML block-format helpers, engine-owned. ninfer's stored-format enum (QType) lives in
-// core/weight.h and carries the donor's formats past the port's own numbering (the ggml block
-// types run 35-52, with GGUF_MXFP4 55 and GGUF_NVFP4 58 outside that run). The inkling2 graft's
-// vendored donor code includes "core/qtype.h" for these helpers; engine artifact/core layers use
-// them for GgufBlocks geometry and admission. Formerly a graft shim; merged here 2026-12-01 when
-// the block-reader port (port/m4/backend-port.md) required them engine-side.
+// core/weight.h and carries the ggml block formats past the engine's own numbering (the ggml block
+// types run 35-52, with GGUF_MXFP4 55 and GGUF_NVFP4 58 outside that run). The Inkling-2 bridge
+// (src/models/inkling2/bridge) includes "core/qtype.h" for these helpers; the artifact and core
+// layers use them for GgufBlocks geometry and admission.
 
 #include "core/weight.h"
 

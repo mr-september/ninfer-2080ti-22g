@@ -4,6 +4,8 @@ Start with the [project README](../README.md) to build NInfer, download a publis
 
 The documents describe one product: dense Qwen3.8-27B on a 22 GB RTX 2080 Ti. Model-side designs for Qwen4Exp, PLE, NF4 and MoE are kept as references for the Qwen4 series; their Ops have no Turing kernels, so they do not run on this GPU.
 
+A second family, Inkling-2-Mini, runs through the same CLI and server on the same card: the [roadmap](plans/inkling2-port-roadmap.md) owns its status, results and remaining work, the [port records](../port/README.md) index the design records, the [model card](../model-cards/Inkling-2-Mini-NInfer/README.md) describes its artifact, and its commands are in [CLI](cli.md#inkling-2-mini) and [HTTP serving](serving.md).
+
 ## User guides
 
 | Document | Purpose |

@@ -213,10 +213,36 @@ int main() {
     options.chat_template_kwargs_json = R"({"messages":[]})";
     reject("kwargs overriding messages", options);
     {
+        // An image part is the template's own image block, one placeholder token each, ahead of or
+        // between the text parts; video and an image in an assistant message are refused.
         auto media = user;
-        media[0].parts.push_back({.kind = ninfer::MessagePartKind::Media});
-        if (!throws_unsupported([&] { (void)chat.render(media, {}); }, "messages")) {
-            fail("media is not reported as an unsupported messages parameter");
+        media[0].parts.insert(media[0].parts.begin(),
+                              {.kind = ninfer::MessagePartKind::Media,
+                               .media = {.kind = ninfer::MediaKind::Image}});
+        const auto rendered = chat.render(media, {});
+        const std::string tail =
+            "<|message_user|><|content_image|><|unused_200054|><|end_message|>"
+            "<|message_user|><|content_text|>x<|end_message|>";
+        if (rendered.images != 1 || !rendered.text.ends_with(tail)) {
+            fail("an image part did not render as the template's image block: " + rendered.text);
+        }
+        media[0].parts.push_back(media[0].parts.front());
+        if (chat.render(media, {}).images != 2) fail("two image parts did not render as two images");
+        auto video = user;
+        video[0].parts.push_back({.kind  = ninfer::MessagePartKind::Media,
+                                  .media = {.kind = ninfer::MediaKind::Video}});
+        if (!throws_unsupported([&] { (void)chat.render(video, {}); }, "messages")) {
+            fail("video is not reported as an unsupported messages parameter");
+        }
+        auto assistant = media;
+        assistant[0].role = ninfer::ChatRole::Assistant;
+        if (!throws_invalid([&] { (void)chat.render(assistant, {}); })) {
+            fail("accepted: an image in an assistant message");
+        }
+        auto system = media;
+        system[0].role = ninfer::ChatRole::System;
+        if (!throws_invalid([&] { (void)chat.render(system, {}); })) {
+            fail("accepted: an image in a system message");
         }
         if (!throws_invalid([&] { (void)chat.render({}, {}); })) fail("accepted: no messages");
     }

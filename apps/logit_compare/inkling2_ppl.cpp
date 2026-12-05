@@ -1,4 +1,4 @@
-// inkling2_ppl: teacher-forced perplexity over a token-id stream through the M3 executor.
+// inkling2_ppl: teacher-forced perplexity over a token-id stream through the Executor.
 //
 // Usage: inkling2_ppl <artifact-dir> <ids-file> [--context N] [--stride N] [--output file]
 //        [--kv-dtype f16|mxfp8] [--cap-targets N] [--trace N]

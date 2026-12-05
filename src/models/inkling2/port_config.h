@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -77,6 +78,34 @@ struct DSparkConfig {
     std::vector<std::uint32_t> target_visits;
 };
 
+// The release's vision tower (component `vision`): a ViT over 20 x 20 patches with a class row, learned
+// position rows of a posemb_grid x posemb_grid grid (resized to each image), 2D-rotated heads and
+// layer scales, then 2 x 2 patch merging and a two-matrix GELU projector to the text width. An image
+// is at most max_image_tokens merged cells (larger images are resized to fit).
+struct VisionConfig {
+    std::uint32_t hidden_size         = 0;
+    std::uint32_t num_hidden_layers   = 0;
+    std::uint32_t num_attention_heads = 0;
+    std::uint32_t intermediate_size   = 0;
+    std::uint32_t patch_size          = 0;
+    std::uint32_t merge_size          = 0;
+    std::uint32_t projection_hidden   = 0;
+    std::uint32_t posemb_grid         = 0;
+    std::uint32_t text_hidden_size    = 0;
+    std::uint32_t max_image_tokens    = 0;
+    float layer_norm_eps              = 0;
+    float rope_theta                  = 0;
+    std::string image_token;          // the placeholder the chat template writes for an image
+
+    [[nodiscard]] std::uint32_t head_dim() const noexcept { return hidden_size / num_attention_heads; }
+    [[nodiscard]] std::uint64_t patch_features() const noexcept {
+        return std::uint64_t(3) * patch_size * patch_size;
+    }
+    [[nodiscard]] std::uint64_t merged_features() const noexcept {
+        return std::uint64_t(hidden_size) * merge_size * merge_size;
+    }
+};
+
 struct Config {
     Architecture architecture = Architecture::Inkling2;
     std::uint32_t hidden_size             = 0;
@@ -104,6 +133,9 @@ struct Config {
     // Set when the model loads with the DSpark drafter (LoadOptions::speculative).
     std::optional<DSparkConfig> dspark;
 
+    // Set when the model loads with the vision tower (LoadOptions::vision).
+    std::optional<VisionConfig> vision;
+
     [[nodiscard]] std::uint64_t query_width() const noexcept {
         return std::uint64_t(num_attention_heads) * head_dim;
     }
@@ -117,6 +149,11 @@ struct Config {
 
 // Reads components.text.config from an artifact directory written by tools/convert (inkling2 recipe).
 [[nodiscard]] Config config_from_directory(const artifact::Directory&);
+
+// Reads components.vision.config against the text config; throws ArtifactError for a geometry the
+// tower's kernels do not implement.
+[[nodiscard]] VisionConfig vision_config_from_directory(const artifact::Directory&,
+                                                        const Config& text);
 
 // Reads components.dspark.config against the text config; throws ArtifactError for a geometry the
 // drafter kernels do not implement.

@@ -127,7 +127,7 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2 (Inkling-2: text,dspark)",
+        help="comma-separated text,vision,mtp,dflash,dflash2 (Inkling-2: text,vision,dspark)",
     )
     parser.add_argument(
         "--resource",
@@ -188,8 +188,10 @@ def main(argv=None):
             drafter_tier = tiers.pop("drafter", "q8_0")
             if tiers and not pack:
                 raise ValueError("--tier applies to the official Inkling-2 pack only")
-            if set(components) - {"text", "dspark"}:
-                raise ValueError("the Inkling-2 path has the components text and dspark")
+            if set(components) - {"text", "vision", "dspark"}:
+                raise ValueError("the Inkling-2 path has the components text, vision and dspark")
+            if "vision" in components and not pack:
+                raise ValueError("--components vision requires the official Inkling-2 checkpoint")
             if "dspark" in components and "dspark" not in paths:
                 raise ValueError("--components dspark requires --source dspark=PATH")
             if "dspark" in paths and "dspark" not in components:
@@ -207,6 +209,7 @@ def main(argv=None):
                 resource_dir=resources,
                 resource_overrides=overrides,
                 drafter=drafter,
+                vision="vision" in components,
             )
             sources = {"tiers": base.tiers} if pack else {}
             recipe = Recipe(model)

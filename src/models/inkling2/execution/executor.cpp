@@ -5,6 +5,8 @@
 // authoritative transcription); GGUF-side storage plumbing is replaced by per-session planes.
 #include "models/inkling2/execution/executor.h"
 
+#include "models/inkling2/execution/vision.h"
+
 #include "models/inkling2/kernels.h"  // vendored (vendor/ is first on this target's include path)
 
 #include "core/arena.h"
@@ -17,7 +19,7 @@
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/weight_input.h"
-#include "ops/linear/gguf/gguf_linear.h"  // graft: vendored donor GGUF reader backend
+#include "ops/linear/gguf/gguf_linear.h"  // the ggml-derived block-quant reader (bridge/)
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -302,6 +304,14 @@ std::size_t Session::device_bytes() const noexcept {
            store->spark_kv.size() + store->spark_contexts.size();
 }
 
+std::size_t vision_device_bytes(const VisionConfig& vc, std::uint32_t max_patches) {
+    const std::size_t cells = std::size_t(max_patches) / (vc.merge_size * vc.merge_size);
+    // The tower's workspace, the patches, and the rows (at least a chunk's, which stage a piece).
+    return round_up(VisionTower::workspace_bytes(vc, max_patches), 256) +
+           round_up(std::size_t(max_patches) * vc.patch_features() * 2, 256) +
+           round_up(std::max(cells, std::size_t(kPrefillChunk)) * vc.text_hidden_size * 2, 256);
+}
+
 std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, bool mxfp8_kv,
                                  std::uint32_t max_rows) {
     const auto layers = visit_layers(cfg);
@@ -404,6 +414,12 @@ struct Executor::Impl {
     };
     std::unique_ptr<Spark> spark;
 
+    // The vision tower (vision_max_patches > 0): its scratch arena, an image's patches and its rows
+    // (also the staging of an image piece on its way into a chunk's states).
+    std::unique_ptr<VisionTower> tower;
+    DeviceBuffer vision_backing, d_patches, d_image_rows;
+    std::optional<DeviceArena> vision_ws;
+
     // The rank-1 residual edit (null: none), its directions on the device, the entry each visit
     // applies (-1: none), and the state probe.
     std::shared_ptr<const ResidualEdit> edit;
@@ -429,7 +445,7 @@ struct Executor::Impl {
 
     Impl(const Config& cfg, std::span<const BoundWeight> weights, DeviceContext& device,
          cudaStream_t s, std::uint32_t max_context, bool mxfp8, std::uint32_t rows,
-         std::shared_ptr<const ResidualEdit> residual_edit)
+         std::shared_ptr<const ResidualEdit> residual_edit, std::uint32_t vision_max_patches)
         : config(cfg), bound(weights), stream(s), dev(device.device()),
           view(device.execution_view()),
           hidden(int(cfg.hidden_size)), q_heads(int(cfg.num_attention_heads)),
@@ -493,8 +509,7 @@ struct Executor::Impl {
         identity = DeviceBuffer(dev, id.size() * 4);
         cudaMemcpy(identity.data(), id.data(), id.size() * 4, cudaMemcpyHostToDevice);
 
-        graphs_enabled = std::getenv("INK2_NO_GRAPHS") == nullptr &&
-                         std::getenv("INK2_EXEC_DEBUG") == nullptr;
+        graphs_enabled = std::getenv("INK2_NO_GRAPHS") == nullptr;
         if (s != view.stream()) { graphs_enabled = false; }  // capture requires one stream
         expert_tables.reserve(2 * std::size_t(config.num_hidden_layers));
 
@@ -508,6 +523,58 @@ struct Executor::Impl {
         if (config.dspark) { plan_spark(); }
         plan_chunk_space();
         if (spark) { fold_head_into_table(); }
+        if (vision_max_patches > 0) { plan_vision(vision_max_patches); }
+    }
+
+    // ---- The vision tower: its scratch, an image's patches and the rows it makes ----------------
+
+    void plan_vision(std::uint32_t max_patches) {
+        if (!config.vision) {
+            throw std::invalid_argument("inkling2 executor: images need the model's vision tower");
+        }
+        const VisionConfig& vc = *config.vision;
+        tower = std::make_unique<VisionTower>(vc, bound, max_patches);
+        const std::size_t cells = std::size_t(max_patches) / (vc.merge_size * vc.merge_size);
+        vision_backing = DeviceBuffer(dev, VisionTower::workspace_bytes(vc, max_patches));
+        vision_ws.emplace(DeviceSpan{vision_backing.data(), vision_backing.size()});
+        d_patches    = DeviceBuffer(dev, std::size_t(max_patches) * vc.patch_features() * 2);
+        d_image_rows = DeviceBuffer(dev, std::max(cells, std::size_t(max_rows)) * hidden * 2);
+    }
+
+    std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                               std::span<std::uint16_t> rows) {
+        if (!tower) { throw std::invalid_argument("inkling2 encode_image: no vision tower"); }
+        const VisionConfig& vc   = *config.vision;
+        const std::uint32_t span = VisionTower::span_rows(grid_w, grid_h);
+        if (grid_w <= 0 || grid_h <= 0 || grid_w % 2 != 0 || grid_h % 2 != 0 ||
+            std::uint64_t(grid_w) * std::uint64_t(grid_h) > tower->max_patches() ||
+            patches.size() != std::size_t(grid_w) * grid_h * vc.patch_features() ||
+            span > vc.max_image_tokens || rows.size() < std::size_t(span) * hidden) {
+            throw std::invalid_argument("inkling2 encode_image: invalid image");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_patches.data(), patches.data(), patches.size() * 2,
+                                   cudaMemcpyHostToDevice, stream));
+        vision_ws->reset();
+        tower->encode(static_cast<const __nv_bfloat16*>(d_patches.data()), grid_w, grid_h,
+                      static_cast<__nv_bfloat16*>(d_image_rows.data()), *vision_ws, stream);
+        CUDA_CHECK(cudaMemcpyAsync(rows.data(), d_image_rows.data(), std::size_t(span) * hidden * 2,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        return span;
+    }
+
+    // Checks a call's images against its t rows.
+    void check_images(std::span<const ImageRows> images, int t) const {
+        std::size_t next = 0;
+        for (const ImageRows& piece : images) {
+            const std::size_t count = piece.embeddings.size() / std::size_t(hidden);
+            if (count == 0 || piece.embeddings.size() % std::size_t(hidden) != 0 || piece.row < next ||
+                piece.row + count > std::size_t(t) || count > std::max<std::size_t>(max_rows, 1)) {
+                throw std::invalid_argument("inkling2 prefill: image rows outside the call, out of "
+                                            "order, or more than a chunk");
+            }
+            next = piece.row + count;
+        }
     }
 
     // The prefill route's scratch. Sizes are the sum of everything one chunk and one visit hold at
@@ -1333,10 +1400,10 @@ struct Executor::Impl {
     void head_rows(const Call& c, bool with_argmax);
     void begin_call(Call& c, int t, bool chunk, int first);
     void stage_rows(std::span<const std::uint32_t> tokens, std::int64_t first);
-    void run_call(Session& session, Call& c);
+    void run_call(Session& session, Call& c, std::span<const ImageRows> images = {});
     void run_chunk(Session& session, std::span<const std::uint32_t> tokens, std::int64_t first,
                    std::size_t logits_from, std::size_t base_row, bool last_chunk,
-                   const LogitSink& sink);
+                   const LogitSink& sink, std::span<const ImageRows> images = {});
     void decode_body(Session& session, int t, bool with_argmax);
     void run_rows(Session& session, std::span<const std::uint32_t> tokens, std::int64_t first,
                   bool with_argmax);
@@ -1557,23 +1624,6 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
         ra.mix     = ffn_mix(c, p, ctl);
         kern::residual(ra, stream);
         if (chunk) { kern::keep_products(ra, keep_begin, t, stream); }
-        static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
-        if (stage_on && !chunk) {
-            // Mirror of reference probe seams (conv rows/out + cur) for L00 bisection (row 0).
-            auto rms_host = [&](const float* p_, std::size_t n) {
-                double s = 0.0;
-                for (std::size_t i = 0; i < n; ++i) s += double(p_[i]) * double(p_[i]);
-                return std::sqrt(s / double(n));
-            };
-            std::vector<float> h(hidden), yh(hidden), mix_h(hidden);
-            cudaMemcpy(yh.data(), y, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            cudaMemcpy(mix_h.data(), c.ffn_f32, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            cudaMemcpy(h.data(), ra.cur, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            printf("[stage] L%02d post-attn pre_conv=%.4f cur=%.4f ffn_mix_raw=%.4f\n",
-                   vp.layer, rms_host(yh.data(), hidden), rms_host(h.data(), hidden),
-                   rms_host(mix_h.data(), hidden));
-            fflush(stdout);
-        }
     }
 
     // 10. FFN-side controller (loop layers), overwriting the FFN planes.
@@ -1685,24 +1735,6 @@ void Executor::Impl::experts_vector(const LPlan& p, const Call& c, kern::Residua
             p.down_type, {p.down_tab, p.down_row_bytes, hidden, width, p.down_aligned16},
             routes, active, 1, top_k, act2, pairs, sum, chunk, stream);
         ra.fixed = fixed;
-    }
-    static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
-    if (stage_on) {  // routing parity dump of row 0 (one line per MoE visit)
-        std::vector<std::int32_t> ridv(top_k);
-        std::vector<float> rwv(top_k), rlv(experts), blv(experts);
-        cudaMemcpy(rwv.data(), rw, std::size_t(top_k) * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(ridv.data(), rid, top_k * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
-        cudaMemcpy(rlv.data(), rl, rlv.size() * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(blv.data(), p.router_bias, blv.size() * sizeof(float), cudaMemcpyDeviceToHost);
-        printf("[route] ids=");
-        for (int k = 0; k < top_k; ++k) printf("%d ", ridv[k]);
-        printf("w=");
-        for (int k = 0; k < top_k; ++k) printf("%.4f ", rwv[k]);
-        std::vector<float> srt(experts);
-        for (int e = 0; e < experts; ++e) srt[e] = 1.f / (1.f + std::exp(-rlv[e])) + blv[e];
-        std::sort(srt.begin(), srt.end(), [](float a, float b) { return a > b; });
-        printf("logit_top1=%.4f top%d_vs_top%d_gap=%.4f\n", srt[0], top_k, top_k + 1,
-               srt[top_k - 1] - srt[top_k]);
     }
 }
 
@@ -1836,7 +1868,7 @@ void Executor::Impl::stage_rows(std::span<const std::uint32_t> tokens, std::int6
 
 // The embedding rows of the staged tokens into state 0, the visits, and the drafter's caches from
 // the rows' taps.
-void Executor::Impl::run_call(Session& session, Call& c) {
+void Executor::Impl::run_call(Session& session, Call& c, std::span<const ImageRows> images) {
     const int t = c.t;
     st          = StateBook{};
     st.cur      = 0;
@@ -1849,20 +1881,19 @@ void Executor::Impl::run_call(Session& session, Call& c) {
         kern::bf16_rows_f32(emb_data, hidden, static_cast<const std::int32_t*>(identity.data()), t,
                             c.state[0], hidden, stream);
         kern::rms_norm(c.state[0], f_embed_norm, hidden, t, eps, nullptr, stream, {}, c.state[0]);
+        // An image's rows take the place of their tokens' rows as the tower made them, without the
+        // norm, a piece at a time through the device rows (each copy ordered after the placement
+        // before it).
+        for (const ImageRows& piece : images) {
+            const int count = int(piece.embeddings.size() / std::size_t(hidden));
+            CUDA_CHECK(cudaMemcpyAsync(d_image_rows.data(), piece.embeddings.data(),
+                                       piece.embeddings.size() * 2, cudaMemcpyHostToDevice, stream));
+            kern::place_rows(static_cast<const __nv_bfloat16*>(d_image_rows.data()), count, hidden,
+                             c.state[0] + std::int64_t(piece.row) * hidden, stream);
+        }
     }
     float* taps = spark ? ws_f32(std::size_t(spark->taps - 1) * std::size_t(c.plane)) : nullptr;
-    static const bool exec_debug = std::getenv("INK2_EXEC_DEBUG") != nullptr;
     for (std::size_t v = 0; v < visits.size(); ++v) {
-        if (exec_debug && !c.chunk) {
-            // Mirror of reference INK2_DEBUG: rms of the first row of the current state at visit start.
-            std::vector<float> h(hidden);
-            cudaMemcpy(h.data(), c.state[st.cur], hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            double s = 0.0;
-            for (float f : h) s += double(f) * double(f);
-            printf("v%03zu L%02up%u rms=%.6f blocks=%zu\n", v, visits[v].layer, visits[v].pass,
-                   std::sqrt(s / double(hidden)), st.blocks.size());
-            fflush(stdout);
-        }
         visit(session, v, c);
         if (state_probe) {
             cudaStreamSynchronize(stream);
@@ -1879,13 +1910,14 @@ void Executor::Impl::run_call(Session& session, Call& c) {
 
 void Executor::Impl::run_chunk(Session& session, std::span<const std::uint32_t> tokens,
                                std::int64_t first, std::size_t logits_from, std::size_t base_row,
-                               bool last_chunk, const LogitSink& sink) {
+                               bool last_chunk, const LogitSink& sink,
+                               std::span<const ImageRows> images) {
     const int t = int(tokens.size());
     auto scope  = chunk_ws->scope();
     stage_rows(tokens, first);
     Call c;
     begin_call(c, t, true, int(first));
-    run_call(session, c);
+    run_call(session, c, images);
     if (logits_from < std::size_t(t) + base_row) {
         head_chunk(c, int(std::max<std::size_t>(logits_from, base_row) - base_row), base_row,
                    last_chunk, sink);
@@ -1936,9 +1968,10 @@ void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> t
 Executor::Executor(const Config& cfg, std::span<const BoundWeight> weights,
                    DeviceContext& device, cudaStream_t stream, std::uint32_t max_context,
                    bool mxfp8_kv, std::uint32_t max_rows,
-                   std::shared_ptr<const ResidualEdit> residual_edit)
+                   std::shared_ptr<const ResidualEdit> residual_edit,
+                   std::uint32_t vision_max_patches)
     : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, mxfp8_kv, max_rows,
-                                  std::move(residual_edit))) {}
+                                  std::move(residual_edit), vision_max_patches)) {}
 
 Executor::~Executor() = default;
 
@@ -2010,7 +2043,8 @@ void Executor::commit(Session& session, std::size_t accepted_rows) {
 }
 
 void Executor::prefill(Session& session, std::span<const std::uint32_t> tokens,
-                       std::int64_t start_pos, std::size_t logits_from, const LogitSink& sink) {
+                       std::int64_t start_pos, std::size_t logits_from, const LogitSink& sink,
+                       std::span<const ImageRows> images) {
     Impl& im            = *impl;
     const std::size_t n = tokens.size();
     if (n == 0) { throw std::invalid_argument("inkling2 prefill: no tokens"); }
@@ -2027,13 +2061,46 @@ void Executor::prefill(Session& session, std::span<const std::uint32_t> tokens,
     if (logits_from > n || (logits_from + 1 < n && !sink)) {
         throw std::invalid_argument("inkling2 prefill: rows beyond the last need a sink");
     }
+    if (!images.empty() && !im.tower) {
+        throw std::invalid_argument("inkling2 prefill: images need the vision tower");
+    }
+    std::size_t image_end = 0;
+    for (const ImageRows& piece : images) {
+        const std::size_t count = piece.embeddings.size() / std::size_t(im.hidden);
+        if (count == 0 || piece.embeddings.size() % std::size_t(im.hidden) != 0 ||
+            piece.row < image_end || piece.row + count > n) {
+            throw std::invalid_argument("inkling2 prefill: image rows outside the prompt or out of order");
+        }
+        image_end = piece.row + count;
+    }
     im.verified_rows = 0;
+    std::vector<ImageRows> in_chunk;
     for (std::size_t at = 0; at < n; at += im.max_rows) {
         const std::size_t rows = std::min<std::size_t>(im.max_rows, n - at);
+        // The pieces of images that fall inside this chunk, rows relative to it.
+        in_chunk.clear();
+        for (const ImageRows& piece : images) {
+            const std::size_t count = piece.embeddings.size() / std::size_t(im.hidden);
+            const std::size_t from = std::max<std::size_t>(piece.row, at);
+            const std::size_t to   = std::min<std::size_t>(piece.row + count, at + rows);
+            if (from < to) {
+                in_chunk.push_back({std::uint32_t(from - at),
+                                    piece.embeddings.subspan((from - piece.row) * std::size_t(im.hidden),
+                                                             (to - from) * std::size_t(im.hidden))});
+            }
+        }
+        im.check_images(in_chunk, int(rows));
         im.run_chunk(session, tokens.subspan(at, rows), start_pos + std::int64_t(at), logits_from, at,
-                     at + rows == n, sink);
+                     at + rows == n, sink, in_chunk);
         session.advance(std::uint32_t(rows));
     }
+}
+
+bool Executor::vision() const noexcept { return impl->tower != nullptr; }
+
+std::uint32_t Executor::encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                                     std::span<std::uint16_t> rows) {
+    return impl->encode_image(patches, grid_w, grid_h, rows);
 }
 
 const void* Executor::logits(std::size_t row) const noexcept {

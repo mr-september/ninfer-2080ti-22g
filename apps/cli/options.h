@@ -25,6 +25,7 @@ struct Options {
     bool json_object = false;
     std::string prompt;
     std::filesystem::path messages_path;
+    std::vector<std::string> image_sources; // --image, repeatable: images ahead of the --prompt text
 
     std::uint32_t max_new        = 128;
     std::uint32_t max_context    = product::kDefaultCliMaxContext;

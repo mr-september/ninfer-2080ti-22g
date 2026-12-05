@@ -3,12 +3,15 @@
 // artifact was converted from); without both the test is skipped. No GPU: plan_load reads the
 // resources without materializing weights.
 #include "artifact/reader.h"
+#include "media/decode/decode.h"
 #include "models/inkling2/frontend/frontend.h"
+#include "models/inkling2/frontend/image.h"
 #include "models/inkling2/frontend/resources.h"
 #include "models/inkling2/load.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -87,6 +90,90 @@ int run() {
                ink::PreparedPromptAccess::view(prompt).token_ids ==
                    user.at("expected_ids").get<std::vector<int>>(),
            "prompt ids of the stored template equal the transformers ids");
+
+    // Images: one placeholder per image in the template's block, expanded to the image's cells, the
+    // patches laid out for the tower; an Engine without a vision tower refuses the request.
+    const std::string image_token = "<|unused_200054|>";
+    const auto vision_frontend    = ink::make_frontend(
+        resources, {.max_context = 4096, .image_token = image_token, .image_cells = 4096},
+        ink::sampling_defaults(resources.generation_config_json));
+    const auto file = std::filesystem::path(NINFER_SOURCE_DIR) / "examples" / "cli" / "media" / "natural_scene.png";
+    const std::string png = read_file(file);
+    ninfer::OwnedMedia media;
+    media.kind  = ninfer::MediaKind::Image;
+    media.bytes.assign(png.begin(), png.end());
+    ninfer::PromptInput with_image;
+    with_image.messages.push_back({.role  = ninfer::ChatRole::User,
+                                   .parts = {{.kind = ninfer::MessagePartKind::Media, .media = media},
+                                             {.text = "What is in the picture?"}}});
+    const auto probe = ninfer::media::decode::inspect_image(
+        {reinterpret_cast<const std::uint8_t*>(png.data()), png.size()}, {});
+    const auto image_plan = ink::frontend::plan_image(probe.width, probe.height, 4096);
+    const auto image_prompt = vision_frontend.prepare(with_image);
+    const auto& data        = ink::PreparedPromptAccess::view(image_prompt);
+    const int placeholder   = resources.tokenizer->encode(image_token).at(0);
+    const auto cells        = std::size_t(image_plan.cells());
+    expect(image_prompt.summary().has_media && data.images.size() == 1 && data.images[0].cells == cells &&
+               data.images[0].grid_w == image_plan.grid_w && data.images[0].grid_h == image_plan.grid_h &&
+               data.images[0].patches != nullptr &&
+               data.images[0].patches->size() == std::size_t(image_plan.grid_w) * image_plan.grid_h * 1200,
+           "an image prompt carries its patches and cells");
+    const std::size_t first = data.images.empty() ? 0 : data.images[0].first_token;
+    expect(!data.images.empty() && first + cells <= data.token_ids.size() &&
+               std::all_of(data.token_ids.begin() + std::ptrdiff_t(first),
+                           data.token_ids.begin() + std::ptrdiff_t(first + cells),
+                           [&](int t) { return t == placeholder; }) &&
+               data.token_ids[first - 1] == resources.tokenizer->encode("<|content_image|>").at(0) &&
+               data.token_ids[first + cells] == resources.tokenizer->encode("<|end_message|>").at(0),
+           "the placeholder's cells sit between <|content_image|> and <|end_message|>");
+    expect(std::count(data.token_ids.begin(), data.token_ids.end(), placeholder) == std::ptrdiff_t(cells),
+           "no other placeholder token in the prompt");
+    expect(image_prompt.preparation_stats().media_items == 1 &&
+               image_prompt.preparation_stats().vision_tokens == cells,
+           "image preparation statistics");
+    expect(vision_frontend.count_tokens(with_image) == data.token_ids.size(),
+           "count_tokens counts the image's cells");
+    // The request text that spells the placeholder stays text.
+    auto spelled = with_image;
+    spelled.messages[0].parts[1].text = image_token;
+    const auto spelled_prompt = vision_frontend.prepare(spelled);
+    expect(std::count(ink::PreparedPromptAccess::view(spelled_prompt).token_ids.begin(),
+                      ink::PreparedPromptAccess::view(spelled_prompt).token_ids.end(), placeholder) ==
+               std::ptrdiff_t(cells),
+           "a literal placeholder in request text is not an image");
+    bool refused = false;
+    try {
+        (void)frontend.prepare(with_image);
+    } catch (const ninfer::RequestError& error) {
+        refused = error.kind() == ninfer::RequestErrorKind::UnsupportedParameter;
+    }
+    expect(refused, "an Engine without vision refuses an image");
+    // A budget below the image's cells resizes it, or refuses it when asked to.
+    const auto small = ink::make_frontend(
+        resources, {.max_context = 4096, .image_token = image_token, .image_cells = 100},
+        ink::sampling_defaults(resources.generation_config_json));
+    const auto resized = small.prepare(with_image);
+    expect(ink::PreparedPromptAccess::view(resized).images.at(0).cells <= 100, "an oversized image is resized");
+    auto strict = with_image;
+    strict.messages[0].parts[0].media.image_resize_policy = ninfer::ImageResizePolicy::RejectOversized;
+    refused = false;
+    try {
+        (void)small.prepare(strict);
+    } catch (const ninfer::RequestError& error) {
+        refused = error.kind() == ninfer::RequestErrorKind::MediaBudgetExceeded;
+    }
+    expect(refused, "an oversized image is refused under RejectOversized");
+    // The context limit applies after the cells are expanded.
+    const auto tight = ink::make_frontend(
+        resources, {.max_context = 64, .image_token = image_token, .image_cells = 4096},
+        ink::sampling_defaults(resources.generation_config_json));
+    refused = false;
+    try {
+        (void)tight.prepare(with_image);
+    } catch (const ninfer::RequestError& error) {
+        refused = error.kind() == ninfer::RequestErrorKind::ContextLengthExceeded;
+    }
+    expect(refused, "the context limit counts an image's cells");
     return failures == 0 ? 0 : 1;
 }
 

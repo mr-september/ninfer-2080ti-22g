@@ -27,3 +27,7 @@ ninfer_add_test(ninfer_inkling2_sequence_plan_test
 ninfer_add_test(ninfer_inkling2_residual_edit_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_residual_edit.cpp"
   LIBRARIES ninfer_model_loading ninfer_core)
+
+ninfer_add_test(ninfer_inkling2_image_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_image.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_core)

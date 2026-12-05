@@ -17,6 +17,9 @@ namespace ninfer::models::inkling2::frontend {
 struct RenderedChat {
     std::string text;
     std::vector<text::ByteSpan> literal_spans;
+    // Images the template rendered, as one placeholder token each, in message order: the media parts
+    // of the messages.
+    std::size_t images = 0;
 };
 
 // Inkling-2-Mini's chat_template.jinja. The template has no generation prompt: the prompt ends
@@ -24,8 +27,10 @@ struct RenderedChat {
 // assistant history as `<|message_model|>` blocks closed by `<|content_model_end_sampling|>`, and
 // its `reasoning_effort` defaults to 0.9. Developer messages are rendered as system messages. A
 // tool choice of none renders no tool declarations; calls and results in the history still render.
-// Vision, continuation of a final assistant message and preserve_thinking have no template
-// support and are rejected.
+// A message with images renders its content as a list of text and image parts, so that each image
+// is the template's `<|content_image|><|unused_200054|><|end_message|>` block (one placeholder token,
+// which the Frontend expands to the image's cells). Video, add_vision_id, continuation of a final
+// assistant message and preserve_thinking have no template support and are rejected.
 class CompiledChatTemplate {
 public:
     [[nodiscard]] static CompiledChatTemplate

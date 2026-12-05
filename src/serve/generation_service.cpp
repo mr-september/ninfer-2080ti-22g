@@ -422,10 +422,6 @@ GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) cons
 
 void GenerationService::refuse_unavailable_media(bool request_has_media) const {
     if (!request_has_media) { return; }
-    if (inkling2_) {
-        throw_request_error(ninfer::RequestError::unsupported_parameter(
-            "messages", "Inkling-2-Mini does not support image or video input"));
-    }
     if (!options_.enable_vision) {
         const std::invalid_argument error("Vision is disabled for this server");
         throw_invalid_input(error, "vision_disabled");

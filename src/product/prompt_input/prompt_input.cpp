@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -271,6 +272,24 @@ PromptInput prompt_from_messages(const std::filesystem::path& path,
         input.messages.push_back(parse_message(root.at(i), i, vision_enabled));
     }
     return input;
+}
+
+void attach_images(PromptInput& input, const std::vector<std::string>& sources) {
+    if (sources.empty()) { return; }
+    ChatMessage* target = nullptr;
+    for (ChatMessage& message : input.messages) {
+        if (message.role == ChatRole::User) { target = &message; }
+    }
+    if (target == nullptr) { throw std::invalid_argument("--image needs a user message"); }
+    std::vector<MessagePart> media;
+    for (std::size_t i = 0; i < sources.size(); ++i) {
+        MessagePart part;
+        part.kind  = MessagePartKind::Media;
+        part.media = acquire_media(Json{{"type", "image"}, {"image", sources[i]}}, MediaKind::Image, 0, i);
+        media.push_back(std::move(part));
+    }
+    target->parts.insert(target->parts.begin(), std::make_move_iterator(media.begin()),
+                         std::make_move_iterator(media.end()));
 }
 
 } // namespace ninfer::product

@@ -15,7 +15,7 @@ tags:
 
 # Inkling-2-Mini-NInfer
 
-Text-only NInfer v3 artifact of `thinkingmachines/Inkling-2-Mini` for one Turing GPU (RTX 2080 Ti, 22 GB, `sm_75`): 15.25 GB, 14.5 ms/token batch-1 decode with CUDA graphs, corpus perplexity within 0.0011 nll of a Q4_K_M GGUF of the same checkpoint that is 3.4 GB larger. The conversion is training-free and starts from the release pack.
+NInfer v3 artifact of `thinkingmachines/Inkling-2-Mini` (text, with optional DSpark drafter and vision components) for one Turing GPU (RTX 2080 Ti, 22 GB, `sm_75`): 15.25 GB, 14.5 ms/token batch-1 decode with CUDA graphs, corpus perplexity within 0.0011 nll of a Q4_K_M GGUF of the same checkpoint that is 3.4 GB larger. The conversion is training-free and starts from the release pack.
 
 ## Model structure that drives the recipe
 
@@ -44,11 +44,21 @@ Corpus: first 60,000 tokens of wikitext-2-raw, context 4096, stride 2048, 29 win
 | **NInfer, released tier set** | **15.25** | **6.3168** | **1.84321** | **14.5** |
 | NInfer, plus Q4_K attention | 14.93 | 6.3566 | 1.84950 | 13.3 |
 
-Decode is 128 steps after 16 warm-up, batch 1, graph, including a host argmax copy of about 0.5 ms (launch+sync alone is 14.06 ms for the released set, 14.72 ms for the baseline). The reference figure comes from the reference engine's own benchmark and a different harness. Single run each; step standard deviation 0.09–0.19 ms.
+The decode column predates the Q8_0 word-load decode, which lowers the step by 0.19 ms (13.97 ms in the graph at 512 tokens of context). Decode is 128 steps after 16 warm-up, batch 1, graph, including a host argmax copy of about 0.5 ms (launch+sync alone is 14.06 ms for the released set, 14.72 ms for the baseline). The reference figure comes from the reference engine's own benchmark and a different harness. Single run each; step standard deviation 0.09–0.19 ms.
 
 ## Speculative decoding
 
-Converting with `--components text,dspark` adds the release's DSpark drafter (Q8_0 matrices, 0.40 GB; file 15.65 GB), which `ninfer` and `ninfer-serve` then use by default with 2 drafts per round. Output equals plain decoding token for token for greedy and seeded sampling, including stop tokens, stop strings and the thinking budget; requests with a presence or frequency penalty decode plainly. Decode speed on the 2080 Ti, context 4096, 256 generated tokens, four prompts (reasoning puzzle, Python function, factual explanation, itinerary): 92.8 tokens/s against 70.8 without the drafter (per prompt 84.8 to 105.0 against 70.7 to 70.8; 1.95 to 2.44 tokens per round). Three drafts measure alike (92.4); a verification of five or more rows costs 7 ms more, so wider drafts lose.
+Converting with `--components text,dspark` adds the release's DSpark drafter (Q8_0 matrices, 0.40 GB; file 15.65 GB), which `ninfer` and `ninfer-serve` then use by default with 2 drafts per round. Output equals plain decoding token for token for greedy and seeded sampling, including stop tokens, stop strings and the thinking budget; requests with a presence or frequency penalty decode plainly. Decode speed on the 2080 Ti, context 4096, 256 generated tokens, four prompts (reasoning puzzle, Python function, factual explanation, itinerary): 97.0 tokens/s against 71.7 without the drafter (per prompt 88.5 to 110.0 against 71.5 to 71.9; 1.95 to 2.44 tokens per round). A verified row costs 2.6 to 3.7 ms (each row routes to mostly different experts); two drafts is the default.
+
+## Image input
+
+Converting with `--components text,vision` (with or without `dspark`) adds the release's vision tower exactly as stored: 422 objects, BF16 matrices and FP32 vectors, 0.64 GB (file 16.29 GB with the drafter); every text and drafter object is byte-identical to the artifact without it. `ninfer --vision` and `ninfer-serve --vision` then take images (`--image`, message image parts, OpenAI/Anthropic image blocks): one prompt token per 40 x 40 pixel cell, at most 4096 cells an image (larger images are resized to fit).
+
+The tower (23 blocks, width 1024, 2D-rotary heads, layer scales, 2 x 2 merge, two-matrix projector) runs with an FP32 residual and BF16 cuBLAS products. Against an independent float64 forward over the release's safetensors (`port/reference/inkling2_vision.py`; semantics are llama.cpp's, the release ships no modeling code), the rows of four images (800 x 600, 800 x 600, 960 x 640, 1600 x 1200) differ by 1.02 to 1.48 percent relative RMS, worst row cosine 0.9953 to 0.9990. That is the noise of the BF16 pipeline itself: a float64 forward that rounds to BF16 at the engine's points differs from the unrounded one by 1.0 to 1.4 percent, and from a float32-matmul copy of itself by 1.1 percent. The reference agrees with a second one over llama.cpp's own mmproj (Q8_0 matrices; an independent conversion of the same weights) at 1.48 percent relative RMS, worst row cosine 0.99924 (that residual is the Q8_0 rounding), which fixes the weight mapping and layout. The image preprocessing (decode, pad, normalize, patch layout) is bit-identical to a PIL/numpy implementation on the four images.
+
+Encode time on the 2080 Ti (BF16 products run on the SIMT path, Turing has no BF16 tensor cores; attention is quadratic in patches): 149 ms for 1,200 patches (300 tokens), 190 ms for 1,536, 1.06 s for 4,800 (1,200 tokens), 16.0 s for the 4,096-token maximum. The tower's buffers add 159 MiB (256 tokens), 278 MiB (1,024) or 631 MiB (4,096) to the plan, on top of its 0.64 GB of weights. A 4,096-token image at context 4608 plans 16.6 GiB in total (3.2 GiB slack): vision 16.0 s, text prefill 20.0 s.
+
+Three synthetic images through the CLI (greedy, effort none, 300 tokens): shapes with text, a bar chart and a sunset gradient are each described correctly, including the shapes' colors and order, the printed text and caption, the chart's title, axis ticks, categories and bar values (3, 7, 5, 9), and the sky, sun and horizon (`port/m6/engine-seam.md`). Against the ggml-derived engine on the same prompts, prompt token counts are equal and the first 23 greedy tokens of the shapes image are identical; the descriptions of all three are near-identical, decode runs at 96 against 69 tokens/s and the plan is 16.6 against 19.2 GiB.
 
 ## Per-tier ablation
 

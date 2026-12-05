@@ -1,10 +1,12 @@
 #pragma once
 
 #include "models/inkling2/execution/profile.h"
+#include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/program/program.h"
 #include "models/inkling2/residual_edit.h"
 #include "ninfer/ops/sampling.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,6 +28,7 @@ struct SequencePlanImpl {
     std::uint32_t kv_capacity = 0;
     std::uint32_t chunk       = 0;
     std::uint32_t draft_tokens = 0; // DSpark drafts per round; 0: plain decoding
+    std::uint32_t vision_max_patches = 0; // the tower's capacity; 0: no vision
     std::shared_ptr<const ResidualEdit> residual_edit; // null: no edit
     std::size_t session_bytes = 0;
     std::size_t scratch_bytes = 0;
@@ -35,6 +38,7 @@ struct SequencePlanImpl {
 struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     std::vector<std::uint32_t> prompt;
+    std::vector<PreparedImage> images; // their cells are runs of `prompt`
     ops::SamplingConfig sampling;
 };
 
@@ -61,6 +65,13 @@ struct SamplingLayout {
 inline constexpr std::size_t kMaxForcedTokens = 256;
 
 [[nodiscard]] SamplingLayout sampling_layout(std::uint32_t token_domain);
+
+// The most cells (prompt tokens) one image may take: the request's item limit, the release's, and
+// the context.
+[[nodiscard]] inline std::uint32_t image_cell_budget(const EngineOptions& options,
+                                                     const VisionConfig& vision) noexcept {
+    return std::min({options.vision_max_item_tokens, vision.max_image_tokens, options.max_context});
+}
 
 [[nodiscard]] constexpr std::uint32_t kv_page_groups(std::uint32_t tokens) noexcept {
     return (tokens + kKvPageTokens - 1) / kKvPageTokens;

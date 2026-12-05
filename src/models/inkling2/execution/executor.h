@@ -1,16 +1,16 @@
 #pragma once
 
-// Inkling-2-Mini single-sequence executor (M3 numerical core).
+// Inkling-2-Mini single-sequence executor.
 //
-// Drives the vendored donor kernel API (execution/vendor/models/inkling2/kernels.h) with the
-// vendored ggml vector kernels for projections and the native artifact store for weights.
-// Visit flow mirrors the donor executor 1:1 (port/m3/visit-flow.md); the GGUF table and
-// expert-delivery paths are intentionally replaced, not ported.
+// Drives the fused decode and prefill kernels (execution/vendor/models/inkling2/kernels.h) and the
+// ggml-derived block-quant reader (bridge/) for projections and experts over the weights of the
+// artifact store. The visit order is port/m3/visit-flow.md.
 //
-// Cross-token state: per-visit F16 K/V planes (full layers ring; sliding window) and the
-// convolution histories per visit. Per-token state (residual bank, messages, controller
-// ranks) is call scratch — nothing else persists across tokens (verified in donor
-// control(): the rank state is recomputed per call from x + messages).
+// Cross-token state: per-visit K/V (full-attention visits in F16 planes, or in MXFP8 planes with
+// the MXFP8 option; sliding visits in F16 rings of window + max_rows slots) and the convolution
+// histories per visit. Per-token state (residual bank, messages, controller ranks) is call
+// scratch: nothing else persists across tokens, the rank state is recomputed per call from
+// x + messages.
 
 #include "core/device.h"
 #include "models/inkling2/load/bindings.h"
@@ -34,6 +34,14 @@ namespace ninfer::models::inkling2::execution {
 
 class Session;    // owns KV planes, conv histories; one per sequence
 
+// An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
+// (BF16 [rows][hidden] in host memory, a slice of the span encode_image() wrote). They take the place
+// of their tokens' embeddings (the placeholder tokens', after the embedding norm).
+struct ImageRows {
+    std::uint32_t row = 0;
+    std::span<const std::uint16_t> embeddings;
+};
+
 // Rows per call. A call carries up to `max_rows` rows of one sequence; the Session's sliding rings
 // hold window + max_rows slots so that a call's writes never reach a key an earlier row of the same
 // call still reads, and its convolution histories hold kVerifyRows + 3 slots (a call of w rows
@@ -54,7 +62,8 @@ public:
     Executor(const Config&, std::span<const BoundWeight>, DeviceContext&, cudaStream_t,
              std::uint32_t max_context, bool mxfp8_kv = false,
              std::uint32_t max_rows = kVerifyRows,
-             std::shared_ptr<const ResidualEdit> residual_edit = {});
+             std::shared_ptr<const ResidualEdit> residual_edit = {},
+             std::uint32_t vision_max_patches                  = 0);
     ~Executor();
 
     [[nodiscard]] std::unique_ptr<Session> make_session() const;
@@ -73,7 +82,16 @@ public:
     // head batches (required unless only the last row is asked for); the last row's also lands in
     // logits(). Numerics differ from decode_step's (accumulation order, q8_1 matrix activations).
     void prefill(Session&, std::span<const std::uint32_t> tokens, std::int64_t start_pos,
-                 std::size_t logits_from = kLastRow, const LogitSink& sink = {});
+                 std::size_t logits_from = kLastRow, const LogitSink& sink = {},
+                 std::span<const ImageRows> images = {});
+
+    // The vision tower (the constructor's vision_max_patches > 0, the model loaded with it): the rows
+    // of an image of grid_w x grid_h patches (BF16 [grid_h * grid_w][patch^2 * 3], row-major, each
+    // patch's values by row, column, channel) into `rows` (BF16 [span][hidden], host memory), which
+    // must hold them; returns their count once they have arrived. Takes the executor's stream.
+    [[nodiscard]] bool vision() const noexcept;
+    std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                               std::span<std::uint16_t> rows);
 
     // Verifies tokens.size() (1 to kVerifyRows, at most the executor's max_rows) rows of one sequence: the
     // anchor (the token at position start_pos, which no call has run yet) and the draft tokens after it,
@@ -144,6 +162,10 @@ private:
     struct Storage;
     std::unique_ptr<Storage> store;   // KV planes + conv histories (site-addressed)
 };
+
+// Device bytes the vision tower's buffers take beside the model's weights (workspace, patches, rows)
+// for images of up to `max_patches` patches.
+[[nodiscard]] std::size_t vision_device_bytes(const VisionConfig&, std::uint32_t max_patches);
 
 // Device bytes a Session of these parameters allocates (equal to Session::device_bytes()).
 [[nodiscard]] std::size_t session_device_bytes(const Config&, std::uint32_t max_context,
