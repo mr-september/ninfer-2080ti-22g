@@ -318,6 +318,18 @@ Json vision_workspace_json(const std::optional<ninfer::VisionWorkspaceMemorySumm
                 {"handoff_peak_bytes", vision->handoff_peak_bytes}};
 }
 
+Json vision_residency_json(const std::optional<ninfer::VisionResidencySummary>& vision) {
+    if (!vision) { return nullptr; }
+    return Json{{"always_resident", vision->always_resident},
+                {"resident", vision->resident},
+                {"weights_bytes", vision->weights_bytes},
+                {"scratch_bytes", vision->scratch_bytes},
+                {"reserved_bytes", vision->reserved_bytes},
+                {"loads", vision->loads},
+                {"unloads", vision->unloads},
+                {"last_load_seconds", vision->last_load_seconds}};
+}
+
 Json moe_memory_json(const std::optional<ninfer::MoeMemorySummary>& moe) {
     if (!moe) return nullptr;
     return Json{{"host_weights_bytes", moe->host_weights_bytes},
@@ -579,6 +591,9 @@ std::string format_server_start_json(
              {"log_stats_interval_ms", options.log_stats_interval_ms},
              {"kv_cache", kv_cache_name(engine_options.kv_cache)},
              {"vision", engine_options.enable_vision},
+             {"vision_idle_timeout_ms", engine_options.vision_idle_timeout_ms
+                                            ? Json(*engine_options.vision_idle_timeout_ms)
+                                            : Json(nullptr)},
              {"cuda_graph", engine_options.use_cuda_graph},
              {"prefix_reuse", options.allow_prefix_reuse},
              {"speculative_backend",
@@ -610,6 +625,7 @@ std::string format_server_start_json(
              {"sequence", arena_json(memory.sequence)},
              {"workspace", arena_json(memory.workspace)},
              {"vision_workspace", vision_workspace_json(memory.vision_workspace)},
+             {"vision_residency", vision_residency_json(memory.vision_residency)},
              {"minimum_runtime_reservation_bytes", memory.minimum_runtime_reservation_bytes},
              {"kv_capacity_increment_bytes", memory.kv_capacity_increment_bytes},
              {"runtime_reservation_bytes", memory.runtime_reservation_bytes},
