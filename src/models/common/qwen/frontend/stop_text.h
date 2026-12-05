@@ -15,7 +15,7 @@ namespace ninfer::models::qwen::frontend {
 
 class Tokenizer;
 
-inline constexpr std::string_view kUtf8Replacement = "ï¿½";
+inline constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
 
 [[nodiscard]] constexpr std::size_t channel_index(OutputChannel channel) noexcept {
     return channel == OutputChannel::Reasoning ? 0 : 1;
