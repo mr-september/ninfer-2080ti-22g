@@ -1,5 +1,7 @@
 # M5 — Engine backend port (vec/fused readers) — started 2026-11-30
 
+Historical record, kept for its dates and measurements. The code it describes is now `src/models/inkling2/bridge` (formerly `graft/`, with `graft/donor` now `bridge/support`); the flash-attention and sm_70 small-T translation units it lists were deleted as unreferenced, and the donor-name tolerances its checklist still lists were removed from the binder, bindings and `load/text.cpp`.
+
 Goal (owned by the roadmap, `docs/plans/inkling2-port-roadmap.md`): close the decode-speed
 gap (GPU-busy 23.49 → the donor's 14.16 ms/token) by running the donor's kernel *readers*,
 then land the NVFP4-pack artifact on the same plumbing.
@@ -11,7 +13,7 @@ duty cycle is ~99%, so only kernel throughput matters.
 ## Key structural finding (2026-11-30 evening)
 Our tree already vendors the donor's complete GGUF reader backend, **byte-
 identical** to the donor (`diff` = 0 lines):
-`E:\ninfer\src\models\inkling2\graft\gguf\ggml_bridge*.{cu,cuh,h}` (vec + mmq +
+`E:\ninfer\src\models\inkling2\graft\gguf\ggml_bridge*.{cu,cuh,h}` (now `bridge/gguf`; vec + mmq +
 fattn + sm70 launchers), built as target **`ninfer_inkling2_ggml`** (objs
 present in build tree). The fused family is likewise partly vendored at
 `execution/vendor/models/inkling2/kernels.cu`. The port's executor simply does
@@ -74,7 +76,7 @@ Donor chain (file:line from E:\ninfer-all\repo\src):
 
 ## Our junction points
 - `execution/executor.cpp` linear sites → call `gguf_project`-equivalent
-  (CONFIRMED 2026-12-01: `graft/gguf/gguf_linear.{cpp,h}` + full mmq/fattn set
+  (CONFIRMED 2026-12-01: `graft/gguf/gguf_linear.{cpp,h}` (now `bridge/`) + full mmq/fattn set
   already vendored — the whole interface layer exists in-tree, not just the
   bridge .cu; moe headers under graft/include/ops/moe_experts, sources TBD).
 - moe plumbing sites → ported `moe_experts_gguf.cu` decode path.
@@ -94,7 +96,7 @@ Donor chain (file:line from E:\ninfer-all\repo\src):
 - [ ] Architecture gating check: sm70-named launchers on sm_75 (donor census
       proves these exact kernels run on our card — confirm build flags cover
       sm_75 in our tree).
-- [ ] Remove the donor-name tolerance added in `62f4aa38` once the port-named artifact
+- [x] Remove the donor-name tolerance added in `62f4aa38` once the port-named artifact
       loads without it: `Binder::use` fallback to the sole/empty `Use` (`src/artifact/binder.cpp`),
       the `A16Only` default for a missing policy (`src/models/common/bindings.cpp`), and
       the donor-name branches in `load/text.cpp`. They sit in shared validation code, so
