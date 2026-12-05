@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace ninfer::product {
 
@@ -11,5 +12,9 @@ namespace ninfer::product {
 [[nodiscard]] PromptInput prompt_from_messages(const std::filesystem::path& path,
                                                std::optional<bool> enable_thinking,
                                                bool vision_enabled);
+
+// Puts the images (local paths, HTTP(S) URLs or data URIs, acquired here) ahead of the text of the
+// last user message of `input`.
+void attach_images(PromptInput& input, const std::vector<std::string>& sources);
 
 } // namespace ninfer::product

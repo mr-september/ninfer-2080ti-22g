@@ -84,7 +84,7 @@ std::string usage_text(const char* argv0) {
            "        --regex PATTERN | --choice TEXT ...]\n"
            "       [--raw-output] [--print-token-ids] [--no-thinking] [--thinking-budget N]\n"
            "       [--reasoning-effort none|minimal|low|medium|high|xhigh|max|NUMBER] [--vision]\n"
-           "       [--vision-max-item-tokens N]\n"
+           "       [--vision-max-item-tokens N] [--image PATH|URL|DATA_URI]...\n"
            "       [--no-cuda-graph]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
            "\n" +
@@ -93,6 +93,7 @@ std::string usage_text(const char* argv0) {
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
            "--vision enables image/video input and loads the fixed Vision GPU allocations.\n"
+           "--image (repeatable, needs --vision and --prompt) puts an image ahead of the prompt text.\n"
            "--prefill-chunk requires a positive multiple of 128; defaults to 4096 for Qwen4Exp "
            "or CPU expert offload, otherwise 1024.\n"
            "--vision-max-item-tokens N (256..16384, default 16384) bounds one image or video "
@@ -198,6 +199,8 @@ Options parse_options(int argc, char** argv) {
             options.reasoning_effort_number = setting.name ? std::nullopt : std::optional<double>(setting.number);
         } else if (arg == "--vision") {
             options.enable_vision = true;
+        } else if (arg == "--image") {
+            options.image_sources.push_back(value(arg));
         } else if (arg == "--vision-max-item-tokens") {
             options.vision_max_item_tokens = parse_u32(value(arg), "vision-max-item-tokens");
             if (options.vision_max_item_tokens < kMinimumVisionItemTokens ||
@@ -262,6 +265,10 @@ Options parse_options(int argc, char** argv) {
     const bool has_messages = !options.messages_path.empty();
     if (has_prompt == has_messages) {
         throw std::invalid_argument("pass exactly one of --prompt or --messages");
+    }
+    if (!options.image_sources.empty() && (!has_prompt || !options.enable_vision)) {
+        throw std::invalid_argument(
+            "--image needs --prompt and --vision (a messages file carries its own image parts)");
     }
     if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
