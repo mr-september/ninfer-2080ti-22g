@@ -2,6 +2,7 @@
 
 #include "media/decode/decode.h"
 #include "models/common/qwen/frontend/media_cache.h"
+#include "models/common/qwen/frontend/stop_text.h"
 #include "models/common/qwen/frontend/thinking_guidance.h"
 #include "models/inkling2/frontend/chat_template.h"
 #include "models/inkling2/frontend/image.h"
@@ -76,37 +77,6 @@ std::uint32_t checked_token_count(std::size_t count) {
         throw std::invalid_argument("prepared prompt token count exceeds the target domain");
     }
     return static_cast<std::uint32_t>(count);
-}
-
-StopPolicy merge_stop_policy(const qfi::Tokenizer& tokenizer, const StopPolicy& caller) {
-    StopPolicy result;
-    result.publish_stop_token = caller.publish_stop_token;
-    const auto append_token   = [&](TokenId token) {
-        if (!tokenizer.is_valid_token(token)) {
-            throw std::invalid_argument("stop token id is outside the checkpoint vocabulary: " +
-                                        std::to_string(token));
-        }
-        if (std::find(result.token_ids.begin(), result.token_ids.end(), token) ==
-            result.token_ids.end()) {
-            result.token_ids.push_back(token);
-        }
-    };
-    if (caller.include_model_defaults) {
-        for (const int token : tokenizer.default_stop_token_ids()) { append_token(token); }
-    }
-    for (const TokenId token : caller.token_ids) { append_token(token); }
-    result.strings.reserve(caller.strings.size());
-    for (const StopString& stop : caller.strings) {
-        if (stop.text.empty()) { throw std::invalid_argument("stop string must not be empty"); }
-        (void)ninfer::text::unicode_internal::utf8_codepoints(stop.text, "stop string");
-        const auto duplicate = std::find_if(
-            result.strings.begin(), result.strings.end(), [&](const StopString& existing) {
-                return existing.text == stop.text && existing.channel == stop.channel &&
-                       existing.include_in_output == stop.include_in_output;
-            });
-        if (duplicate == result.strings.end()) { result.strings.push_back(stop); }
-    }
-    return result;
 }
 
 // The names the prompt declares: `function.name` of an OpenAI tool, or `name` of a bare one; none

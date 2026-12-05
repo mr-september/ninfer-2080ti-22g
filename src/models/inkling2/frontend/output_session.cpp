@@ -1,5 +1,7 @@
 #include "models/inkling2/frontend/output_session.h"
 
+#include "models/common/qwen/frontend/stop_text.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -16,14 +18,15 @@ namespace {
 namespace qfi = qwen::frontend;
 using Json    = nlohmann::json;
 
-constexpr std::string_view kUtf8Replacement = "\xef\xbf\xbd";
 // The prefix `{"name":"NAME","args":` of a call body must complete within this many bytes beyond
 // the function name.
 constexpr std::size_t kPrefixSlack = 4096;
 
-std::size_t channel_index(OutputChannel channel) noexcept {
-    return channel == OutputChannel::Reasoning ? 0 : 1;
-}
+using qfi::channel_index;
+using qfi::kUtf8Replacement;
+using qfi::consume_generated_utf8;
+using qfi::longest_suffix_prefix;
+using qfi::stop_hold_size;
 
 void emit_delta(PublishedOutput& events, OutputChannel channel, std::string text) {
     if (text.empty()) { return; }
@@ -34,74 +37,6 @@ void emit_delta(PublishedOutput& events, OutputChannel channel, std::string text
         }
     }
     events.emplace_back(OutputDelta{.channel = channel, .text = std::move(text)});
-}
-
-// Valid UTF-8 prefix of `pending`, malformed maximal subparts replaced; an incomplete trailing
-// sequence stays pending.
-std::string consume_generated_utf8(std::string& pending) {
-    std::string decoded;
-    decoded.reserve(pending.size());
-    std::size_t offset = 0;
-    while (offset < pending.size()) {
-        const auto lead    = static_cast<unsigned char>(pending[offset]);
-        std::size_t length = 0;
-        if (lead <= 0x7fU) {
-            decoded.push_back(pending[offset]);
-            ++offset;
-            continue;
-        } else if (lead >= 0xc2U && lead <= 0xdfU) {
-            length = 2;
-        } else if (lead >= 0xe0U && lead <= 0xefU) {
-            length = 3;
-        } else if (lead >= 0xf0U && lead <= 0xf4U) {
-            length = 4;
-        } else {
-            decoded.append(kUtf8Replacement);
-            ++offset;
-            continue;
-        }
-        bool malformed = false;
-        for (std::size_t index = 1; index < length; ++index) {
-            if (offset + index >= pending.size()) {
-                pending.erase(0, offset);
-                return decoded;
-            }
-            const auto byte      = static_cast<unsigned char>(pending[offset + index]);
-            unsigned int minimum = 0x80U;
-            unsigned int maximum = 0xbfU;
-            if (index == 1) {
-                if (lead == 0xe0U) {
-                    minimum = 0xa0U;
-                } else if (lead == 0xedU) {
-                    maximum = 0x9fU;
-                } else if (lead == 0xf0U) {
-                    minimum = 0x90U;
-                } else if (lead == 0xf4U) {
-                    maximum = 0x8fU;
-                }
-            }
-            if (byte < minimum || byte > maximum) {
-                decoded.append(kUtf8Replacement);
-                offset += index;
-                malformed = true;
-                break;
-            }
-        }
-        if (malformed) { continue; }
-        decoded.append(pending, offset, length);
-        offset += length;
-    }
-    pending.clear();
-    return decoded;
-}
-
-std::size_t longest_suffix_prefix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size());
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (size == marker.size()) { continue; }
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
 }
 
 enum class Phase : std::uint8_t { Raw, Between, Header, Thinking, Text, Call };
@@ -174,32 +109,8 @@ struct Context {
     bool preserve_special;
 };
 
-struct StopMatch {
-    bool found                      = false;
-    std::uint32_t committed_tokens  = 0;
-    std::uint64_t byte_cut          = 0;
-    std::uint32_t declaration_order = 0;
-    PublishedOutput output;
-};
-
-bool stop_match_precedes(std::uint32_t committed_tokens, std::uint64_t byte_cut,
-                         std::uint32_t declaration_order, const StopMatch& current) noexcept {
-    if (!current.found) { return true; }
-    if (committed_tokens != current.committed_tokens) {
-        return committed_tokens < current.committed_tokens;
-    }
-    if (byte_cut != current.byte_cut) { return byte_cut < current.byte_cut; }
-    return declaration_order < current.declaration_order;
-}
-
-std::size_t stop_hold_size(std::string_view text, OutputChannel channel, const StopPolicy& policy) {
-    std::size_t hold = 0;
-    for (const StopString& stop : policy.strings) {
-        if (stop.channel != channel) { continue; }
-        hold = std::max(hold, longest_suffix_prefix(text, stop.text));
-    }
-    return hold;
-}
+using StopMatch = qfi::StopMatch<PublishedOutput>;
+using qfi::stop_match_precedes;
 
 // Published text of one channel. A suffix that may begin a stop string is held back; a stop
 // string found in the combined text is recorded in best_match with the output up to it.
