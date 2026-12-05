@@ -9,6 +9,15 @@ Modifications, copyright 2026 mr-september, also under the Apache License, Versi
 CUDA kernels, tile tables and numerics for Turing (sm_75), a native Windows build, the removal of
 everything the single RTX 2080 Ti product does not use, and the release packaging.
 
+The Inkling-2-Mini family (src/models/inkling2) carries code copied from and adapted after
+iamwavecut/ninfer-all (https://github.com/iamwavecut/ninfer-all, Apache License, Version 2.0; it
+grew from NInfer and carries Inkling-2 support, with its contributors credited there), in
+November and December 2026: the block-quant reader and
+its support code (src/models/inkling2/bridge), the fused decode kernels and codecs
+(src/models/inkling2/execution/vendor) and the donor-shaped headers they compile against. The
+ggml headers under third_party/ggml-quants come from llama.cpp (Copyright (c) 2023-2026 The ggml
+authors, MIT License) through that tree; see third_party/ggml-quants/README.md for the changes.
+
 Third-party software keeps its own license under third_party/ (cpp-httplib, llama-jinja,
 nlohmann/json, spdlog, utf8proc, xgrammar). The Windows release package includes cudart64_12.dll
 from the NVIDIA CUDA Toolkit, redistributed under NVIDIA's CUDA Toolkit license.
