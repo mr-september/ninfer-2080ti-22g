@@ -58,26 +58,22 @@ target_sources(ninfer_inkling2_execution PRIVATE
 target_include_directories(ninfer_inkling2_execution PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/execution/vendor)
 ninfer_internal_includes(ninfer_inkling2_execution)
-# M5: the graft gguf interface header (ops/linear/gguf/gguf_linear.h). Placed AFTER the internal
+# The bridge's gguf interface header (ops/linear/gguf/gguf_linear.h). Placed AFTER the internal
 # includes so every engine-owned core header (arena, tensor, weight, qtype) still resolves to
-# src/core; graft/include contributes only paths the engine does not provide.
+# src/core; bridge/include contributes only paths the engine does not provide.
 target_include_directories(ninfer_inkling2_execution PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/include)
-# The ggml archive also carries donor/arena.cu (moved from the graft target): the executor owns
-# a WorkspaceArena, and graft links execution — keeping arena.cu on the engine side of that edge
-# avoids a static-library cycle.
 target_link_libraries(ninfer_inkling2_execution PUBLIC ninfer_ops ninfer_runtime_support ninfer::json CUDA::cublas ninfer_inkling2_ggml)
 target_link_libraries(ninfer_model_runtime PUBLIC ninfer_inkling2_execution)
 
-# Donor ggml block-quant bridge (the ops::gguf layer the grafted executor calls), copied verbatim
-# under graft/gguf. Its own archive: the ggml headers define CUDA_CHECK and friends, so no other
-# NInfer translation unit may see them (donor rule, sources.cmake there).
-set(NINFER_GGML_QUANTS_ROOT "E:/ninfer-all/repo/third_party/ggml-quants" CACHE PATH
-    "ggml CUDA kernel headers for the inkling2 graft gguf bridge (donor tree)")
+# The ggml block-quant bridge (the ops::gguf layer the executor calls): ggml's integer
+# tensor-core and vector kernels over GGUF blocks, compiled against third_party/ggml-quants. Its
+# own archive: the ggml headers define CUDA_CHECK and friends, so no other NInfer translation unit
+# may see them. It also carries the support objects the reader links (arena, device wait, device
+# route, layout, device bridge), which the executor's archive needs resolved from this side.
 add_library(ninfer_inkling2_ggml STATIC)
 target_compile_definitions(ninfer_inkling2_ggml PRIVATE "NINFER_CUDA_ARCHITECTURES=\"75\"" NINFER_TIER_TURING)
-# Donor ggml target flags (donor src/ops/linear/gguf/sources.cmake): fattn-mma-f16.cuh uses
-# __device__-annotated lambdas; 177 = unused-variable noise in the vendored ggml kernels.
+# 177 = unused-variable noise in the vendored ggml kernels.
 target_compile_options(ninfer_inkling2_ggml PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcudafe=--diag_suppress=177>)
@@ -87,23 +83,21 @@ file(GLOB NINFER_INKLING2_GGML_KERNELS CONFIGURE_DEPENDS
 target_sources(ninfer_inkling2_ggml PRIVATE
   ${NINFER_INKLING2_GGML_KERNELS}
   inkling2/bridge/gguf/gguf_linear.cpp
-  # Donor support objects the ggml reader calls into (the workspace arena the executor owns,
+  # Support objects the ggml reader calls into (the workspace arena the executor owns,
   # device-route and wait helpers, layout).
   inkling2/bridge/support/arena.cu
   inkling2/bridge/support/device_route.cpp
   inkling2/bridge/support/device_wait.cu
   inkling2/bridge/support/layout.cpp
-  # graft bridge: destination-side definitions (Tensor device ctor, joins) + disabled-feature
-  # stubs; the ggml reader calls the Tensor ctor.
+  # Engine-side definitions of the donor symbols the reader calls (Tensor device ctor, kernel
+  # attribute cache, device binding).
   inkling2/bridge/support/device_bridge.cpp)
 target_include_directories(ninfer_inkling2_ggml PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/include
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/gguf
-  # graft_bridge.cpp includes donor model.h -> models/inkling2/config.h, which the engine-side
-  # vendor forwarder provides (same path the graft target uses).
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/execution/vendor
-  ${NINFER_GGML_QUANTS_ROOT}/include
-  ${NINFER_GGML_QUANTS_ROOT}/src
+  ${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include
+  ${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 # graft_bridge.cpp includes artifact/schema.h -> nlohmann/json.hpp
 target_link_libraries(ninfer_inkling2_ggml PRIVATE ninfer::json)
