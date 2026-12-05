@@ -255,6 +255,28 @@ CPU 团队用于 MoE 混合执行；每个 Program 持有固定团队和交接�
 MoE 按实际 token 列数选择混合计算或整层流式 GPU 计算，prefill、Replay、decode、
 control 与 verification 共用这个选择。权重副本不属于请求 StateImage，不随回滚或暂停恢复。
 
+### 2.8 可释放的组件权重
+
+2.5 所述“权重在接受请求前建立”有一个例外：模型可以把一个 artifact 组件的权重交给 Program 按需加载，而不放进
+Model 的权重 backing。目前只有 Inkling-2-Mini 的 vision 塔这样做；Qwen 系列的 Vision 权重与 workspace 属于统一
+workspace 及其校准流程，保持常驻，其 Program 不提供下列接口，Engine 对它们不增加任何调用。
+
+- `models/common/component_weights.*` 是唯一机制。`ComponentSource` 是 Model 在规划时得到的不可变描述：artifact
+  路径、已解析的 Directory（`Reader` 以此重开文件而不再解析）、artifact id 和加载后的设备字节数。
+  `ComponentWeights` 由 Program 持有，`load()` 重开 artifact、校验 id、按组件自己的 Binder 绑定并读取上传到独立的
+  设备 backing，`release()` 释放；`load()` 失败时不留下任何设备分配。
+- Program 拥有物理动作：首个带图像请求的 prefill 起点加载权重、建立塔（`Executor::bind_vision`），按请求取得 scratch
+  （workspace、patches、塔输出行，按请求中最宽的图像定尺寸）并在编码结束后释放；`release_vision()` 释放权重与塔。图像行
+  的 prefill 暂存随 Executor 常驻，因为它属于文本 prefill 路径。
+- Engine 拥有策略：`vision_idle_timeout_ms`（默认 10 分钟，0 表示启动时加载并常驻，且预留权重与最大图像的 scratch）。
+  worker 在两个执行单元之间检查；只有塔空闲满超时、且没有携带图像的请求处于排队、驻留或暂停状态时才调用
+  `release_vision()`，所以载入、释放和请求的 Program 调用都在 worker 线程、同一 stream 上串行。空闲 worker 以最近的释放
+  时刻为截止时间等待条件变量。提交与释放之间的竞争只会让该请求重载一次。
+- 启动计划只预留不随图像出现的部分（图像行暂存）；按需部分（权重、最大图像的 scratch）记录在
+  `MemorySummary::vision_residency`，不计入 `runtime_reservation_bytes`。加载无法取得（设备显存被其他进程占用、
+  主机 pinned 暂存失败、artifact 文件缺失或已更换）时 Program 抛出 `RequestScopedFailure`：它没有改变任何状态，
+  Engine abort 该请求的 sequence，以 `Unavailable` 结算该请求并继续服务，Engine 不失败。
+
 ## 3. 请求生命周期
 
 ```mermaid
