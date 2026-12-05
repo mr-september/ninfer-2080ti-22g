@@ -23,13 +23,19 @@ struct ReadSegment {
 class Reader {
 public:
     explicit Reader(const std::filesystem::path& path);
+    // Reopens an artifact whose directory is already parsed (shared_directory() of an earlier
+    // Reader of it), skipping the parse. The file must carry `id`, the identity of that directory.
+    Reader(const std::filesystem::path& path, std::shared_ptr<const Directory> directory,
+           const ArtifactId& id);
     ~Reader();
     Reader(Reader&&) noexcept;
     Reader& operator=(Reader&&) noexcept;
     Reader(const Reader&)            = delete;
     Reader& operator=(const Reader&) = delete;
 
+    [[nodiscard]] const std::filesystem::path& path() const noexcept;
     [[nodiscard]] const Directory& directory() const noexcept;
+    [[nodiscard]] std::shared_ptr<const Directory> shared_directory() const noexcept;
     [[nodiscard]] const ArtifactId& artifact_id() const noexcept;
     [[nodiscard]] std::uint64_t file_bytes() const noexcept;
     [[nodiscard]] ObjectHandle find(std::string_view id) const;
