@@ -1,4 +1,5 @@
 #include "ninfer/engine.h"
+#include "artifact_component.h"
 #include "speculative_page_boundary.h"
 
 #include <algorithm>
@@ -373,6 +374,10 @@ int main() {
         const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
         if (artifact == nullptr || *artifact == '\0') {
             std::cout << "skip: NINFER_TEST_ARTIFACT is not set\n";
+            return 77;
+        }
+        if (!ninfer::test::artifact_has_component(artifact, "dflash")) {
+            std::cout << "skip: the artifact has no dflash component\n";
             return 77;
         }
 

@@ -1,4 +1,5 @@
 #include "ninfer/engine.h"
+#include "artifact_component.h"
 #include "speculative_page_boundary.h"
 #include "kv_cache_storage.h"
 
@@ -67,6 +68,10 @@ int main(int argc, char** argv) {
     const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
     if (!artifact || !*artifact) {
         std::cout << "skip: NINFER_TEST_ARTIFACT is not set\n";
+        return 77;
+    }
+    if (!ninfer::test::artifact_has_component(artifact, "dflash2")) {
+        std::cout << "skip: the artifact has no dflash2 component\n";
         return 77;
     }
     try {
