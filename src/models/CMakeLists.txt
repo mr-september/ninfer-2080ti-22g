@@ -23,7 +23,7 @@ target_include_directories(ninfer_model_runtime SYSTEM PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson)
 
 target_sources(ninfer_model_loading PRIVATE common/moe/weights.cpp inkling2/port_config.cpp inkling2/residual_edit.cpp
-    inkling2/load/text.cpp inkling2/load/dspark.cpp inkling2/load/resources.cpp inkling2/model.cpp inkling2/load.cpp inkling2/frontend/tokenizer_spec.cpp
+    inkling2/load/text.cpp inkling2/load/dspark.cpp inkling2/load/vision.cpp inkling2/load/resources.cpp inkling2/model.cpp inkling2/load.cpp inkling2/frontend/tokenizer_spec.cpp
     inkling2/frontend/resources.cpp inkling2/execution/profile.cpp)
 target_sources(ninfer_model_runtime PRIVATE inkling2/startup.cpp inkling2/program/planning.cpp inkling2/program/program.cpp
     inkling2/frontend/chat_template.cpp
@@ -51,6 +51,8 @@ include(qwen3_5/program_sources.cmake)
 add_library(ninfer_inkling2_execution STATIC)
 target_sources(ninfer_inkling2_execution PRIVATE
   inkling2/execution/executor.cpp
+  inkling2/execution/vision.cpp
+  inkling2/execution/vision_kernels.cu
   inkling2/execution/vendor/models/inkling2/kernels.cu)
 target_include_directories(ninfer_inkling2_execution PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/execution/vendor)

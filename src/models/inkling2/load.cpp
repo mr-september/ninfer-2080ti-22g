@@ -62,6 +62,14 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     } else if (options.speculative != SpeculativeBackend::None) {
         throw std::invalid_argument("Inkling-2 drafts with its DSpark drafter only");
     }
+    if (options.vision) {
+        if (!reader.directory().components.contains("vision")) {
+            throw artifact::ArtifactError(
+                "the artifact carries no vision tower (convert with --components text,vision)");
+        }
+        out->config.vision = vision_config_from_directory(reader.directory(), out->config);
+        loading::bind_vision(bindings, *out->config.vision);
+    }
     out->pending            = std::move(bindings.weights);
     out->resources          = loading::bind_resources(binder, out->config);
     out->info.name          = reader.directory().metadata.value(

@@ -228,4 +228,39 @@ DSparkConfig dspark_config_from_directory(const artifact::Directory& directory, 
     return out;
 }
 
+VisionConfig vision_config_from_directory(const artifact::Directory& directory, const Config& text) {
+    const auto& config = directory.component("vision").config;
+    for (std::string_view name :
+         {"model_type", "hidden_size", "num_hidden_layers", "num_attention_heads", "intermediate_size",
+          "native_patch_size", "adapter_merge_size", "projection_hidden_dim", "posemb_grid_size",
+          "text_hidden_size", "layer_norm_eps", "rope_theta", "max_image_tokens", "image_token"}) {
+        if (!config.contains(name)) {
+            throw ArtifactError(std::string("vision config: missing member ") + std::string(name));
+        }
+    }
+    if (artifact::require_id(config.at("model_type"), "vision model_type") != "inkling2_vision") {
+        throw ArtifactError("vision config: model_type must be inkling2_vision");
+    }
+    VisionConfig out;
+    out.hidden_size         = dimension(config, "hidden_size");
+    out.num_hidden_layers   = dimension(config, "num_hidden_layers");
+    out.num_attention_heads = dimension(config, "num_attention_heads");
+    out.intermediate_size   = dimension(config, "intermediate_size");
+    out.patch_size          = dimension(config, "native_patch_size");
+    out.merge_size          = dimension(config, "adapter_merge_size");
+    out.projection_hidden   = dimension(config, "projection_hidden_dim");
+    out.posemb_grid         = dimension(config, "posemb_grid_size");
+    out.text_hidden_size    = dimension(config, "text_hidden_size");
+    out.max_image_tokens    = dimension(config, "max_image_tokens");
+    out.layer_norm_eps      = positive_float(config, "layer_norm_eps");
+    out.rope_theta          = positive_float(config, "rope_theta");
+    out.image_token = std::string(artifact::require_id(config.at("image_token"), "vision image_token"));
+    if (out.text_hidden_size != text.hidden_size || out.merge_size != 2 ||
+        out.hidden_size % out.num_attention_heads != 0 || out.head_dim() % 4 != 0 ||
+        out.hidden_size % 4 != 0 || out.hidden_size > 4096 || out.projection_hidden == 0) {
+        throw ArtifactError("vision config: geometry outside the implemented kernels");
+    }
+    return out;
+}
+
 } // namespace ninfer::models::inkling2

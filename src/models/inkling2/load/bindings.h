@@ -19,6 +19,9 @@ namespace ninfer::models::inkling2::loading {
 [[nodiscard]] DSparkWeights bind_dspark(Bindings& bindings, const Config& config,
                                         const DSparkConfig& dspark);
 
+// The vision tower's weights (BF16 matrices, FP32 vectors); the executor resolves them by name.
+void bind_vision(Bindings& bindings, const VisionConfig& vision);
+
 // The tokenizer, chat template and generation config stored with the text component.
 [[nodiscard]] qwen::FrontendResources bind_resources(artifact::Binder& binder, const Config& config);
 
