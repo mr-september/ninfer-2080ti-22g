@@ -2,6 +2,7 @@
 
 #include "models/common/qwen/frontend/media_cache.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -107,11 +108,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     }
     if (options.add_vision_id) {
         throw RequestError::unsupported_parameter(
-            "messages", "Inkling-2-Mini does not support image or video input");
+            "messages", "Inkling-2-Mini's chat template has no vision ids");
     }
     Json context                     = template_parameters(options, special_tokens_);
     context["add_generation_prompt"] = false;
     context["messages"]              = Json::array();
+    std::size_t images               = 0;
     for (const ChatMessage& message : messages) {
         const bool instruction =
             message.role == ChatRole::System || message.role == ChatRole::Developer;
@@ -120,15 +122,33 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             throw std::invalid_argument("system and developer messages may contain only text");
         }
         Json value{{"role", role_name(message.role)}};
-        std::string content;
-        for (const MessagePart& part : message.parts) {
-            if (part.kind != MessagePartKind::Text) {
-                throw RequestError::unsupported_parameter(
-                    "messages", "Inkling-2-Mini does not support image or video input");
+        const bool has_media = std::any_of(message.parts.begin(), message.parts.end(),
+                                           [](const MessagePart& part) {
+                                               return part.kind == MessagePartKind::Media;
+                                           });
+        if (has_media) {
+            // A list of parts: the template writes one block per part.
+            if (instruction) {
+                throw std::invalid_argument("system and developer messages may contain only text");
             }
-            content += part.text;
+            Json content = Json::array();
+            for (const MessagePart& part : message.parts) {
+                if (part.kind == MessagePartKind::Text) {
+                    content.push_back({{"type", "text"}, {"text", part.text}});
+                } else if (part.media.kind == MediaKind::Image) {
+                    content.push_back({{"type", "image"}});
+                    ++images;
+                } else {
+                    throw RequestError::unsupported_parameter(
+                        "messages", "Inkling-2-Mini reads images, not video");
+                }
+            }
+            value["content"] = std::move(content);
+        } else {
+            std::string content;
+            for (const MessagePart& part : message.parts) { content += part.text; }
+            value["content"] = std::move(content);
         }
-        value["content"] = std::move(content);
         if (!message.reasoning_content.empty()) {
             value["reasoning_content"] = message.reasoning_content;
         }
@@ -163,6 +183,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     RenderedChat result;
     result.text          = std::move(output.text);
     result.literal_spans = std::move(output.literal_spans);
+    result.images        = images;
     return result;
 }
 

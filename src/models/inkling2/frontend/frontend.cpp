@@ -1,8 +1,10 @@
 #include "models/inkling2/frontend/frontend.h"
 
+#include "media/decode/decode.h"
 #include "models/common/qwen/frontend/media_cache.h"
 #include "models/common/qwen/frontend/thinking_guidance.h"
 #include "models/inkling2/frontend/chat_template.h"
+#include "models/inkling2/frontend/image.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -127,6 +129,40 @@ declared_tools(const std::vector<std::string>& tool_jsons, bool choice_none) {
     return tools;
 }
 
+// The image parts of the messages, in the order the template writes their placeholders.
+std::vector<const OwnedMedia*> image_parts(const std::vector<ChatMessage>& messages) {
+    std::vector<const OwnedMedia*> out;
+    for (const ChatMessage& message : messages) {
+        for (const MessagePart& part : message.parts) {
+            if (part.kind == MessagePartKind::Media) { out.push_back(&part.media); }
+        }
+    }
+    return out;
+}
+
+[[noreturn]] void throw_decode_error(const media::decode::Error& error) {
+    switch (error.kind()) {
+    case media::decode::ErrorKind::BudgetExceeded:
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded, error.what());
+    case media::decode::ErrorKind::InvalidInput:
+        throw RequestError(RequestErrorKind::InvalidMedia, error.what());
+    }
+    throw std::logic_error("unknown media decode error kind");
+}
+
+media::decode::Policy decode_policy(const PreparationControl& control) {
+    media::decode::Policy policy;
+    policy.checkpoint = [&control] { qfi::check_preparation_control(control, "media"); };
+    return policy;
+}
+
+// One image of a request after its size is known: the plan its cells follow.
+struct PlannedImage {
+    const OwnedMedia* media = nullptr;
+    int width = 0, height = 0;
+    frontend::ImagePlan plan;
+};
+
 } // namespace
 
 class Frontend::Impl {
@@ -141,6 +177,16 @@ public:
         if (!tokenizer || resources.public_token_count != tokenizer->vocab_size()) {
             throw std::invalid_argument(
                 "Frontend requires the parsed model tokenizer and public token domain");
+        }
+        if (!options.image_token.empty()) {
+            const std::vector<TokenId> placeholder = tokenizer->encode(options.image_token);
+            if (placeholder.size() != 1) {
+                throw std::invalid_argument("the image placeholder must encode to one token: " +
+                                            options.image_token);
+            }
+            image_token_id = placeholder.front();
+            image_cells    = options.image_cells;
+            if (image_cells == 0) { throw std::invalid_argument("image_cells must be nonzero"); }
         }
         markers = std::make_shared<const frontend::MessageMarkers>(
             frontend::MessageMarkers::from(*tokenizer));
@@ -182,6 +228,91 @@ public:
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
     std::uint32_t max_context = 0;
+    TokenId image_token_id    = -1;
+    std::uint32_t image_cells = 0; // 0: no vision tower
+
+    // The images' sizes and plans, from the encoded containers' headers (no pixels yet).
+    std::vector<PlannedImage> plan_images(const std::vector<const OwnedMedia*>& media,
+                                          const PreparationControl& control) const {
+        if (!media.empty() && image_cells == 0) {
+            throw RequestError::unsupported_parameter(
+                "messages", "images need an Engine started with vision input (--vision)");
+        }
+        std::size_t bytes = 0;
+        std::vector<PlannedImage> out;
+        for (const OwnedMedia* item : media) {
+            if (item->kind != MediaKind::Image) {
+                throw RequestError::unsupported_parameter(
+                    "messages", "Inkling-2-Mini reads images, not video");
+            }
+            if (item->bytes.empty()) {
+                throw std::invalid_argument("frontend media input contains no owning bytes");
+            }
+            bytes += item->bytes.size();
+            if (bytes > kMaximumPromptMediaBytes) {
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                   "the prompt's encoded media exceed the per-prompt byte budget");
+            }
+            PlannedImage planned;
+            planned.media = item;
+            try {
+                const auto info = media::decode::inspect_image(item->bytes, decode_policy(control));
+                planned.width   = info.width;
+                planned.height  = info.height;
+            } catch (const media::decode::Error& error) { throw_decode_error(error); }
+            try {
+                planned.plan = frontend::plan_image(planned.width, planned.height, image_cells);
+            } catch (const std::invalid_argument& error) {
+                throw RequestError(RequestErrorKind::InvalidMedia, error.what());
+            }
+            if (item->image_resize_policy == ImageResizePolicy::RejectOversized &&
+                (planned.plan.width != planned.width || planned.plan.height != planned.height)) {
+                throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                   "image exceeds the vision item limit of " +
+                                       std::to_string(image_cells) +
+                                       " tokens and oversized_image is error");
+            }
+            out.push_back(planned);
+        }
+        return out;
+    }
+
+    // `ids` with each image placeholder replaced by the image's cells. The template writes one
+    // placeholder per image part, in order.
+    std::vector<TokenId> expand_images(const std::vector<TokenId>& ids,
+                                       const std::vector<PlannedImage>& images,
+                                       std::vector<PreparedImage>* out) const {
+        if (images.empty()) { return ids; }
+        std::size_t extra = 0;
+        for (const PlannedImage& image : images) { extra += image.plan.cells() - 1; }
+        std::vector<TokenId> expanded;
+        expanded.reserve(ids.size() + extra);
+        std::size_t next = 0;
+        for (const TokenId id : ids) {
+            if (id != image_token_id) {
+                expanded.push_back(id);
+                continue;
+            }
+            if (next == images.size()) {
+                throw std::invalid_argument("the chat template wrote more image placeholders than "
+                                            "the request has images");
+            }
+            const frontend::ImagePlan& plan = images[next].plan;
+            if (out != nullptr) {
+                out->push_back({.first_token = expanded.size(),
+                                .cells       = plan.cells(),
+                                .grid_w      = plan.grid_w,
+                                .grid_h      = plan.grid_h});
+            }
+            expanded.insert(expanded.end(), plan.cells(), id);
+            ++next;
+        }
+        if (next != images.size()) {
+            throw std::invalid_argument("the chat template wrote fewer image placeholders than the "
+                                        "request has images");
+        }
+        return expanded;
+    }
 
     std::vector<TokenId> encode_prompt(const frontend::RenderedChat& rendered,
                                        std::size_t maximum_tokens) const {
@@ -209,13 +340,15 @@ PromptSummary PreparedPrompt::summary() const {
     return PromptSummary{.starts_in_reasoning     = false,
                          .thinking_budget_applies = true,
                          .prompt_tokens           = checked_token_count(data_->token_ids.size()),
-                         .has_media               = false};
+                         .has_media               = !data_->images.empty()};
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
     if (data_ == nullptr) { return {}; }
-    return PromptPreparationStats{.seconds          = data_->seconds,
-                                  .tokenize_seconds = data_->tokenize_seconds};
+    PromptPreparationStats stats = data_->stats;
+    stats.seconds                = data_->seconds;
+    stats.tokenize_seconds       = data_->tokenize_seconds;
+    return stats;
 }
 
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
@@ -255,16 +388,46 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     qfi::check_preparation_control(control);
     const auto start    = Clock::now();
     auto tools          = declared_tools(input.options.tool_jsons, input.options.tool_choice_none);
+    const auto images   = impl_->plan_images(image_parts(input.messages), control);
     const auto rendered = impl_->chat_template.render(input.messages, input.options, control);
+    if (rendered.images != images.size()) {
+        throw std::logic_error("the chat template rendered a different number of images");
+    }
     const auto tokenize_started = Clock::now();
     auto ids = impl_->encode_prompt(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
     const double tokenize_seconds =
         std::chrono::duration<double>(Clock::now() - tokenize_started).count();
     qfi::check_preparation_control(control, "tokenization");
-    if (ids.size() > impl_->max_context) { throw_context_length_exceeded(impl_->max_context); }
-    (void)checked_token_count(ids.size());
-    auto prepared              = std::make_unique<PreparedPromptData>();
-    prepared->token_ids        = std::move(ids);
+    auto prepared = std::make_unique<PreparedPromptData>();
+    auto expanded = impl_->expand_images(ids, images, &prepared->images);
+    if (expanded.size() > impl_->max_context) { throw_context_length_exceeded(impl_->max_context); }
+    (void)checked_token_count(expanded.size());
+    // Pixels only for a prompt that fits: decode each image and lay out its patches.
+    const auto media_started = Clock::now();
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        const PlannedImage& planned = images[i];
+        try {
+            auto image = media::decode::decode_image(planned.media->bytes, decode_policy(control));
+            if (image.width != planned.width || image.height != planned.height) {
+                throw RequestError(RequestErrorKind::InvalidMedia,
+                                   "the image decodes to a different size than its header gives");
+            }
+            auto patches = frontend::image_patches(
+                std::move(image), planned.plan,
+                [&control] { qfi::check_preparation_control(control, "media"); });
+            prepared->stats.media_bytes += planned.media->bytes.size();
+            prepared->stats.raw_patches += std::uint64_t(planned.plan.grid_w) * planned.plan.grid_h;
+            prepared->stats.patch_bytes += patches.size() * sizeof(std::uint16_t);
+            prepared->images[i].patches =
+                std::make_shared<const std::vector<std::uint16_t>>(std::move(patches));
+        } catch (const media::decode::Error& error) { throw_decode_error(error); }
+        prepared->stats.vision_tokens += planned.plan.cells();
+    }
+    prepared->stats.media_items = images.size();
+    prepared->stats.media_preprocess_seconds =
+        std::chrono::duration<double>(Clock::now() - media_started).count();
+    prepared->stats.media_preprocess_work_seconds = prepared->stats.media_preprocess_seconds;
+    prepared->token_ids        = std::move(expanded);
     prepared->tools            = std::move(tools);
     prepared->tokenize_seconds = tokenize_seconds;
     prepared->seconds          = std::chrono::duration<double>(Clock::now() - start).count();
@@ -274,9 +437,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     qfi::check_preparation_control(control);
     (void)declared_tools(input.options.tool_jsons, input.options.tool_choice_none);
+    const auto images   = impl_->plan_images(image_parts(input.messages), control);
     const auto rendered = impl_->chat_template.render(input.messages, input.options, control);
-    const auto count    = checked_token_count(
-        impl_->encode_prompt(rendered, std::numeric_limits<std::size_t>::max()).size());
+    const auto ids      = impl_->encode_prompt(rendered, std::numeric_limits<std::size_t>::max());
+    const auto count    = checked_token_count(impl_->expand_images(ids, images, nullptr).size());
     qfi::check_preparation_control(control, "tokenization");
     return count;
 }

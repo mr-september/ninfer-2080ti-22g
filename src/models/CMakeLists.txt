@@ -27,6 +27,7 @@ target_sources(ninfer_model_loading PRIVATE common/moe/weights.cpp inkling2/port
     inkling2/frontend/resources.cpp inkling2/execution/profile.cpp)
 target_sources(ninfer_model_runtime PRIVATE inkling2/startup.cpp inkling2/program/planning.cpp inkling2/program/program.cpp
     inkling2/frontend/chat_template.cpp
+    inkling2/frontend/image.cpp
     inkling2/frontend/frontend.cpp inkling2/frontend/output_session.cpp)
 target_sources(ninfer_model_runtime PRIVATE
   common/context/state_store.cpp

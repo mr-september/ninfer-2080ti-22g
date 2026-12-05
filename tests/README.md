@@ -24,6 +24,8 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   cancellation and Host/CUDA buffer lifetimes;
 - `models/inkling2/` — Inkling-2-Mini tokenizer ids and decodes against goldens from the HF
   tokenizers library (`fixtures/inkling2/`); needs `NINFER_INKLING2_PACK` and is skipped without it;
+  chat-template renders including image blocks, image plans and patch layout, and (with
+  `NINFER_INKLING2_ARTIFACT`) the Frontend's image prompts: placeholder expansion, budgets, context;
 - `bench/ttft/` — HTTP measurements, campaign orchestration and workload construction;
 - root C++ tests — core storage, public API, serving protocols, logging, benchmark reports and
   causal-scoring evaluation;

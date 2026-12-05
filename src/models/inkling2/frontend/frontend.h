@@ -21,13 +21,30 @@ struct FrontendOptions {
     std::string chat_template_source;
     std::string chat_template_source_name;
     std::uint32_t max_context = 2'048;
+    // Images: the placeholder token the chat template writes for one (the artifact's vision
+    // component names it), and the most cells (prompt tokens) one image may take. Empty / zero:
+    // the Engine has no vision tower and a request with an image is refused.
+    std::string image_token;
+    std::uint32_t image_cells = 0;
+};
+
+// One image of a prompt: its cells are the prompt tokens [first_token, first_token + cells), all the
+// placeholder token, and `patches` the tower's input (BF16 [grid_h * grid_w][20 * 20 * 3]).
+struct PreparedImage {
+    std::size_t first_token = 0;
+    std::uint32_t cells     = 0;
+    int grid_w = 0, grid_h = 0;
+    std::shared_ptr<const std::vector<std::uint16_t>> patches;
 };
 
 struct PreparedPromptData {
-    // Positions are the token indices: Inkling-2-Mini has no media or position remapping.
+    // Positions are the token indices: Inkling-2-Mini has no position remapping, and an image's
+    // cells are tokens in sequence like any other.
     std::vector<TokenId> token_ids;
+    std::vector<PreparedImage> images;
     bool reusable = true;
     std::shared_ptr<const frontend::DeclaredTools> tools;
+    PromptPreparationStats stats;
     double seconds          = 0.0;
     double tokenize_seconds = 0.0;
 };
@@ -63,8 +80,8 @@ public:
     [[nodiscard]] static PreparedPromptData take(PreparedPrompt&& prompt);
 };
 
-// Mirrors qwen::Frontend, the surface the Engine core calls, for Inkling-2-Mini: text input
-// only, the model's own chat template, no output constraints, no tool-choice constraints.
+// Mirrors qwen::Frontend, the surface the Engine core calls, for Inkling-2-Mini: text and image
+// input, the model's own chat template, no output constraints, no tool-choice constraints.
 // A thinking budget is enforced by the OutputSession. Context-cache hints in a PromptInput are
 // ignored.
 class Frontend {
