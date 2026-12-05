@@ -62,7 +62,7 @@ ninfer_internal_includes(ninfer_inkling2_execution)
 # includes so every engine-owned core header (arena, tensor, weight, qtype) still resolves to
 # src/core; graft/include contributes only paths the engine does not provide.
 target_include_directories(ninfer_inkling2_execution PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/include)
+  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/include)
 # The ggml archive also carries donor/arena.cu (moved from the graft target): the executor owns
 # a WorkspaceArena, and graft links execution — keeping arena.cu on the engine side of that edge
 # avoids a static-library cycle.
@@ -82,23 +82,23 @@ target_compile_options(ninfer_inkling2_ggml PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcudafe=--diag_suppress=177>)
 file(GLOB NINFER_INKLING2_GGML_KERNELS CONFIGURE_DEPENDS
-     ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/gguf/*.cu
-     ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/sm70/*.cu)
+     ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/gguf/*.cu
+     ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/sm70/*.cu)
 target_sources(ninfer_inkling2_ggml PRIVATE
   ${NINFER_INKLING2_GGML_KERNELS}
-  inkling2/graft/gguf/gguf_linear.cpp
+  inkling2/bridge/gguf/gguf_linear.cpp
   # Donor support objects the ggml reader calls into (the workspace arena the executor owns,
   # device-route and wait helpers, layout).
-  inkling2/graft/donor/arena.cu
-  inkling2/graft/donor/device_route.cpp
-  inkling2/graft/donor/device_wait.cu
-  inkling2/graft/donor/layout.cpp
+  inkling2/bridge/support/arena.cu
+  inkling2/bridge/support/device_route.cpp
+  inkling2/bridge/support/device_wait.cu
+  inkling2/bridge/support/layout.cpp
   # graft bridge: destination-side definitions (Tensor device ctor, joins) + disabled-feature
   # stubs; the ggml reader calls the Tensor ctor.
-  inkling2/graft/src/graft_bridge.cpp)
+  inkling2/bridge/support/device_bridge.cpp)
 target_include_directories(ninfer_inkling2_ggml PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/graft/gguf
+  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/gguf
   # graft_bridge.cpp includes donor model.h -> models/inkling2/config.h, which the engine-side
   # vendor forwarder provides (same path the graft target uses).
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/execution/vendor
