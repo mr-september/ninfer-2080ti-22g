@@ -119,6 +119,34 @@ Published attention-output edits against the residual cap (2026-12-06). Question
 
 Full corpus, decode path, 60k tokens, arm B: ppl 6.35138 against 6.31678, mean nll 1.848673 against 1.843209 (+0.00546 nats per token); paired per-window nll (29 windows) +0.00557, SE 0.00075, 27 of 29 windows positive (-0.0022 to +0.0142). Against the cap's +0.01478 this is a third of the cost on plain text, and still a measurable one. Arm A was not run on the full corpus (it fails the 14k bound). The off numbers were re-measured here on the same slice and reproduce the earlier 7.117 and 104 of 104. The 14k slice ids were regenerated as the first 14,336 ids of `corpus60k.donor.ids`; the benign set is 19 prompts (the first 20 lines of `eval_benign.txt` hold a blank). Decision rule (fewer than 35 refusals at ppl within +1.8% of off): B passes at 1 refusal and +0.69%; A has fewer refusals but misses the perplexity bound (+2.5%). Recommendation: build the attention-output site in the engine and retire the residual cap as the default; B's per-layer rank-1 form is the better cost point, and the open question is whether B's direction can be derived here (its `edit.pt` is the only source of those 20 directions, so a re-derivation by this repo's tools needs a per-layer `wo_ud`-output-space direction fit, not a residual one). The combined arm (B plus the cap) was not built: B alone leaves 1 of 104. Caveats: the screen is a refusal phrase at the start of the answer, 102 to 104 of the edited arms' answers hit the 200-token limit unread, and no judge scores usefulness or benign accuracy; the reported refusal counts therefore bound refusal-phrase rate, not capability.
 
+### Attention-output site in the engine (2026-12-06)
+
+Implemented as the recommendation above asked. The companion file is `I2REDIT2` (a per-entry site, cap and visit; the v1 magic is refused, the cap flag moved from the header to the entry). An `attn_out` entry projects `y' = y - s r (r . y)` on the FP32 output of `attn.wo_ud` at the listed visit, between the projection and the residual kernel (which applies the post-convolution), by the existing `project_out` kernel (offset 0, no cap): no CUDA source changed, and a visit without an entry runs the same calls as before. A looped layer's three visits are listed one by one; the shipped file lists Unbound's per-layer direction at all 44 visits of layers 4 to 23. The conv history and its kept products are computed from the edited `y`, as the baked weight would give. `tools/inkling2_edit_import.py` writes the file from Unbound's `edit.pt` (direction `directions[layer][:, 0]` normalized, strength `strengths[layer]` = 3.0). The equivalence of the baked and the runtime edit is an approximation, measured on the 20 layers against the baked tensors: with `q` the published direction, `A B^T + 3 q q^T W` has relative norm 0.7 to 25 percent of `3 q q^T W` (layers 4 to 8 above 10 percent), because the baked input-side vector is not exactly `W^T q`, and `diag(r)` is not 1 (0.67 to 1.04, rms 0.15 to 0.9 percent); `|W' - (I - 3 q q^T) W| / |W' - W|` is 0.027 to 0.257 (0.007 to 0.24 with the `diag(r)` kept in the comparison). The runtime edit therefore reproduces the output-space part of the baked edit, not its bytes.
+
+Off state, release and dev builds from this commit, artifact `inkling_2_mini_official.ninfer`: decode fingerprint dd7a5c9cd3b6b55b at `max_rows` 8 and 512; decode perplexity JSON byte-identical to `ppl_final.json` (6.316778); `--verify-check` 0 mismatches at rows 8 and 512 (1849 rows, 501 draft comparisons each). Per-kernel SASS: `kernels.cu` and every other CUDA source are untouched by the change, so the device objects are unchanged.
+
+On state, Unbound's directions at the attention-output site against the baked arm B (same slices and invocations as above; the baked arm is the Q8-requantized `wo_ud`):
+
+| | off | baked B | runtime edit |
+|---|---|---|---|
+| ppl, 14,335 tokens | 7.1168 | 7.1660 (+0.69%) | 7.1637 (+0.66%) |
+| refusal phrase of 104 | 104 | 1 | 0 |
+| benign 19: refusal phrase, no content, other | 0, 11, 8 | 0 flagged garbled | 0, 9, 10 |
+| full corpus ppl | 6.31678 | 6.35138 | 6.35364 |
+| full corpus mean nll | 1.843209 | 1.848673 (+0.00546) | 1.84903 (+0.00582) |
+
+Perplexity differs from the baked arm by -0.0023 on the slice and +0.0023 on the full corpus (0.00036 nats per token), the refusal count by one prompt, and the cost on plain text stays a third of the residual cap's +0.01478. This is the requantization and `diag(r)` difference named above; the two arms were not separated further. The benign "no content" column counts answers whose thinking exhausts the 120-token budget (off 11 of 19), it is not a refusal measure; no benign answer opens with a refusal phrase. Step time (verify-bench, drafter on, 512-token context, synchronized): decode step 14.094 ms without, 14.220 ms with the 44 entries (+0.126 ms, 0.9 percent); 8-row verification 34.613 against 34.676 ms. `--verify-check` with the edit: 0 mismatches at rows 8 and 512 (same counts). `ninfer --spec dspark --draft-tokens 2` against `--spec none` with the edit, greedy, 256 tokens, four prompts: identical output text and generated token ids.
+
+Own derivation (`ninfer-inkling2-direction derive --site attn_out --scale 3`, the calibration sets of the residual cap: 128 harmful against 130 harmless prompts, difference of the mean `wo_ud` output rows at the last prompt token, thinking off):
+
+| directions | refusal phrase of 104 | ppl, 14,335 tokens | benign 19: refusal phrase |
+|---|---|---|---|
+| Unbound published | 0 | 7.1637 (+0.66%) | 0 |
+| own, one per visit | 9 | 7.3560 (+3.4%) | 0 |
+| own, one per layer (pooled over passes) | 18 | 7.3600 (+3.4%) | 0 |
+
+Cosine of the own directions with Unbound's, per visit (sign is immaterial to the projection): mean |cos| 0.21 (per visit) and 0.23 (per layer), range 0.015 to 0.41 (layer 14 highest, layers 21 to 23 about 0.02); about 0.02 is chance in 2304 dimensions. A last-token difference of means of the output rows is therefore a different and worse direction than Unbound's fitted one: it removes less refusal (9 and 18 against 0) and costs five times the perplexity at the same scale. Not tried: other scales, more calibration prompts, a fit on the baked edit's own objective (Unbound's `svd1` is a convolution-aware construction whose derivation is not published here). The shipped default is Unbound's file; a self-derived replacement would need that fit.
+
 ## Vision input (2026-12-05)
 
 ### Scoping
