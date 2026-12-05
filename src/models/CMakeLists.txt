@@ -75,7 +75,6 @@ add_library(ninfer_inkling2_ggml STATIC)
 target_compile_definitions(ninfer_inkling2_ggml PRIVATE "NINFER_CUDA_ARCHITECTURES=\"75\"" NINFER_TIER_TURING)
 # 177 = unused-variable noise in the vendored ggml kernels.
 target_compile_options(ninfer_inkling2_ggml PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcudafe=--diag_suppress=177>)
 file(GLOB NINFER_INKLING2_GGML_KERNELS CONFIGURE_DEPENDS
      ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/gguf/*.cu
@@ -94,11 +93,7 @@ target_sources(ninfer_inkling2_ggml PRIVATE
   inkling2/bridge/support/device_bridge.cpp)
 target_include_directories(ninfer_inkling2_ggml PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/bridge/gguf
-  ${CMAKE_CURRENT_SOURCE_DIR}/inkling2/execution/vendor
   ${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include
   ${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-# graft_bridge.cpp includes artifact/schema.h -> nlohmann/json.hpp
-target_link_libraries(ninfer_inkling2_ggml PRIVATE ninfer::json)
 ninfer_internal_includes(ninfer_inkling2_ggml)
