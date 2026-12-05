@@ -1,5 +1,5 @@
 # Immutable loading and mutable execution have separate compile owners.
-add_library(ninfer_model_loading STATIC registry.cpp common/bindings.cpp common/weights.cpp)
+add_library(ninfer_model_loading STATIC registry.cpp common/bindings.cpp common/weights.cpp common/component_weights.cpp)
 target_sources(ninfer_model_loading PRIVATE
   qwen4_exp/ple/parameters.cpp
   qwen4_exp/ple/disk/table.cpp)
