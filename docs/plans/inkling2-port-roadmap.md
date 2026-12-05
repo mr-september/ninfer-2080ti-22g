@@ -16,7 +16,7 @@ The donor figures are for the Unbound Q4_K_M GGUF; the step-2 comparison uses th
 
 The earlier 0.0845 nats/token gap (7.2371 vs 6.6505) was not quantization-dominated: the executor passed the tap weight matrices instead of the computed per-token taps to `kv_post` on the four full-attention layers (5/11/17/23). Localized 12-03 by per-visit residual comparison against a scratch donor build (first departure at visit 5, relative L2 0.57 against 0.029 donor route noise); with the fix, windows 0–3 match the donor to within 0.0008 nats on three windows and 0.0067 on window 0 (cause not isolated; candidates: BF16 rounding of linear outputs where the donor keeps fp32, and the Q8 embedding against the donor's Q4_K). The v3 requantization term (0.0248 nats on one window) was measured with the defect present and is not established. Full corpus after the fixes and the speed work: Unbound within 0.0005 nats of the donor overall (17 of 29 windows above it), so step 1's perplexity gate is closed.
 
-Scope: text only. No vision encoder. DSpark is step 3.
+Scope: text and image input (the release's vision tower as an optional artifact component; status below). DSpark is step 3.
 
 ## Two coupled tracks
 
@@ -35,6 +35,7 @@ Sequence (agreed 2026-11-30): engine backend first, artifact second, DSpark last
 | M4 speed | closed by M5: fused device-routed MoE decode, per-group q8_1 activation quantization with FP32 outputs, key-split attention and CUDA graphs bring decode to 14.6 ms/token (graph) against the donor's 14.3; census parity per kernel group except the LM head (+0.15 ms: the donor selects a cooperative Q6_K route through a per-device route profile, which we do not install). Serve seam (`model_construction.cpp` has no Inkling2 route) still open |
 | M5 step 1 | passed 12-03: gguf_blocks_v1 storage, reader dispatch, fused MoE, graphs; full-corpus perplexity matches the donor (Unbound 6.6536 vs 6.6505). Greedy battery still unreported (reported only, not a gate); remaining LM-head gap above |
 | M5 step 2 | in progress: official pack converts on CPU to a port-named artifact (NVFP4 repack, power-of-two int8 coda, Q8_0 dense, per-expert scale vectors); engine consumes it; tier set chosen by the per-tier ablation (coda experts 4-bit, head Q4_K, embedding Q6_G64, attention left at Q8_0): 15.25 GB, full-corpus ppl 6.3168 (donor 6.3112, official Q8_0-coda baseline 6.2972), 14.53 ms/token; NVFP4 decode is no faster than Q4_K per visit; remaining: greedy battery against the donor, repo-native kernels replacing the bridge |
+| Vision | done 12-05: tower (BF16 matrices, FP32 residual) as the optional `vision` artifact component, Frontend image planning and placeholder expansion, prefill row injection, `ninfer --image`, serve image parts. Rows match an independent float64 forward at 1.0 to 1.5 percent relative RMS (the BF16 pipeline's own noise floor); three synthetic images are described correctly, the first 23 greedy tokens equal the donor's on the shapes image; encode 149 ms for 300 tokens, 16.0 s at the 4,096-token maximum; planned total 16.6 GiB at context 4096 and at the maximum image; text-only gates unchanged. Details in `port/m6/engine-seam.md` |
 
 ## Steps and gates
 
@@ -98,4 +99,4 @@ Not transferable: NVFP4 repack and the power-of-two int8 coda (no such source fo
 - Quality methodology (Strata, external): same-word agreement and KL drift against the reference, robust where greedy prefixes are chaos-dominated; Strata reports 92.35/96.68/100.00% same-word for its 10.47/14.35/19.35 GB packs.
 - Known landmine: SM75 int8 GEMM shape holes (M=97..127 via the cuBLAS int8 path).
 
-**Deferred.** Vision; int8 KV beyond the M4 measurement; expert host-residency; W8A8 tensor-core linears until the speed census shows compute-bound work worth serving.
+**Deferred.** int8 KV beyond the M4 measurement; expert host-residency; W8A8 tensor-core linears until the speed census shows compute-bound work worth serving.
