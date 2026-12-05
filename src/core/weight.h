@@ -20,11 +20,9 @@ enum class QType : std::uint16_t {
     NF4_G16_E4M3FN               = 9,
     FP8_E4M3FN_BLOCK128X128_BF16 = 10,
 
-    // The donor formats grafted for the Inkling-2 donor tree (graft/include/core/qtype.h
-    // forwards here). The donor numbers T2 and the ggml block types 9-33; this port owns 9
-    // and 10, so the donor-only formats are appended past them. Nothing stores these numbers
-    // on disk: the port's binder names formats from artifact metadata, and this port binds
-    // no ggml blocks.
+    // The ggml block formats of the Inkling-2 bridge. The donor numbers T2 and the ggml block
+    // types 9-33; the engine owns 9 and 10, so the donor-only formats are appended past them.
+    // Nothing stores these numbers on disk: the binder names formats from artifact metadata.
     T2_G128_FP16 = 34,
     GGUF_Q8_0    = 35,
     GGUF_Q2_K    = 36,
@@ -55,10 +53,10 @@ enum class QType : std::uint16_t {
 enum class QuantLayout : std::uint16_t {
     RowSplit                   = 0,
     Contiguous                 = 1,
-    // Donor names carried in by the inkling2 graft (sm70/gguf code reads these tags; the numbers
-    // are in-process only — `.ninfer` layout ids keep the port values below). RowSplitPanel is
-    // RowSplit's bytes permuted into kRowSplitPanelRows-row panels; GgufBlocks is rows of whole
-    // ggml blocks as a GGUF stores them (the graft's gguf bridge tags its weights with this).
+    // Donor names the Inkling-2 bridge reads (sm70/gguf code reads these tags; the numbers are
+    // in-process only, `.ninfer` layout ids keep the values below). RowSplitPanel is RowSplit's
+    // bytes permuted into kRowSplitPanelRows-row panels; GgufBlocks is rows of whole ggml blocks
+    // as a GGUF stores them (the bridge's ggml reader tags its weights with this).
     BlockScaleK16M128x4        = 2,
     RowScale                   = 3,
     RowPagedG16_4K             = 4,
@@ -69,7 +67,7 @@ enum class QuantLayout : std::uint16_t {
 };
 
 // Rows per stored panel; kernels address panel and row-major forms with one shifted expression
-// (donor core/weight.h — the graft's sm70 views call this on w.layout).
+// (donor core/weight.h; the bridge's sm70 views call this on w.layout).
 inline constexpr int kRowSplitPanelRows  = 4;
 inline constexpr int kRowSplitPanelShift = 2;
 static_assert((1 << kRowSplitPanelShift) == kRowSplitPanelRows,
@@ -103,7 +101,7 @@ struct Weight {
     float weight_scale_divisor = 0.0F;
     float input_scale_divisor  = 0.0F;
 
-    // Donor fields (inkling2 graft): an NVFP4 plane assembled from several source matrices carries
+    // Donor fields (Inkling-2 bridge): an NVFP4 plane assembled from several source matrices carries
     // one divisor per source after the scales; the divisor of row r is element r /
     // weight_divisor_rows (donor core/weight.h). input_columns is the INT32 [K] gather of a GGUF
     // matrix whose stored columns permute the input's; null otherwise.

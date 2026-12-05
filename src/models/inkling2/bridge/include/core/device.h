@@ -322,11 +322,11 @@ private:
 
 namespace ninfer {
 
-// graft: the destination engine's Ops take this port class by value (ninfer/ops/*.h). It keeps
-// the port's field layout, so a port-compiled Op reads the same bytes, and adds the conversion
-// from the donor's DeviceExecutionView so grafted code can hand a rank's view to those Ops. The
-// graft's device identity comes from the calling thread's bound device, which the donor's
-// DeviceBinding establishes around every such call.
+// The engine's Ops take this class by value (ninfer/ops/*.h). It keeps the engine's field
+// layout, so an engine-compiled Op reads the same bytes, and adds the conversion from the donor's
+// DeviceExecutionView so the bridge can hand a rank's view to those Ops. The device identity comes
+// from the calling thread's bound device, which the donor's DeviceBinding establishes around every
+// such call.
 class CudaExecutionView {
 public:
     CudaExecutionView() noexcept = default;
@@ -338,8 +338,8 @@ public:
         device_ = Device::cuda(ordinal);
     }
 
-    // graft: some grafted call sites hand an Op a bare stream. The device facts come from the
-    // calling thread's bound device, which the donor's DeviceBinding establishes around them.
+    // Some bridge call sites hand an Op a bare stream. The device facts come from the calling
+    // thread's bound device, which the donor's DeviceBinding establishes around them.
     CudaExecutionView(cudaStream_t stream) noexcept : stream_(stream) {
         int ordinal = 0;
         cudaGetDevice(&ordinal);

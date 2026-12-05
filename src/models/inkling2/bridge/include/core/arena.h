@@ -1,8 +1,8 @@
 #pragma once
 
-// graft shim: the port's core/arena.h (MemoryArena) and the donor's device-arena surface in
-// one header, so the grafted executor and the port's Op surface share one arena view.
-// WorkspaceArena names the donor's owning DeviceArena, as in the donor tree; the port's
+// The engine's core/arena.h (MemoryArena) and the donor's device-arena surface in one header,
+// so the executor, the ggml reader and the engine's Op surface share one arena view.
+// WorkspaceArena names the donor's owning DeviceArena, as in the donor tree; the engine's
 // non-owning MemoryArena remains what its Ops take.
 
 #include "../../../../../core/arena.h"

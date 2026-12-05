@@ -19,7 +19,7 @@
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/weight_input.h"
-#include "ops/linear/gguf/gguf_linear.h"  // graft: vendored donor GGUF reader backend
+#include "ops/linear/gguf/gguf_linear.h"  // the ggml-derived block-quant reader (bridge/)
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

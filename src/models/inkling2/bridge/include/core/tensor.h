@@ -1,9 +1,8 @@
 #pragma once
 
-// graft: the destination engine OWNS Tensor. This mirrors the port's src/core/tensor.h — the
-// authoritative LAYOUT (port-compiled Ops read these bytes) — and adds the donor's device-less
-// construction (graft_bridge.cpp). The `Device` member is PRESENT: closing the layout seam
-// between graft translation units and port-compiled ops (graft-checklist §4 risk 2).
+// The engine owns Tensor. This mirrors src/core/tensor.h, the authoritative layout (engine-compiled
+// Ops read these bytes), and adds the donor's device-less construction (support/device_bridge.cpp).
+// The `Device` member is present so the bridge's units and the engine's Ops agree on the layout.
 #include "core/dtype.h"
 #include "core/memory.h"
 
@@ -23,8 +22,8 @@ struct Tensor {
     Tensor() noexcept = default;
     Tensor(MemorySpan memory, DType dtype, std::initializer_list<std::int32_t> shape);
     Tensor(void* data, Device device, DType dtype, std::initializer_list<std::int32_t> shape);
-    // graft: the donor's device-less form (the donor Tensor carried no device); defined in
-    // graft_bridge.cpp against the caller's bound CUDA device.
+    // The donor's device-less form (the donor Tensor carried no device); defined in
+    // support/device_bridge.cpp against the caller's bound CUDA device.
     Tensor(void* data, DType dtype, std::initializer_list<std::int32_t> shape);
     [[nodiscard]] static Tensor metadata(DType dtype, std::initializer_list<std::int32_t> shape);
 
