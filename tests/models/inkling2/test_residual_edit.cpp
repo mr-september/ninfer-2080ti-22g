@@ -1,4 +1,4 @@
-// The residual edit file: a written edit reads back normalized, and every header or body that does
+// The edit file: a written edit reads back normalized, and every header or body that does
 // not fit the model is refused. No artifact or GPU.
 #include "models/inkling2/port_config.h"
 #include "models/inkling2/residual_edit.h"
@@ -41,20 +41,24 @@ int main() {
 
     ink::ResidualEdit edit;
     edit.hidden     = 4;
-    edit.cap        = true;
+    edit.sites      = {ink::EditSite::Residual, ink::EditSite::Residual, ink::EditSite::AttnOut};
     edit.visits     = {4, 30, 47};
+    edit.caps       = {1, 0, 0};
     edit.scales     = {1.0f, 0.5f, 2.5f};
-    edit.offsets    = {0.0f, -1.5f, 3.0f};
+    edit.offsets    = {0.0f, -1.5f, 0.0f};
     edit.directions = {3, 0, 4, 0, 0, 2, 0, 0, 1, 1, 1, 1};
     ink::write_residual_edit(path, edit);
     const ink::ResidualEdit read = ink::read_residual_edit(path, config);
-    expect(read.cap, "cap flag round trip");
+    expect(read.sites == edit.sites && read.caps == edit.caps, "site and cap round trip");
     expect(read.visits == edit.visits && read.scales == edit.scales && read.offsets == edit.offsets, "entries round trip");
     expect(std::abs(read.directions[0] - 0.6f) < 1e-7f && std::abs(read.directions[2] - 0.8f) < 1e-7f &&
                std::abs(read.directions[5] - 1.0f) < 1e-7f && std::abs(read.directions[8] - 0.5f) < 1e-7f,
            "every direction normalized to unit length");
-    expect(read.find(30) == 1 && read.find(47) == 2 && read.find(5) == -1 && read.find(48) == -1,
-           "entry lookup by visit");
+    using ink::EditSite;
+    expect(read.find(EditSite::Residual, 30) == 1 && read.find(EditSite::AttnOut, 47) == 2 &&
+               read.find(EditSite::Residual, 47) == -1 && read.find(EditSite::AttnOut, 4) == -1 &&
+               read.find(EditSite::Residual, 5) == -1,
+           "entry lookup by site and visit");
 
     ink::Config narrow = config;
     narrow.hidden_size = 8;
@@ -67,6 +71,28 @@ int main() {
     unordered.visits = {4, 4, 47};
     ink::write_residual_edit(path, unordered);
     expect(throws([&] { (void)ink::read_residual_edit(path, config); }), "visits not ascending");
+
+    ink::ResidualEdit site_order = edit;
+    site_order.sites = {EditSite::AttnOut, EditSite::Residual, EditSite::Residual};
+    ink::write_residual_edit(path, site_order);
+    expect(throws([&] { (void)ink::read_residual_edit(path, config); }), "sites not ascending");
+
+    ink::ResidualEdit both = edit;  // the same visit at both sites is two entries
+    both.sites   = {EditSite::Residual, EditSite::AttnOut, EditSite::AttnOut};
+    both.visits  = {47, 4, 47};
+    both.caps    = {0, 0, 0};
+    both.offsets = {0.0f, 0.0f, 0.0f};
+    ink::write_residual_edit(path, both);
+    expect(ink::read_residual_edit(path, config).find(EditSite::AttnOut, 47) == 2, "one visit at both sites");
+
+    ink::ResidualEdit capped_attn = edit;
+    capped_attn.caps = {0, 0, 1};
+    ink::write_residual_edit(path, capped_attn);
+    expect(throws([&] { (void)ink::read_residual_edit(path, config); }), "attention-output cap");
+    ink::ResidualEdit offset_attn = edit;
+    offset_attn.offsets = {0.0f, -1.5f, 0.5f};
+    ink::write_residual_edit(path, offset_attn);
+    expect(throws([&] { (void)ink::read_residual_edit(path, config); }), "attention-output offset");
 
     ink::ResidualEdit zero = edit;
     zero.directions.assign(12, 0.0f);

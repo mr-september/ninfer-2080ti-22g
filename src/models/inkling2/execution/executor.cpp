@@ -420,11 +420,11 @@ struct Executor::Impl {
     DeviceBuffer vision_backing, d_patches, d_image_rows;
     std::optional<DeviceArena> vision_ws;
 
-    // The rank-1 residual edit (null: none), its directions on the device, the entry each visit
-    // applies (-1: none), and the state probe.
+    // The rank-1 edit (null: none), its directions on the device, the entry each visit applies at
+    // the residual site and at the attention output (-1: none), and the state probe.
     std::shared_ptr<const ResidualEdit> edit;
     DeviceBuffer edit_directions;
-    std::vector<int> edit_at;
+    std::vector<int> edit_at, attn_edit_at;
     StateProbe state_probe;
 
     struct StateBook {
@@ -477,11 +477,15 @@ struct Executor::Impl {
             if (edit->hidden != std::uint32_t(hidden) || edit->entries() == 0 ||
                 edit->directions.size() != edit->entries() * std::size_t(hidden) ||
                 edit->scales.size() != edit->entries() || edit->offsets.size() != edit->entries() ||
-                edit->visits.back() >= visits.size()) {
+                edit->sites.size() != edit->entries() || edit->caps.size() != edit->entries() ||
+                *std::max_element(edit->visits.begin(), edit->visits.end()) >= visits.size()) {
                 throw std::invalid_argument("inkling2: the residual edit does not fit the model");
             }
             edit_at.assign(visits.size(), -1);
-            for (std::size_t e = 0; e < edit->entries(); ++e) { edit_at[edit->visits[e]] = int(e); }
+            attn_edit_at.assign(visits.size(), -1);
+            for (std::size_t e = 0; e < edit->entries(); ++e) {
+                (edit->sites[e] == EditSite::AttnOut ? attn_edit_at : edit_at)[edit->visits[e]] = int(e);
+            }
             edit_directions = DeviceBuffer(dev, edit->directions.size() * 4);
             cudaMemcpy(edit_directions.data(), edit->directions.data(), edit->directions.size() * 4,
                        cudaMemcpyHostToDevice);
@@ -1607,6 +1611,17 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
     // 9. Output projection; the residual update with the fused FFN mix.
     float* y = ws_f32(std::size_t(c.plane));
     project(c, chunk ? static_cast<const void*>(attn) : attn_q, q_floats, {{&p.output, y, hidden, 0}});
+    if (const int entry = edit ? attn_edit_at[v] : -1; entry >= 0) {
+        // The output-space edit of the projection, before the post-convolution and the residual add.
+        kern::project_out(y,
+                          static_cast<const float*>(edit_directions.data()) +
+                              std::size_t(entry) * std::size_t(hidden),
+                          edit->scales[std::size_t(entry)], 0.0f, false, t, hidden, stream);
+    }
+    if (state_probe) {
+        cudaStreamSynchronize(stream);
+        state_probe(EditSite::AttnOut, v, y, std::size_t(t));
+    }
     if (vp.start) {
         st.blocks.push_back(st.cur);
         st.cur = st.acquire();
@@ -1671,7 +1686,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
                               static_cast<const float*>(edit_directions.data()) +
                                   std::size_t(entry) * std::size_t(hidden),
                               edit->scales[std::size_t(entry)], edit->offsets[std::size_t(entry)],
-                              edit->cap, t, hidden, stream);
+                              edit->caps[std::size_t(entry)] != 0, t, hidden, stream);
             if (mixed) { kern::mix(next, stream); }
         }
     }
@@ -1897,7 +1912,7 @@ void Executor::Impl::run_call(Session& session, Call& c, std::span<const ImageRo
         visit(session, v, c);
         if (state_probe) {
             cudaStreamSynchronize(stream);
-            state_probe(v, c.state[st.cur], std::size_t(t));
+            state_probe(EditSite::Residual, v, c.state[st.cur], std::size_t(t));
         }
         if (spark && spark->tap_after[v] >= 0) {  // the state this visit leaves, a drafter tap
             cudaMemcpyAsync(taps + std::size_t(spark->tap_after[v]) * std::size_t(c.plane),

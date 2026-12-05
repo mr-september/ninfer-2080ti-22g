@@ -613,7 +613,7 @@ The table lists executable defaults. The startup example selects a two-lane 64K 
 | `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend (`dspark`: Inkling-2-Mini only, and its default when the artifact has the drafter) | `mtp` |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` (DFlash needs it explicitly) | `3` |
 | `--lm-head-draft` / `--no-lm-head-draft` | force the optimized or the full proposal head | automatic: optimized when the artifact has one |
-| `--residual-edit FILE` | Inkling-2-Mini only: rank-1 residual edit applied to every request ([CLI](cli.md#residual-edit)) | off |
+| `--residual-edit FILE` | Inkling-2-Mini only: rank-1 residual or attention-output edit applied to every request ([CLI](cli.md#residual-edit)) | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests | unset |
 | `--vision` | enable media input and load Vision GPU allocations | off |

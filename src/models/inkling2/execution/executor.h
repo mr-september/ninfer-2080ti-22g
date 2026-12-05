@@ -115,10 +115,12 @@ public:
     // unpadded_vocab_size values, the scored vocabulary: the donor head is cut there).
     [[nodiscard]] const void* logits(std::size_t row = 0) const noexcept;
 
-    // Calls `probe(visit, state, rows)` after each visit of every later prefill or decode call (not
-    // under a captured graph: use it with prefill), with the device FP32 state the visit leaves
-    // ([rows][hidden_size], after the residual edit) once the stream has drained. For calibration.
-    using StateProbe = std::function<void(std::size_t visit, const float* state, std::size_t rows)>;
+    // Calls `probe(site, visit, x, rows)` in every later prefill or decode call (not under a captured
+    // graph: use it with prefill), once the stream has drained, with the device FP32 rows
+    // ([rows][hidden_size]) at each site, after that site's edit: EditSite::AttnOut after the
+    // attention output projection of every visit, EditSite::Residual after each visit. For calibration.
+    using StateProbe =
+        std::function<void(EditSite site, std::size_t visit, const float* x, std::size_t rows)>;
     void set_state_probe(StateProbe);
 
     // The physical layer a visit runs (visits in order: 0..5, 6..17 three times, 18..23).

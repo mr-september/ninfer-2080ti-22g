@@ -200,7 +200,7 @@ struct EngineOptions {
     MoeOptions moe;
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     SpeculativeOptions speculative;
-    // Inkling-2-Mini only: a rank-1 residual edit file (empty: none). Other families refuse it.
+    // Inkling-2-Mini only: a rank-1 edit file (residual stream or attention output) (empty: none). Other families refuse it.
     std::filesystem::path residual_edit;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
