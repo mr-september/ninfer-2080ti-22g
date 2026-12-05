@@ -1,7 +1,7 @@
 // Entry points into the vendored ggml CUDA kernels and the vector kernel (ggml_bridge_vec.cuh). The
 // activation quantizers follow ggml's q8_1, reading BF16 and optionally gathering the input columns.
 
-#include "ggml_bridge.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ggml_bridge_mmq_launch.cuh"
 #include "ggml_bridge_vec_launch.cuh"
 

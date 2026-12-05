@@ -5,7 +5,7 @@
 // in ggml_bridge_vec_launch.cuh and the matrix kernel's in ggml_bridge_mmq_launch.cuh, so an edit
 // of one family's launches compiles that family's units and the dispatch.
 
-#include "ggml_bridge_args.h"
+#include "ops/linear/gguf/ggml_bridge_args.h"
 
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/mmq.cuh"
