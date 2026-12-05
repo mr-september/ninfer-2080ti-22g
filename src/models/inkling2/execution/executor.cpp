@@ -509,8 +509,7 @@ struct Executor::Impl {
         identity = DeviceBuffer(dev, id.size() * 4);
         cudaMemcpy(identity.data(), id.data(), id.size() * 4, cudaMemcpyHostToDevice);
 
-        graphs_enabled = std::getenv("INK2_NO_GRAPHS") == nullptr &&
-                         std::getenv("INK2_EXEC_DEBUG") == nullptr;
+        graphs_enabled = std::getenv("INK2_NO_GRAPHS") == nullptr;
         if (s != view.stream()) { graphs_enabled = false; }  // capture requires one stream
         expert_tables.reserve(2 * std::size_t(config.num_hidden_layers));
 
@@ -1625,23 +1624,6 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
         ra.mix     = ffn_mix(c, p, ctl);
         kern::residual(ra, stream);
         if (chunk) { kern::keep_products(ra, keep_begin, t, stream); }
-        static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
-        if (stage_on && !chunk) {
-            // Mirror of reference probe seams (conv rows/out + cur) for L00 bisection (row 0).
-            auto rms_host = [&](const float* p_, std::size_t n) {
-                double s = 0.0;
-                for (std::size_t i = 0; i < n; ++i) s += double(p_[i]) * double(p_[i]);
-                return std::sqrt(s / double(n));
-            };
-            std::vector<float> h(hidden), yh(hidden), mix_h(hidden);
-            cudaMemcpy(yh.data(), y, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            cudaMemcpy(mix_h.data(), c.ffn_f32, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            cudaMemcpy(h.data(), ra.cur, hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            printf("[stage] L%02d post-attn pre_conv=%.4f cur=%.4f ffn_mix_raw=%.4f\n",
-                   vp.layer, rms_host(yh.data(), hidden), rms_host(h.data(), hidden),
-                   rms_host(mix_h.data(), hidden));
-            fflush(stdout);
-        }
     }
 
     // 10. FFN-side controller (loop layers), overwriting the FFN planes.
@@ -1753,24 +1735,6 @@ void Executor::Impl::experts_vector(const LPlan& p, const Call& c, kern::Residua
             p.down_type, {p.down_tab, p.down_row_bytes, hidden, width, p.down_aligned16},
             routes, active, 1, top_k, act2, pairs, sum, chunk, stream);
         ra.fixed = fixed;
-    }
-    static const bool stage_on = std::getenv("INK2_STAGE_DEBUG") != nullptr;
-    if (stage_on) {  // routing parity dump of row 0 (one line per MoE visit)
-        std::vector<std::int32_t> ridv(top_k);
-        std::vector<float> rwv(top_k), rlv(experts), blv(experts);
-        cudaMemcpy(rwv.data(), rw, std::size_t(top_k) * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(ridv.data(), rid, top_k * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
-        cudaMemcpy(rlv.data(), rl, rlv.size() * sizeof(float), cudaMemcpyDeviceToHost);
-        cudaMemcpy(blv.data(), p.router_bias, blv.size() * sizeof(float), cudaMemcpyDeviceToHost);
-        printf("[route] ids=");
-        for (int k = 0; k < top_k; ++k) printf("%d ", ridv[k]);
-        printf("w=");
-        for (int k = 0; k < top_k; ++k) printf("%.4f ", rwv[k]);
-        std::vector<float> srt(experts);
-        for (int e = 0; e < experts; ++e) srt[e] = 1.f / (1.f + std::exp(-rlv[e])) + blv[e];
-        std::sort(srt.begin(), srt.end(), [](float a, float b) { return a > b; });
-        printf("logit_top1=%.4f top%d_vs_top%d_gap=%.4f\n", srt[0], top_k, top_k + 1,
-               srt[top_k - 1] - srt[top_k]);
     }
 }
 
@@ -1929,18 +1893,7 @@ void Executor::Impl::run_call(Session& session, Call& c, std::span<const ImageRo
         }
     }
     float* taps = spark ? ws_f32(std::size_t(spark->taps - 1) * std::size_t(c.plane)) : nullptr;
-    static const bool exec_debug = std::getenv("INK2_EXEC_DEBUG") != nullptr;
     for (std::size_t v = 0; v < visits.size(); ++v) {
-        if (exec_debug && !c.chunk) {
-            // Mirror of reference INK2_DEBUG: rms of the first row of the current state at visit start.
-            std::vector<float> h(hidden);
-            cudaMemcpy(h.data(), c.state[st.cur], hidden * sizeof(float), cudaMemcpyDeviceToHost);
-            double s = 0.0;
-            for (float f : h) s += double(f) * double(f);
-            printf("v%03zu L%02up%u rms=%.6f blocks=%zu\n", v, visits[v].layer, visits[v].pass,
-                   std::sqrt(s / double(hidden)), st.blocks.size());
-            fflush(stdout);
-        }
         visit(session, v, c);
         if (state_probe) {
             cudaStreamSynchronize(stream);
