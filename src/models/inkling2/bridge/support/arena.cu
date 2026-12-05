@@ -80,7 +80,7 @@ bool wddm_evictable_budget() noexcept {
 
 } // namespace core
 
-namespace graft {
+namespace donor {
 DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     if (bytes == 0) { return; }
 
@@ -170,7 +170,7 @@ void DeviceBuffer::require_range(std::size_t byte_offset, std::size_t count,
     }
 }
 
-} // namespace graft
+} // namespace donor
 DeviceArena::Scope::Scope(DeviceArena& arena) noexcept
     : arena_(&arena), saved_offset_(arena.off_), saved_rank_(arena.active_rank_) {}
 
@@ -392,7 +392,7 @@ ScopedArenaRank::~ScopedArenaRank() noexcept {
     if (arena_.active_rank() != previous_rank_) { arena_.activate_rank(previous_rank_); }
 }
 
-namespace graft {
+namespace donor {
 PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
     if (size_bytes == 0) { throw std::invalid_argument("PinnedHostBuffer size must be nonzero"); }
 
@@ -489,5 +489,5 @@ void* PinnedHostBuffer::data() const noexcept { return data_; }
 
 std::size_t PinnedHostBuffer::size() const noexcept { return size_; }
 
-} // namespace graft
+} // namespace donor
 } // namespace ninfer

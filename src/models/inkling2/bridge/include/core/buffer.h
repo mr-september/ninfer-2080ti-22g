@@ -1,15 +1,13 @@
 #pragma once
 
-// graft shim: one owning-buffer surface for grafted translation units. ninfer's DeviceBuffer
-// and PinnedHostBuffer (core/buffer.h in the destination tree) are DIFFERENT classes from the
-// donor's (port: private data_/bytes_/device_ and a (Device,size) ctor; donor: public p/bytes,
-// bytes-only ctor) — same mangled names, incompatible layouts. Sharing one object file between
-// them corrupted silently, and 10x LNK2005 made it loud (link round 17). Resolution, per
-// "the destination owns the name": the donor-shaped classes live in ninfer::graft and are
-// aliased back into ninfer for grafted TUs only. A TU that includes BOTH headers gets an
-// ambiguity error — the guardrail is intentional: un-namespace one of them for real.
-// HostBuffer and CudaHostRegistration stay the port's, as the destination tree's headers name
-// them; their definitions are copied from the port's core/buffer.h and must keep that layout.
+// One owning-buffer surface for the bridge's translation units. The engine's DeviceBuffer and
+// PinnedHostBuffer (src/core/buffer.h) are different classes from the donor's (engine: private
+// data_/bytes_/device_ and a (Device,size) constructor; donor: public p/bytes, bytes-only
+// constructor) with the same mangled names and incompatible layouts. The donor-shaped classes
+// therefore live in ninfer::donor and are aliased into ninfer for the bridge's translation units
+// only. A unit that includes both headers gets an ambiguity error; that guardrail is intended.
+// HostBuffer and CudaHostRegistration stay the engine's; their definitions are copied from
+// src/core/buffer.h and must keep that layout.
 
 #include "core/memory.h"
 
@@ -63,8 +61,8 @@ private:
     CudaHostView view_;
 };
 
-// --- Donor-shaped owning buffers: ninfer::graft, aliased back for grafted TUs (see top) ---------
-namespace graft {
+// --- Donor-shaped owning buffers: ninfer::donor, aliased into ninfer for the bridge (see top) ---
+namespace donor {
 
 class DeviceBuffer {
 public:
@@ -129,10 +127,10 @@ private:
     void* data_ = nullptr;
 };
 
-} // namespace graft
+} // namespace donor
 
-using graft::DeviceBuffer;
-using graft::PinnedHostBuffer;
-using graft::HostMemoryRegistration;
+using donor::DeviceBuffer;
+using donor::PinnedHostBuffer;
+using donor::HostMemoryRegistration;
 
 } // namespace ninfer
