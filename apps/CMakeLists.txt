@@ -64,6 +64,12 @@ ninfer_internal_includes(ninfer-inkling2-engine-check)
 target_link_libraries(ninfer-inkling2-engine-check PRIVATE ninfer_engine ninfer::json CUDA::cudart)
 ninfer_windows_utf8(ninfer-inkling2-engine-check)
 
+# The vision tower alone: preprocessing, rows and timing for qualification against the reference.
+add_executable(ninfer-inkling2-vision logit_compare/inkling2_vision.cpp)
+ninfer_internal_includes(ninfer-inkling2-vision)
+target_link_libraries(ninfer-inkling2-vision PRIVATE ninfer_engine ninfer::json CUDA::cudart)
+ninfer_windows_utf8(ninfer-inkling2-vision)
+
 # Derivation and refusal check of a rank-1 residual edit (--residual-edit).
 add_executable(ninfer-inkling2-direction logit_compare/inkling2_direction.cpp)
 ninfer_internal_includes(ninfer-inkling2-direction)
