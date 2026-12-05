@@ -17,8 +17,11 @@ norms and add input-dependent K/V conv projections.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Mapping
+
+import numpy as np
 
 from .model import Model, Parameter
 from .resources import load_resources
@@ -399,6 +402,7 @@ def build_model(
     resource_dir: str | Path,
     resource_overrides: Mapping[str, str | Path] | None = None,
     drafter=None,
+    vision: bool = False,
 ) -> Model:
     config = text_config(store.metadata)
     refs, resources, count, special = load_resources(
@@ -434,6 +438,8 @@ def build_model(
         builder.block(f"text/layers/{block}/", block, config)
     if drafter is not None:
         _dspark(model, drafter, config)
+    if vision:
+        _vision(model, store, config)
     return model
 
 
@@ -511,6 +517,48 @@ def _dspark(model: Model, drafter, config: dict) -> None:
         matrix(p + "mlp/gate", g + "ffn_gate.weight", (width, h), p + "mlp_input")
         matrix(p + "mlp/up", g + "ffn_up.weight", (width, h), p + "mlp_input")
         matrix(p + "mlp/down", g + "ffn_down.weight", (h, width), p + "mlp_product")
+
+
+def vision_config(pack, config: dict) -> dict:
+    """The `vision` component's config: the release's vision_config checked against the text
+    model's width. `rope_theta` (the 2D rotary base of the tower's heads) and `max_image_tokens`
+    (the most merged cells an image may take before it is resized) are not in the release's files; they
+    are llama.cpp's values for this tower, which the vision reference tests exercise."""
+    raw = pack.store.config["vision_config"]
+    image_token = json.loads((Path(pack.path) / "processor_config.json").read_text(encoding="utf-8"))["image_token"]
+    out = {"architectures": ["Inkling2Vision"], "model_type": "inkling2_vision"}
+    for key in ("hidden_size", "num_hidden_layers", "num_attention_heads", "native_patch_size",
+                "adapter_merge_size", "projection_hidden_dim", "posemb_grid_size",
+                "text_hidden_size"):
+        value = raw.get(key)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"vision_config.{key}: expected a positive integer")
+        out[key] = value
+    if raw.get("projector_bias"):
+        raise ValueError("a projector with biases is not implemented")
+    if out["text_hidden_size"] != config["hidden_size"]:
+        raise ValueError("vision_config.text_hidden_size differs from the text model's width")
+    if out["adapter_merge_size"] != 2:
+        raise ValueError("the tower merges 2 x 2 cells")
+    out["intermediate_size"] = int(round(out["hidden_size"] * float(raw["mlp_ratio"])))
+    out["layer_norm_eps"] = float(np.float32(raw["layer_norm_eps"]))
+    out["rope_theta"] = 10000.0
+    out["max_image_tokens"] = 4096
+    out["image_token"] = image_token
+    heads = out["num_attention_heads"]
+    if out["hidden_size"] % heads or (out["hidden_size"] // heads) % 4:
+        raise ValueError("vision heads must split the width into heads of 2D-rotated pairs")
+    return out
+
+
+def _vision(model: Model, pack, config: dict) -> None:
+    """The tower's parameters, every one its own object after the text and drafter objects: BF16
+    matrices and FP32 vectors as the release stores them (no quantization: the tower is 0.64 GB and
+    every image row enters a model that loops its middle layers three times)."""
+    model.components["vision"] = {"config": vision_config(pack, config), "target": "text"}
+    for name, (source, kind) in pack.vision.items():
+        model.add(Parameter(name, tuple(source.shape), source, None, (),
+                            "bf16" if kind == "matrix" else "fp32", residency="vision"))
 
 
 def _checked(source, shape, name):

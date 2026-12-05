@@ -118,6 +118,26 @@ def test_official_pack_maps_completely_with_scales_on_nvfp4_layers_only():
     assert model.config["unpadded_vocab_size"] == 200058 == model.config["vocab_size"]
 
 
+@pytest.mark.skipif(not PACK.is_dir(), reason="official Inkling-2-Mini checkpoint not present")
+def test_official_pack_vision_component_adds_the_tower_and_leaves_the_text_parameters_alone():
+    from tools.convert.inkling2 import build_model
+
+    with Inkling2Pack(PACK) as pack:  # every checkpoint tensor, the tower's included, must be mapped
+        plain = build_model(pack, resource_dir=PACK)
+        with_vision = build_model(pack, resource_dir=PACK, vision=True)
+    assert list(with_vision.parameters)[: len(plain.parameters)] == list(plain.parameters)
+    tower = {n: p for n, p in with_vision.parameters.items() if n.startswith("vision/")}
+    assert len(tower) == 422 and all(p.residency == "vision" and not p.projection for p in tower.values())
+    config = with_vision.components["vision"]["config"]
+    assert (config["hidden_size"], config["num_hidden_layers"], config["intermediate_size"]) == (1024, 23, 4096)
+    assert config["image_token"] == "<|unused_200054|>" and with_vision.components["vision"]["target"] == "text"
+    assert tower["vision/patch_embedding"].shape == (1024, 1200) and tower["vision/patch_embedding"].direct_format == "bf16"
+    assert tower["vision/positions"].shape == (1024, 1024) and tower["vision/positions"].direct_format == "fp32"
+    assert tower["vision/projector/up"].shape == (4096, 4096) and tower["vision/projector/out"].shape == (2304, 4096)
+    assert tower["vision/layers/22/attention_scale"].shape == (1024,)
+    assert "vision" not in plain.components
+
+
 def test_tier_table_defaults_are_the_baseline_and_bad_choices_raise():
     assert resolve_tiers() == {
         "attention": "q8_0",

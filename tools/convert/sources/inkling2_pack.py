@@ -10,7 +10,9 @@ yield ggml `block_nvfp4`. The other tensors' formats follow TIERS: the MXFP8 (co
 dense attention projections and the head yield GGML blocks of the tier's type (defaults:
 power-of-two-scaled Q8_0 for the experts, reference Q8_0 for the dense ones); the embedding tier
 names the converter format the recipe assigns. Every checkpoint tensor outside `model.visual.`
-must be consumed.
+must be consumed. The vision tower (`model.visual.`) is presented as `vision`, the name each
+parameter takes in the artifact's `vision` component (see `_VISION_GLOBAL`, `_VISION_LAYER`) with
+its stored format: BF16 matrices, FP32 vectors.
 """
 
 from __future__ import annotations
@@ -98,6 +100,43 @@ _GLOBAL = {
     "model.llm.embed_norm.weight": ("token_embd_norm.weight", None, False),
     "model.llm.norm.weight": ("output_norm.weight", None, False),
     "model.llm.attn_res.output_query": ("output_res_query.weight", None, False),
+}
+
+
+# Vision tower: checkpoint name (after `model.visual.`) -> (artifact parameter, "matrix" or "vector").
+# Matrices keep the checkpoint's BF16 values; vectors, the class and position rows and the layer
+# scales are exact in FP32. `backbone.embeddings.patch_embedding.weight` is the Linear over a patch's
+# (y, x, channel) values (llama.cpp's conv layout is (channel, y, x): its converter permutes them), `position_embedding` the [32 * 32, hidden] rows of a 32 x 32 grid (row y * 32
+# + x), `proj_in` / `proj_out` the projector over a 2 x 2 cell's four hidden rows.
+_VISION_GLOBAL = {
+    "backbone.embeddings.class_embedding": ("vision/class_embedding", "vector"),
+    "backbone.embeddings.cls_position_embedding": ("vision/class_position", "vector"),
+    "backbone.embeddings.patch_embedding.weight": ("vision/patch_embedding", "matrix"),
+    "backbone.embeddings.position_embedding": ("vision/positions", "vector"),
+    "backbone.ln_pre.weight": ("vision/pre_norm", "vector"),
+    "backbone.ln_pre.bias": ("vision/pre_norm_bias", "vector"),
+    "proj_in.weight": ("vision/projector/up", "matrix"),
+    "proj_out.weight": ("vision/projector/out", "matrix"),
+}
+_VISION_LAYER = {
+    "ln_1.weight": ("attention_norm", "vector"),
+    "ln_1.bias": ("attention_norm_bias", "vector"),
+    "self_attn.q_proj.weight": ("attention/query", "matrix"),
+    "self_attn.q_proj.bias": ("attention/query_bias", "vector"),
+    "self_attn.k_proj.weight": ("attention/key", "matrix"),
+    "self_attn.k_proj.bias": ("attention/key_bias", "vector"),
+    "self_attn.v_proj.weight": ("attention/value", "matrix"),
+    "self_attn.v_proj.bias": ("attention/value_bias", "vector"),
+    "self_attn.out_proj.weight": ("attention/output", "matrix"),
+    "self_attn.out_proj.bias": ("attention/output_bias", "vector"),
+    "ls_1.gamma": ("attention_scale", "vector"),
+    "ln_2.weight": ("mlp_norm", "vector"),
+    "ln_2.bias": ("mlp_norm_bias", "vector"),
+    "mlp.c_fc.weight": ("mlp/up", "matrix"),
+    "mlp.c_fc.bias": ("mlp/up_bias", "vector"),
+    "mlp.c_proj.weight": ("mlp/down", "matrix"),
+    "mlp.c_proj.bias": ("mlp/down_bias", "vector"),
+    "ls_2.gamma": ("mlp_scale", "vector"),
 }
 
 
@@ -241,13 +280,11 @@ class Inkling2Pack:
             },
         }
         self.tensors: dict[str, LogicalSource] = {}
+        self.vision: dict[str, tuple[LogicalSource, str]] = {}
         self._consumed: set[str] = set()
         self._index(text, layers, loop["core_start"], loop["core_end"])
-        unmapped = sorted(
-            name
-            for name in self.store.weight_map
-            if name not in self._consumed and not name.startswith("model.visual.")
-        )
+        self._index_vision(config.get("vision_config"))
+        unmapped = sorted(name for name in self.store.weight_map if name not in self._consumed)
         if unmapped:
             raise ValueError("checkpoint tensors with no mapping: " + ", ".join(unmapped[:8]))
 
@@ -298,6 +335,47 @@ class Inkling2Pack:
             if core_start <= layer < core_end:
                 self._add(f"blk.{layer}.loop_msg_query.weight", self._message_queries(layer - core_start))
             self._experts(text, layer)
+
+    def _index_vision(self, raw) -> None:
+        """The tower's tensors under their artifact names, each checked against vision_config."""
+        if not isinstance(raw, dict) or raw.get("model_type") != "inkling2_vision":
+            raise ValueError(f"{self.path}: config.json has no inkling2_vision vision_config")
+        h, depth = raw["hidden_size"], raw["num_hidden_layers"]
+        width = int(round(h * float(raw["mlp_ratio"])))
+        patch = 3 * raw["native_patch_size"] ** 2
+        merged, big = h * raw["adapter_merge_size"] ** 2, raw["projection_hidden_dim"]
+        grid = raw["posemb_grid_size"]
+        shapes = {
+            "backbone.embeddings.class_embedding": (h,),
+            "backbone.embeddings.cls_position_embedding": (h,),
+            "backbone.embeddings.patch_embedding.weight": (h, patch),
+            "backbone.embeddings.position_embedding": (grid * grid, h),
+            "proj_in.weight": (big, merged),
+            "proj_out.weight": (raw["text_hidden_size"], big),
+        }
+        layer_shapes = {
+            "self_attn.q_proj.weight": (h, h), "self_attn.k_proj.weight": (h, h),
+            "self_attn.v_proj.weight": (h, h), "self_attn.out_proj.weight": (h, h),
+            "mlp.c_fc.weight": (width, h), "mlp.c_fc.bias": (width,),
+            "mlp.c_proj.weight": (h, width),
+        }
+
+        def add(name: str, artifact: str, kind: str, shape: tuple[int, ...] | None) -> None:
+            info = self.store.describe("model.visual." + name)
+            if info.dtype not in ("BF16", "F32"):
+                raise ValueError(f"model.visual.{name}: unexpected dtype {info.dtype}")
+            if shape is not None and info.shape != shape:
+                raise ValueError(f"model.visual.{name}: shape {info.shape}, expected {shape}")
+            if artifact in self.vision:
+                raise ValueError(f"two checkpoint tensors map to {artifact}")
+            self.vision[artifact] = (self._source("model.visual." + name), kind)
+
+        for name, (artifact, kind) in _VISION_GLOBAL.items():
+            add(name, artifact, kind, shapes.get(name, (h,)))
+        for layer in range(depth):
+            for name, (artifact, kind) in _VISION_LAYER.items():
+                add(f"backbone.layers.{layer}.{name}", f"vision/layers/{layer}/{artifact}", kind,
+                    layer_shapes.get(name, (h,)))
 
     def _message_queries(self, step: int) -> LogicalSource:
         """Core layer `step` mixes its q, k, v and mlp messages with these four queries."""
