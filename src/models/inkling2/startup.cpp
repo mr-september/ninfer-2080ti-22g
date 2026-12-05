@@ -17,7 +17,6 @@ Startup::Startup(const artifact::Reader& reader, const EngineOptions& options, D
         throw std::invalid_argument("Inkling-2 supports Generation engines only");
     if (options.max_concurrency > 1)
         throw std::invalid_argument("Inkling-2 serves one sequence at a time; max_concurrency must be 1");
-    if (options.enable_vision) throw std::invalid_argument("Inkling-2 does not support vision input");
     const SpeculativeOptions& speculative = options.speculative;
     if (speculative.backend != SpeculativeBackend::None &&
         speculative.backend != SpeculativeBackend::DSpark)
@@ -78,7 +77,12 @@ Frontend Startup::frontend(const Model& model, const EngineOptions& options) con
                          {.chat_template_path        = options.chat_template_path,
                           .chat_template_source      = options.chat_template_source,
                           .chat_template_source_name = options.chat_template_source_name,
-                          .max_context               = options.max_context},
+                          .max_context               = options.max_context,
+                          .image_token = model.config().vision ? model.config().vision->image_token
+                                                               : std::string(),
+                          .image_cells = model.config().vision
+                                             ? detail::image_cell_budget(options, *model.config().vision)
+                                             : 0},
                          sampling_defaults(model.resources().generation_config_json));
 }
 

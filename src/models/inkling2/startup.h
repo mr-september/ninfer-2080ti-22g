@@ -29,8 +29,9 @@ public:
     using Types                          = RuntimeTypes;
     using ExecutionPlan = models::ExecutionPlan<SequencePlan, ExecutionPreparation>;
 
-    // Rejects what the family does not serve: causal scoring, concurrency above 1, vision and any
-    // speculative backend but its DSpark drafter (which the artifact must carry).
+    // Rejects what the family does not serve: causal scoring, concurrency above 1 and any
+    // speculative backend but its DSpark drafter. The drafter and, with `enable_vision`, the vision
+    // tower must be components of the artifact.
     Startup(const artifact::Reader&, const EngineOptions&, Device);
 
     [[nodiscard]] Architecture architecture() const noexcept { return Architecture::Inkling2; }

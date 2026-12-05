@@ -72,6 +72,9 @@ struct ProgramImpl {
         TokenId last_token   = 0;     // the newest sampled token, not yet fed to the model
         bool speculate       = false; // the request's sampling admits a speculative round
         std::uint32_t pending_rows = 0; // verified rows the pending round commits; 0: decode step
+        // The rows the tower made of each image of the request (BF16 [cells][hidden]), until the
+        // prefill is through them.
+        std::vector<std::vector<std::uint16_t>> image_rows;
         GenerationTimings timings;
         SpeculativeStats speculative;
         bool pending_open = false;
@@ -88,7 +91,7 @@ struct ProgramImpl {
           layout(sampling_layout(token_domain)), view(device_context.execution_view()),
           executor(source.model.config(), source.model.weight_data(), device_context,
                    device_context.stream(), plan.kv_capacity, kMxfp8Kv, plan.chunk,
-                   plan.residual_edit),
+                   plan.residual_edit, plan.vision_max_patches),
           sampling_backing(device_context.device(), layout.total_bytes),
           sampling_workspace(MemorySpan{static_cast<char*>(sampling_backing.data()) +
                                             layout.workspace_offset,
@@ -137,6 +140,7 @@ struct ProgramImpl {
         lane.base.reset();
         lane.pending_open = false;
         lane.cursor       = 0;
+        lane.image_rows.clear();
     }
 
     // Samples one token from each of the executor's newest `rows` logits rows on the device and
@@ -242,6 +246,16 @@ struct ProgramImpl {
             }
             base->prompt.push_back(static_cast<std::uint32_t>(token));
         }
+        for (const PreparedImage& image : data.images) {
+            if (image.patches == nullptr || image.cells == 0 ||
+                image.first_token + image.cells > base->prompt.size()) {
+                throw std::invalid_argument("prepared prompt has an image outside its tokens");
+            }
+        }
+        if (!data.images.empty() && !executor.vision()) {
+            throw std::invalid_argument("prepared prompt has images but the Engine has no vision");
+        }
+        base->images                          = data.images;
         base->summary.prompt_tokens           = static_cast<std::uint32_t>(base->prompt.size());
         base->summary.requested_output_tokens = options.requested_output_tokens;
         const std::uint32_t capacity_output = capacity - base->summary.prompt_tokens + 1U;
@@ -268,6 +282,7 @@ struct ProgramImpl {
         lane.lifecycle = Lifecycle::Prefill;
         lane.epoch     = next_epoch++;
         lane.cursor    = 0;
+        lane.image_rows.clear();
         lane.timings   = {};
         lane.pending_rows = 0;
         lane.speculative  = SpeculativeStats{
@@ -329,6 +344,23 @@ struct ProgramImpl {
                pending.epoch_ == lane.epoch;
     }
 
+    // The tower's rows of every image of the request, in host memory for the chunks that carry them.
+    void encode_images() {
+        const auto started       = Clock::now();
+        const std::size_t hidden = parameters.model.config().hidden_size;
+        lane.image_rows.clear();
+        for (const PreparedImage& image : lane.base->images) {
+            auto& rows = lane.image_rows.emplace_back(std::size_t(image.cells) * hidden);
+            const std::uint32_t made =
+                executor.encode_image(*image.patches, image.grid_w, image.grid_h, rows);
+            if (made != image.cells) {
+                throw std::logic_error("the vision tower made a different number of rows than the "
+                                       "image's cells");
+            }
+        }
+        lane.timings.vision_seconds += seconds_since(started);
+    }
+
     PrefillProgress advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed,
                                     runtime::TokenMaskProvider* masks) {
         if (!valid(sequence)) { throw std::logic_error("prefill has a stale lane"); }
@@ -342,10 +374,24 @@ struct ProgramImpl {
         const auto started        = Clock::now();
         runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed);
         session_dirty = true;
+        if (lane.cursor == 0 && !lane.base->images.empty()) { encode_images(); }
+        // The pieces of images that fall inside this chunk, rows relative to it.
+        std::vector<execution::ImageRows> pieces;
+        for (std::size_t i = 0; i < lane.base->images.size(); ++i) {
+            const PreparedImage& image = lane.base->images[i];
+            const std::size_t from     = std::max<std::size_t>(image.first_token, lane.cursor);
+            const std::size_t to =
+                std::min<std::size_t>(image.first_token + image.cells, lane.cursor + rows);
+            if (from >= to) { continue; }
+            const std::size_t hidden = parameters.model.config().hidden_size;
+            pieces.push_back({std::uint32_t(from - lane.cursor),
+                              std::span<const std::uint16_t>(lane.image_rows[i])
+                                  .subspan((from - image.first_token) * hidden, (to - from) * hidden)});
+        }
         executor.prefill(*session,
                          std::span<const std::uint32_t>(prompt).subspan(lane.cursor, rows),
                          static_cast<std::int64_t>(lane.cursor),
-                         last ? execution::kLastRow : std::size_t(rows));
+                         last ? execution::kLastRow : std::size_t(rows), {}, pieces);
         if (last) {
             bind_mask(masks);
             sample_rows(1, static_cast<std::int32_t>(total), ops::kSamplePurposePrefill);
@@ -355,6 +401,7 @@ struct ProgramImpl {
         timing.end_wait();
         lane.cursor += rows;
         lane.timings.prefill_seconds += seconds_since(started);
+        if (last) { lane.image_rows.clear(); }
 
         PrefillProgress out;
         out.summary = {.prompt_tokens = total, .reused_prompt_tokens = 0,

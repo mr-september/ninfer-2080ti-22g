@@ -103,6 +103,13 @@ SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProf
                                                           kMxfp8Kv, chunk);
     impl->scratch_bytes = detail::kExecutorScratchEstimateBytes +
                           detail::sampling_layout(impl->profile->public_tokens).total_bytes;
+    if (options.enable_vision) {
+        const auto& vision = impl->profile->config.vision;
+        if (!vision) { throw std::invalid_argument("vision is enabled but the model has no tower"); }
+        impl->vision_max_patches =
+            detail::image_cell_budget(options, *vision) * vision->merge_size * vision->merge_size;
+        impl->scratch_bytes += execution::vision_device_bytes(*vision, impl->vision_max_patches);
+    }
     impl->device_reservation_bytes = impl->session_bytes + impl->scratch_bytes;
     impl->curve = runtime::SequenceCapacityCurve{
         .primary_page_tokens                   = kKvPageTokens,
