@@ -23,12 +23,19 @@ std::uint32_t integer(const Json& value, std::string_view label, bool positive =
     return static_cast<std::uint32_t>(n);
 }
 
+const Json& member(const Json& config, const char* name) {
+    if (!config.is_object() || !config.contains(name)) {
+        throw ArtifactError(std::string("missing config key: ") + name);
+    }
+    return config.at(name);
+}
+
 std::uint32_t dimension(const Json& config, const char* name) {
-    return integer(config.at(name), name);
+    return integer(member(config, name), name);
 }
 
 float positive_float(const Json& config, const char* name) {
-    const auto& value = config.at(name);
+    const auto& value = member(config, name);
     if (!value.is_number()) { throw ArtifactError(std::string(name) + " must be a real value"); }
     const float result = value.get<float>();
     if (!std::isfinite(result) || result <= 0) {
@@ -37,52 +44,24 @@ float positive_float(const Json& config, const char* name) {
     return result;
 }
 
-// The v3 artifact carries donor-native key names; the M1 conversion uses the port names.
-// Values are identical, so every lookup accepts either spelling.
-const Json* find_any(const Json& config, std::initializer_list<const char*> names) {
-    for (const char* name : names) {
-        if (config.is_object() && config.contains(name)) { return &config.at(name); }
-    }
-    return nullptr;
-}
-
-std::uint32_t dimension_any(const Json& config, std::initializer_list<const char*> names) {
-    const Json* value = find_any(config, names);
-    if (!value) { throw ArtifactError(std::string("missing config key: ") + *names.begin()); }
-    return integer(*value, *names.begin());
-}
-
-float positive_float_any(const Json& config, std::initializer_list<const char*> names) {
-    const Json* value = find_any(config, names);
-    if (!value) { throw ArtifactError(std::string("missing config key: ") + *names.begin()); }
-    if (!value->is_number()) { throw ArtifactError(std::string(*names.begin()) + " must be a real value"); }
-    const float result = value->get<float>();
-    if (!std::isfinite(result) || result <= 0) {
-        throw ArtifactError(std::string(*names.begin()) + " must be positive finite FP32");
-    }
-    return result;
-}
-
 AttentionConfig attention(const Json& value) {
-    const Json& table = value.contains("attention") ? value.at("attention") : value;
+    const Json& table = member(value, "attention");
     AttentionConfig out;
-    out.relative_taps   = dimension_any(table, {"relative_taps", "d_rel"});
-    out.relative_extent = dimension_any(table, {"relative_extent", "rel_extent"});
-    out.qk_clip         = positive_float_any(table, {"qk_clip", "qk_l2_clip_threshold"});
-    out.relative_clip   = positive_float_any(table, {"relative_clip", "rel_l2_clip_threshold"});
-    out.log_scale_floor = positive_float_any(table, {"log_scale_floor", "log_scaling_n_floor"});
-    out.log_scale_alpha = positive_float_any(table, {"log_scale_alpha", "log_scaling_alpha"});
+    out.relative_taps   = dimension(table, "relative_taps");
+    out.relative_extent = dimension(table, "relative_extent");
+    out.qk_clip         = positive_float(table, "qk_clip");
+    out.relative_clip   = positive_float(table, "relative_clip");
+    out.log_scale_floor = positive_float(table, "log_scale_floor");
+    out.log_scale_alpha = positive_float(table, "log_scale_alpha");
     return out;
 }
 
 LoopConfig loop(const Json& value) {
     LoopConfig out;
-    const Json* start = find_any(value, {"start", "core_start"});
-    if (!start) { throw ArtifactError("missing config key: loop.start"); }
-    out.start = integer(*start, "loop.start", /*positive=*/false);
-    out.end             = dimension_any(value, {"end", "core_end"});
-    out.count           = dimension_any(value, {"count", "num_passes"});
-    out.controller_rank = dimension_any(value, {"controller_rank", "gate_rank"});
+    out.start           = integer(member(value, "start"), "loop.start", /*positive=*/false);
+    out.end             = dimension(value, "end");
+    out.count           = dimension(value, "count");
+    out.controller_rank = dimension(value, "controller_rank");
     if (out.end <= out.start || out.count < 2) {
         throw ArtifactError("loop requires end > start and count >= 2");
     }
@@ -90,14 +69,13 @@ LoopConfig loop(const Json& value) {
 }
 
 MoeConfig moe(const Json& value) {
-    const Json& table = value.contains("moe") ? value.at("moe") : value;
     MoeConfig out;
-    out.num_experts         = dimension_any(table, {"num_experts", "n_routed_experts"});
-    out.num_experts_per_tok = dimension_any(table, {"num_experts_per_tok"});
-    out.intermediate_size   = dimension_any(table, {"moe_intermediate_size", "intermediate_size"});
-    out.router_scale        = positive_float_any(table, {"router_scale", "route_scale"});
-    out.situ_beta           = positive_float_any(table, {"situ_beta", "mlp_gate_softcap"});
-    out.situ_linear_beta    = positive_float_any(table, {"situ_linear_beta", "mlp_up_softcap"});
+    out.num_experts         = dimension(value, "num_experts");
+    out.num_experts_per_tok = dimension(value, "num_experts_per_tok");
+    out.intermediate_size   = dimension(value, "moe_intermediate_size");
+    out.router_scale        = positive_float(value, "router_scale");
+    out.situ_beta           = positive_float(value, "situ_beta");
+    out.situ_linear_beta    = positive_float(value, "situ_linear_beta");
     if (out.num_experts_per_tok > out.num_experts) {
         throw ArtifactError("num_experts_per_tok exceeds num_experts");
     }
@@ -131,9 +109,9 @@ Config config_from_directory(const artifact::Directory& directory) {
     out.num_attention_heads     = dimension(config, "num_attention_heads");
     out.num_key_value_heads     = dimension(config, "num_key_value_heads");
     out.head_dim                = dimension(config, "head_dim");
-    out.sliding_window          = dimension_any(config, {"sliding_window", "sliding_window_size"});
-    out.conv_taps               = dimension_any(config, {"conv_taps", "sconv_kernel_size"});
-    out.attn_res_block_size     = dimension_any(config, {"attn_res_block_size", "n_layers_per_attn_res_block"});
+    out.sliding_window          = dimension(config, "sliding_window");
+    out.conv_taps               = dimension(config, "conv_taps");
+    out.attn_res_block_size     = dimension(config, "attn_res_block_size");
     out.eos_token_id            = integer(config.at("eos_token_id"), "eos_token_id", false);
     out.rms_norm_eps            = positive_float(config, "rms_norm_eps");
     out.final_logit_softcapping = positive_float(config, "final_logit_softcapping");
