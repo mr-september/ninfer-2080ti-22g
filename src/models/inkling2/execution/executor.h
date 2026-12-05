@@ -1,16 +1,16 @@
 #pragma once
 
-// Inkling-2-Mini single-sequence executor (M3 numerical core).
+// Inkling-2-Mini single-sequence executor.
 //
-// Drives the vendored donor kernel API (execution/vendor/models/inkling2/kernels.h) with the
-// vendored ggml vector kernels for projections and the native artifact store for weights.
-// Visit flow mirrors the donor executor 1:1 (port/m3/visit-flow.md); the GGUF table and
-// expert-delivery paths are intentionally replaced, not ported.
+// Drives the fused decode and prefill kernels (execution/vendor/models/inkling2/kernels.h) and the
+// ggml-derived block-quant reader (bridge/) for projections and experts over the weights of the
+// artifact store. The visit order is port/m3/visit-flow.md.
 //
-// Cross-token state: per-visit F16 K/V planes (full layers ring; sliding window) and the
-// convolution histories per visit. Per-token state (residual bank, messages, controller
-// ranks) is call scratch — nothing else persists across tokens (verified in donor
-// control(): the rank state is recomputed per call from x + messages).
+// Cross-token state: per-visit K/V (full-attention visits in F16 planes, or in MXFP8 planes with
+// the MXFP8 option; sliding visits in F16 rings of window + max_rows slots) and the convolution
+// histories per visit. Per-token state (residual bank, messages, controller ranks) is call
+// scratch: nothing else persists across tokens, the rank state is recomputed per call from
+// x + messages.
 
 #include "core/device.h"
 #include "models/inkling2/load/bindings.h"
