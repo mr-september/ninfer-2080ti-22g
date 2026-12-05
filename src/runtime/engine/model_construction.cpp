@@ -132,6 +132,18 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     if (!options.residual_edit.empty() && architecture != models::Architecture::Inkling2) {
         throw std::invalid_argument("--residual-edit applies to Inkling-2-Mini artifacts only");
     }
+    // Only Inkling-2-Mini can put its vision tower off the device; the Qwen families keep theirs.
+    if (architecture == models::Architecture::Inkling2) {
+        options.vision_idle_timeout_ms =
+            options.vision_idle_timeout_ms.value_or(kDefaultVisionIdleTimeoutMs);
+    } else {
+        if (options.vision_idle_timeout_ms.value_or(0) != 0) {
+            throw std::invalid_argument(
+                "a vision idle timeout applies to Inkling-2-Mini artifacts only: the Qwen families "
+                "keep the vision tower on the device");
+        }
+        options.vision_idle_timeout_ms = 0;
+    }
     switch (architecture) {
     case models::Architecture::Qwen4Exp: {
         auto built =

@@ -85,11 +85,29 @@ public:
                  std::size_t logits_from = kLastRow, const LogitSink& sink = {},
                  std::span<const ImageRows> images = {});
 
-    // The vision tower (the constructor's vision_max_patches > 0, the model loaded with it): the rows
-    // of an image of grid_w x grid_h patches (BF16 [grid_h * grid_w][patch^2 * 3], row-major, each
-    // patch's values by row, column, channel) into `rows` (BF16 [span][hidden], host memory), which
-    // must hold them; returns their count once they have arrived. Takes the executor's stream.
+    // Images (the constructor's vision_max_patches > 0, the config carrying the tower): `vision()` is
+    // whether the executor takes images at all, in which case it holds the staging of the rows of an
+    // image on their way into a prompt chunk. The tower itself is the caller's to supply and take
+    // back, so that it can sit outside the device while unused:
+    //   bind_vision(weights)           builds the tower over the vision component's weights
+    //                                  (`vision_bound()`); the weights must outlive the binding;
+    //   acquire_vision_scratch(n)      the workspace, patches and rows for images of up to n patches
+    //                                  (n at most the constructor's capacity); throws
+    //                                  DeviceAllocationError and then holds nothing;
+    //   release_vision_scratch()       frees it after the stream has drained;
+    //   unbind_vision()                drains the stream, frees the scratch and the tower, after
+    //                                  which the weights may go.
+    // encode_image needs all three: the rows of an image of grid_w x grid_h patches (BF16
+    // [grid_h * grid_w][patch^2 * 3], row-major, each patch's values by row, column, channel) into
+    // `rows` (BF16 [span][hidden], host memory), which must hold them; returns their count once they
+    // have arrived. Takes the executor's stream. A prefill call's `images` need only `vision()`: their
+    // rows are already in host memory.
     [[nodiscard]] bool vision() const noexcept;
+    [[nodiscard]] bool vision_bound() const noexcept;
+    void bind_vision(std::span<const BoundWeight> weights);
+    void unbind_vision() noexcept;
+    void acquire_vision_scratch(std::uint32_t patches);
+    void release_vision_scratch() noexcept;
     std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
                                std::span<std::uint16_t> rows);
 
@@ -165,9 +183,10 @@ private:
     std::unique_ptr<Storage> store;   // KV planes + conv histories (site-addressed)
 };
 
-// Device bytes the vision tower's buffers take beside the model's weights (workspace, patches, rows)
-// for images of up to `max_patches` patches.
-[[nodiscard]] std::size_t vision_device_bytes(const VisionConfig&, std::uint32_t max_patches);
+// Device bytes of the vision scratch (workspace, patches, the rows the tower makes) for images of up
+// to `max_patches` patches, and of the staging that an executor with `vision()` always holds.
+[[nodiscard]] std::size_t vision_scratch_bytes(const VisionConfig&, std::uint32_t max_patches);
+[[nodiscard]] std::size_t vision_stage_bytes(const VisionConfig&, std::uint32_t max_rows);
 
 // Device bytes a Session of these parameters allocates (equal to Session::device_bytes()).
 [[nodiscard]] std::size_t session_device_bytes(const Config&, std::uint32_t max_context,

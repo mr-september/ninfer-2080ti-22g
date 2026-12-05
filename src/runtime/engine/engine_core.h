@@ -6,6 +6,7 @@
 #include "core/nvtx.h"
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/request_failure.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/policy.h"
@@ -17,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -61,6 +63,13 @@ public:
     using Clock              = std::chrono::steady_clock;
 
     static constexpr bool kContextCache = ModelContract::kContextCache;
+    // A Program that can put its vision tower's weights off the device while no request needs them
+    // answers when they were last used and releases them on the Engine's order (Inkling-2-Mini).
+    static constexpr bool kVisionResidency = requires(typename ModelContract::Program& program) {
+        { std::as_const(program).vision_idle_since() }
+            -> std::same_as<std::optional<std::chrono::steady_clock::time_point>>;
+        { program.release_vision() } -> std::convertible_to<bool>;
+    };
 
     class RoundMasks final : public TokenMaskProvider {
     public:
@@ -87,6 +96,7 @@ public:
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
+          vision_idle_timeout_(std::chrono::milliseconds(options.vision_idle_timeout_ms.value_or(0))),
           resources_(options.context_cache.enabled, std::move(context_cost)) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
@@ -216,6 +226,7 @@ public:
         }
 
         std::shared_ptr<Request> request;
+        bool request_has_images = false;
         try {
             const auto constraint_started = observation.phase_timings ? Clock::now() : submitted;
             auto output                   = instance_.frontend.make_output_session(
@@ -239,10 +250,12 @@ public:
                 observation.phase_timings,
                 std::chrono::duration<double>(ready - constraint_started).count());
             prepare_seconds += std::chrono::duration<double>(ready - submitted).count();
+            if constexpr (kVisionResidency) { request_has_images = prompt.has_images(); }
             request = std::make_shared<Request>(request_id, publication_order, std::move(prompt),
                                                 std::move(output), prompt_summary, prepare_seconds,
                                                 std::move(options), consumer_mode,
                                                 std::move(observation), pending_deadline, ready);
+            request->has_images = request_has_images;
         } catch (...) {
             release_reserved_capacity();
             throw;
@@ -1441,14 +1454,74 @@ private:
         masks.outputs[0] = &request->output;
         auto* provider   = request->output.constrained() ? &masks : nullptr;
         ProgramCallScope program_call(*this);
-        auto progress = instance_.program->advance_prefill(*request->sequence,
-                                                           &program_call.failed_timing(), provider);
-        program_call.finish(progress.timing);
-        if (!request->first_output_timing) {
-            record_execution_work(request->prefill_work, progress.timing);
+        try {
+            auto progress = instance_.program->advance_prefill(
+                *request->sequence, &program_call.failed_timing(), provider);
+            program_call.finish(progress.timing);
+            if (!request->first_output_timing) {
+                record_execution_work(request->prefill_work, progress.timing);
+            }
+            resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
+        } catch (const RequestScopedFailure& failure) {
+            fail_request(request, lane, failure);
         }
-        resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
         publish_runtime_stats();
+    }
+
+    // The Program could not serve this request (for one that carries an image, the vision tower did
+    // not load) and is as it was: abort its sequence, settle the request with the reason and go on.
+    void fail_request(const std::shared_ptr<Request>& request, std::uint32_t lane,
+                      const RequestScopedFailure& failure) {
+        auto aborted = instance_.program->abort(*request->sequence);
+        if (aborted.status != ConsumeStatus::Consumed) {
+            throw std::logic_error("a request failed by its Program could not be aborted");
+        }
+        request->generation_timings = aborted.timings;
+        request->speculative_stats  = std::move(aborted.speculative);
+        complete_error(request, std::make_exception_ptr(
+                                    RequestError(RequestErrorKind::Unavailable, failure.what())));
+        remove_completed_slot(lane);
+    }
+
+    // Whether a request that carries an image is queued or running: the tower is needed for it.
+    [[nodiscard]] bool images_outstanding() {
+        {
+            std::lock_guard lock(queue_mutex_);
+            for (const auto& request : pending_) {
+                if (request->has_images) { return true; }
+            }
+        }
+        for (const auto& request : slots_) {
+            if (request && request->has_images) { return true; }
+        }
+        if (materializing_ && materializing_->request->has_images) { return true; }
+        return std::any_of(paused_.begin(), paused_.end(),
+                           [](const auto& request) { return request->has_images; });
+    }
+
+    // Puts the vision tower's weights off the device once it has been idle for the timeout and no
+    // request that carries an image is queued or running. Runs on the worker between units, with the
+    // execution lock held, so no Program call is in flight.
+    void release_idle_vision() {
+        if constexpr (kVisionResidency) {
+            if (vision_idle_timeout_.count() == 0) { return; }
+            const auto since = instance_.program->vision_idle_since();
+            if (!since || Clock::now() - *since < vision_idle_timeout_) { return; }
+            if (images_outstanding()) { return; }
+            (void)instance_.program->release_vision();
+        }
+    }
+
+    // When the idle worker should wake to release the tower, if it holds one.
+    [[nodiscard]] std::optional<Clock::time_point> vision_release_deadline() const {
+        if constexpr (kVisionResidency) {
+            if (vision_idle_timeout_.count() != 0) {
+                if (const auto since = instance_.program->vision_idle_since()) {
+                    return *since + vision_idle_timeout_;
+                }
+            }
+        }
+        return std::nullopt;
     }
 
     void ensure_base_plan(const std::shared_ptr<Request>& request) {
@@ -2376,7 +2449,12 @@ private:
                 std::unique_lock lock(queue_mutex_);
                 if (!stopping_ && pending_.empty() && resident_empty() && paused_.empty() &&
                     !context_operation_active()) {
-                    queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+                    const auto wake = [&] { return stopping_ || !pending_.empty(); };
+                    if (const auto deadline = vision_release_deadline()) {
+                        queue_cv_.wait_until(lock, *deadline, wake);
+                    } else {
+                        queue_cv_.wait(lock, wake);
+                    }
                 }
                 if (stopping_) {
                     lock.unlock();
@@ -2392,6 +2470,7 @@ private:
                 set_host_work_class(HostWorkClass::Control);
                 auto boundary = begin_host_phase();
                 (void)expire_pending_requests();
+                release_idle_vision();
                 executed = progress_context_operation(boundary);
                 if constexpr (kContextCache) {
                     if (!context_operation_active()) {
@@ -2543,6 +2622,8 @@ private:
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;
+    // How long the vision tower stays loaded after its last use (kVisionResidency); zero keeps it.
+    const std::chrono::milliseconds vision_idle_timeout_;
     ResourceManagement resources_;
 
     mutable std::mutex execution_mutex_;

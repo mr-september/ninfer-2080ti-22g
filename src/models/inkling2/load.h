@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace ninfer::artifact {
 class Reader;
@@ -24,6 +25,8 @@ public:
     [[nodiscard]] const LoadOptions& options() const;
     [[nodiscard]] const ModelWeights& weights() const;
     [[nodiscard]] const qwen::FrontendResources& resources() const;
+    // The vision tower's weights when the load options ask for it: not materialized by this plan.
+    [[nodiscard]] const std::optional<ComponentSource>& vision_source() const;
     [[nodiscard]] artifact::MaterializationPlan placement(Device cuda) const;
 
     struct Impl;

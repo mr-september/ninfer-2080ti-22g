@@ -40,4 +40,8 @@ void bind_vision(Bindings& b, const VisionConfig& vc) {
     matrix("vision/projector/out", vc.text_hidden_size, vc.projection_hidden);
 }
 
+ComponentBinder vision_binder(const VisionConfig& vision) {
+    return [vision](Bindings& bindings) { bind_vision(bindings, vision); };
+}
+
 } // namespace ninfer::models::inkling2::loading

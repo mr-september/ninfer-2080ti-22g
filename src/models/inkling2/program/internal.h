@@ -29,6 +29,10 @@ struct SequencePlanImpl {
     std::uint32_t chunk       = 0;
     std::uint32_t draft_tokens = 0; // DSpark drafts per round; 0: plain decoding
     std::uint32_t vision_max_patches = 0; // the tower's capacity; 0: no vision
+    bool vision_pinned = false; // idle timeout zero: tower and scratch are loaded at startup, kept
+    std::size_t vision_weight_bytes  = 0; // the tower's weights, loaded by the Program
+    std::size_t vision_scratch_bytes = 0; // for an image of vision_max_patches patches
+    std::size_t vision_stage_bytes   = 0; // always held while the engine takes images
     std::shared_ptr<const ResidualEdit> residual_edit; // null: no edit
     std::size_t session_bytes = 0;
     std::size_t scratch_bytes = 0;

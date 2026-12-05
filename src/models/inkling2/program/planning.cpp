@@ -108,7 +108,18 @@ SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProf
         if (!vision) { throw std::invalid_argument("vision is enabled but the model has no tower"); }
         impl->vision_max_patches =
             detail::image_cell_budget(options, *vision) * vision->merge_size * vision->merge_size;
-        impl->scratch_bytes += execution::vision_device_bytes(*vision, impl->vision_max_patches);
+        impl->vision_pinned = options.vision_idle_timeout_ms.value_or(kDefaultVisionIdleTimeoutMs) == 0;
+        impl->vision_weight_bytes  = impl->profile->vision_weight_bytes;
+        impl->vision_scratch_bytes =
+            execution::vision_scratch_bytes(*vision, impl->vision_max_patches);
+        impl->vision_stage_bytes = execution::vision_stage_bytes(*vision, chunk);
+        // What the plan holds while no image is being encoded: the staging of image rows into a
+        // chunk, and with a zero idle timeout the whole tower. Otherwise the weights and the
+        // scratch are loaded on the first request with an image and are not reserved.
+        impl->scratch_bytes += impl->vision_stage_bytes;
+        if (impl->vision_pinned) {
+            impl->scratch_bytes += impl->vision_weight_bytes + impl->vision_scratch_bytes;
+        }
     }
     impl->device_reservation_bytes = impl->session_bytes + impl->scratch_bytes;
     impl->curve = runtime::SequenceCapacityCurve{

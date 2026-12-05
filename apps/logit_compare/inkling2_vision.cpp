@@ -14,6 +14,7 @@
 #include "models/inkling2/execution/executor.h"
 #include "models/inkling2/frontend/image.h"
 #include "models/inkling2/load.h"
+#include "models/inkling2/load/bindings.h"
 
 #include <chrono>
 #include <cstdint>
@@ -108,6 +109,26 @@ int main(int argc, char** argv) {
         inkling::execution::Executor executor(config, model->weight_data(), device, device.stream(),
                                               4096, true, inkling::execution::kVerifyRows, {},
                                               max_patches);
+        // The tower's weights are a component the executor's caller loads (the Program does it on
+        // demand); here they stay for the run.
+        stage("tower weights");
+        models::ComponentWeights tower(*model->vision_source(),
+                                       inkling::loading::vision_binder(*config.vision));
+        const auto loading = std::chrono::steady_clock::now();
+        tower.load(device);
+        const double load_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - loading).count();
+        const auto& stats = tower.stats();
+        std::fprintf(stderr,
+                     "tower weights: %.3f s (upload %.3f s, read %llu B, h2d %llu B, staging %llu B, "
+                     "%zu objects)\n",
+                     load_seconds, stats.upload_seconds,
+                     static_cast<unsigned long long>(stats.read_bytes),
+                     static_cast<unsigned long long>(stats.h2d_bytes),
+                     static_cast<unsigned long long>(stats.peak_staging_bytes),
+                     stats.device_object_count);
+        executor.bind_vision(tower.weights());
+        executor.acquire_vision_scratch(max_patches);
         const std::size_t hidden = config.hidden_size;
         const std::uint32_t span = std::uint32_t(grid_w / 2) * std::uint32_t(grid_h / 2);
         std::vector<std::uint16_t> rows(std::size_t(span) * hidden);
@@ -123,6 +144,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "encode: %.2f ms per image (%d runs, %u patches)\n",
                          1000.0 * seconds / bench, bench, max_patches);
         }
+        executor.unbind_vision();
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "error: %s\n", error.what());

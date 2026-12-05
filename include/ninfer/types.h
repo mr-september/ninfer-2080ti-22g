@@ -26,6 +26,8 @@ inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
 // is the upper bound; Engine options may lower it to shrink the Vision workspace.
 inline constexpr std::uint32_t kMaximumVisionItemTokens = 16'384;
 inline constexpr std::uint32_t kMinimumVisionItemTokens = 256;
+// Inkling-2-Mini: how long the vision tower stays on the device after its last use.
+inline constexpr std::uint32_t kDefaultVisionIdleTimeoutMs = 10 * 60 * 1000;
 // Aggregate encoded image/video payload retained by one prompt, independent of item count.
 inline constexpr std::size_t kMaximumPromptMediaBytes = 256ULL << 20;
 inline constexpr std::size_t kDefaultMediaCacheBytes  = 1ULL << 30;
@@ -210,6 +212,11 @@ struct EngineOptions {
     // Largest single image or video item in merged tokens. It sizes the Vision workspace and
     // bounds media geometry: larger media is downscaled to fit. Valid in [256, 16384].
     std::uint32_t vision_max_item_tokens = kMaximumVisionItemTokens;
+    // Inkling-2-Mini: the vision tower's weights load from the artifact on the first request with an
+    // image and leave the device after this many milliseconds without one; zero loads the tower at
+    // startup and keeps it. Unset is kDefaultVisionIdleTimeoutMs there and always resident for the
+    // Qwen families, which refuse a nonzero value. Engine::options() returns the resolved value.
+    std::optional<std::uint32_t> vision_idle_timeout_ms;
     bool use_cuda_graph                    = true;
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;
@@ -1034,6 +1041,22 @@ struct VisionWorkspaceMemorySummary {
     std::size_t handoff_peak_bytes        = 0;
 };
 
+// Inkling-2-Mini's vision tower, which a Program loads on demand. Its weights come from the artifact
+// file when the first request with an image needs them, its scratch is acquired per request, and
+// both leave the device again (the weights after the idle timeout). `reserved_bytes` is what the
+// startup plan holds while the tower is not loaded, `weights_bytes + scratch_bytes` what a request
+// with the largest image takes on top of that when it must load it.
+struct VisionResidencySummary {
+    bool always_resident = false; // idle timeout zero: everything is loaded at startup and kept
+    bool resident        = false; // the weights are on the device now
+    std::size_t weights_bytes  = 0;
+    std::size_t scratch_bytes  = 0; // for an image of vision_max_item_tokens cells
+    std::size_t reserved_bytes = 0;
+    std::uint64_t loads        = 0;
+    std::uint64_t unloads      = 0;
+    double last_load_seconds   = 0.0;
+};
+
 struct MoeMemorySummary {
     std::size_t host_weights_bytes    = 0;
     std::size_t registered_host_bytes = 0;
@@ -1078,6 +1101,7 @@ struct MemorySummary {
     ArenaMemorySummary sequence;
     ArenaMemorySummary workspace;
     std::optional<VisionWorkspaceMemorySummary> vision_workspace;
+    std::optional<VisionResidencySummary> vision_residency;
     std::size_t minimum_runtime_reservation_bytes = 0;
     std::size_t kv_capacity_increment_bytes       = 0;
     // Explicit Program backing, excluding Graphs.

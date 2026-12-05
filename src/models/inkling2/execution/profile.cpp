@@ -4,17 +4,20 @@
 
 namespace ninfer::models::inkling2::execution {
 namespace {
-std::shared_ptr<const ModelProfile> describe(const Config& config, const LoadOptions& options) {
-    return std::make_shared<const ModelProfile>(ModelProfile{config, options, config.unpadded_vocab_size});
+std::shared_ptr<const ModelProfile> describe(const Config& config, const LoadOptions& options,
+                                             const std::optional<ComponentSource>& vision) {
+    return std::make_shared<const ModelProfile>(
+        ModelProfile{config, options, config.unpadded_vocab_size,
+                     vision ? vision->device_bytes : std::size_t(0)});
 }
 } // namespace
 
 std::shared_ptr<const ModelProfile> describe_model(const LoadPlan& plan) {
-    return describe(plan.config(), plan.options());
+    return describe(plan.config(), plan.options(), plan.vision_source());
 }
 
 std::shared_ptr<const ModelProfile> describe_model(const Model& model) {
-    return describe(model.config(), model.options());
+    return describe(model.config(), model.options(), model.vision_source());
 }
 
 } // namespace ninfer::models::inkling2::execution
