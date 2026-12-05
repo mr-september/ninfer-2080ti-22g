@@ -4,6 +4,7 @@
 #include "models/inkling2/execution/profile.h"
 #include "models/inkling2/program/program.h"
 
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -102,5 +103,47 @@ int main() {
                           exec::session_device_bytes(config(), 4096, true, 512);
     expect(mx_delta == std::size_t(8) * 2 * 8 * (128 + 4) * (8192 - 4096),
            "MXFP8 Session bytes grow by the quantized full-attention rows alone");
+
+    // Vision: an engine that takes images reserves the image-row staging of a chunk whatever the
+    // timeout; the tower's weights and its scratch for the widest image are reserved only when the
+    // idle timeout is zero (pinned), otherwise they are loaded on demand and not part of the plan.
+    {
+        auto with_vision = config();
+        with_vision.vision.emplace();
+        auto& v               = *with_vision.vision;
+        v.hidden_size         = 1024;
+        v.num_hidden_layers   = 23;
+        v.num_attention_heads = 16;
+        v.intermediate_size   = 4096;
+        v.patch_size          = 20;
+        v.merge_size          = 2;
+        v.projection_hidden   = 4096;
+        v.posemb_grid         = 32;
+        v.text_hidden_size    = 2304;
+        v.max_image_tokens    = 4096;
+        const std::size_t weights = std::size_t(640) << 20;
+        const auto vision_profile = std::make_shared<const exec::ModelProfile>(
+            exec::ModelProfile{with_vision, {}, with_vision.unpadded_vocab_size, weights});
+        auto vision_options          = options;
+        vision_options.enable_vision = true;
+        const auto reserved = [&](std::optional<std::uint32_t> timeout_ms) {
+            auto o                    = vision_options;
+            o.vision_idle_timeout_ms = timeout_ms;
+            return ink::make_sequence_planner(vision_profile, o, 512)
+                .capacity_curve()
+                .minimum_device_reservation_bytes;
+        };
+        const std::size_t text_only = curve.minimum_device_reservation_bytes;
+        const std::size_t stage     = exec::vision_stage_bytes(v, 512);
+        const std::uint32_t patches = std::min({vision_options.vision_max_item_tokens,
+                                                v.max_image_tokens, options.max_context}) * 4;
+        const std::size_t scratch   = exec::vision_scratch_bytes(v, patches);
+        expect(reserved(600'000) == text_only + stage && reserved({}) == text_only + stage,
+               "a releasable tower reserves only the image-row staging");
+        expect(reserved(0) == text_only + stage + weights + scratch,
+               "a pinned tower reserves its weights and the scratch of the widest image");
+        expect(scratch > (std::size_t(100) << 20) && stage == std::size_t(512) * 2304 * 2,
+               "the scratch of a 4096-cell image is hundreds of MiB, the staging one chunk of rows");
+    }
     return failures == 0 ? 0 : 1;
 }
