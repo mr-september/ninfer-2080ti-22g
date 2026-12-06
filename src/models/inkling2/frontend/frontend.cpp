@@ -323,6 +323,8 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
 
 PreparedPrompt::operator bool() const noexcept { return data_ != nullptr; }
 
+bool PreparedPrompt::has_images() const noexcept { return data_ != nullptr && !data_->images.empty(); }
+
 const PreparedPromptData& PreparedPromptAccess::view(const PreparedPrompt& prompt) {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     return *prompt.data_;

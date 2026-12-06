@@ -13,6 +13,7 @@
 #include "runtime/contract/resources.h"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -281,6 +282,16 @@ public:
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
     [[nodiscard]] MemorySummary memory_summary() const;
     void reset_memory_peaks() noexcept;
+
+    // Vision tower residency. The tower's weights load from the artifact when a request with an image
+    // first needs them (a failed load is runtime::RequestScopedFailure out of advance_prefill, the
+    // lane still abortable) and stay until the Engine, finding no request with an image queued or
+    // running, releases them after its idle timeout. `vision_idle_since` is the time the weights
+    // were last used, empty while they are not loaded or are held for good (idle timeout zero).
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+    vision_idle_since() const noexcept;
+    // Releases the weights and the tower; false when there was nothing to release.
+    bool release_vision();
 
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;

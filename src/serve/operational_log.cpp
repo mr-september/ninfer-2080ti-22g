@@ -486,6 +486,23 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                       product::format_pretty_bytes(media.live_capacity_bytes));
     }
 
+    if (memory.vision_residency) {
+        const ninfer::VisionResidencySummary& vision = *memory.vision_residency;
+        if (vision.always_resident) {
+            logger_->info("vision | resident: weights {} + scratch {} reserved at startup",
+                          product::format_pretty_bytes(vision.weights_bytes),
+                          product::format_pretty_bytes(vision.scratch_bytes));
+        } else {
+            logger_->info("vision | on demand: weights {} + scratch up to {} load with the first "
+                          "image and leave after {} idle | reserved now {}",
+                          product::format_pretty_bytes(vision.weights_bytes),
+                          product::format_pretty_bytes(vision.scratch_bytes),
+                          product::format_pretty_duration(
+                              engine.vision_idle_timeout_ms.value_or(0) / 1000.0),
+                          product::format_pretty_bytes(vision.reserved_bytes));
+        }
+    }
+
     const auto graph = memory.cuda_graph.value_or(ninfer::GraphMemorySummary{});
     logger_->debug(
         "memory ledger | after weights {} | after startup {} | headroom {} | slack {} | "

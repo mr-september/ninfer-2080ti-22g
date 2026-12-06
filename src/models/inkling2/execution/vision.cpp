@@ -122,7 +122,9 @@ VisionTower::VisionTower(const VisionConfig& config, std::span<const BoundWeight
     for (std::uint32_t i = 0; i < config_.head_dim() / 4; ++i) {
         rope_.value[i] = float(1.0 / std::pow(double(config_.rope_theta), double(2 * i) / rotated));
     }
-    check_blas(cublasCreate(&blas_), "cublasCreate");
+    const cublasStatus_t created = cublasCreate(&blas_);
+    if (created == CUBLAS_STATUS_ALLOC_FAILED) { throw DeviceAllocationError("cublasCreate"); }
+    check_blas(created, "cublasCreate");
 }
 
 VisionTower::~VisionTower() {

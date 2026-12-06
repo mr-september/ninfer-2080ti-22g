@@ -18,6 +18,10 @@ its support code (src/models/inkling2/bridge), the fused decode kernels and code
 ggml headers under third_party/ggml-quants come from llama.cpp (Copyright (c) 2023-2026 The ggml
 authors, MIT License) through that tree; see third_party/ggml-quants/README.md for the changes.
 
+The optional Inkling-2-Mini edit companion file distributed with the model is built from the
+per-layer refusal directions published by nokeepai in Inkling-2-Mini-Unbound v1.0
+(https://huggingface.co/nokeepai/Inkling-2-Mini-Unbound, Apache License, Version 2.0).
+
 Third-party software keeps its own license under third_party/ (cpp-httplib, llama-jinja,
 nlohmann/json, spdlog, utf8proc, xgrammar). The Windows release package includes cudart64_12.dll
 from the NVIDIA CUDA Toolkit, redistributed under NVIDIA's CUDA Toolkit license.

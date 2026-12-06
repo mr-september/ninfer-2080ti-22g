@@ -137,7 +137,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-dtype bf16|int8] [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens "
            "N] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
-           "[--vision] [--vision-max-item-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
+           "[--vision] [--vision-max-item-tokens N] [--vision-idle-seconds N] [--no-cuda-graph] [--no-prefix-reuse] "
            "[--chat-template FILE | --artifact-chat-template] [--lm-head-draft|--no-lm-head-draft] [--residual-edit FILE] "
            "[--no-thinking] [--reasoning-effort NAME|NUMBER] [--preserve-thinking] "
            "[--cors] "
@@ -157,9 +157,14 @@ std::string serve_usage_text(const char* argv0) {
            "       Responses state is process-local and bounded to 1024 records / 256 MiB by "
            "default\n"
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
-           "       --vision enables media and loads the fixed Vision GPU allocations\n"
+           "       --vision enables media; the Qwen families load the Vision GPU allocations at "
+           "startup\n"
+           "       --vision-idle-seconds (Inkling-2-Mini) is how long the vision tower stays on the "
+           "GPU after its last image: it loads from the artifact on the first request with an "
+           "image (default 600; 0 loads it at startup and keeps it)\n"
            "       --prefill-chunk requires a positive multiple of 128; defaults to 4096 for "
-           "Qwen4Exp or CPU expert offload, otherwise 1024\n"
+           "Qwen4Exp or CPU expert offload, otherwise 1024; Inkling-2-Mini defaults to 2048, "
+           "its maximum\n"
            "       --vision-max-item-tokens bounds one image/video item in [256,16384] (default "
            "16384);\n"
            "       larger media is downscaled, and a smaller value shrinks the Vision workspace\n"
@@ -348,6 +353,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--vision-max-item-tokens must be in [256,16384]");
             }
             options.vision_max_item_tokens = static_cast<std::uint32_t>(tokens);
+        } else if (arg == "--vision-idle-seconds") {
+            const std::uint64_t seconds =
+                parse_u64(require_value("--vision-idle-seconds"), "vision-idle-seconds");
+            if (seconds > std::numeric_limits<std::uint32_t>::max() / 1000) {
+                throw std::invalid_argument("--vision-idle-seconds is out of range");
+            }
+            options.vision_idle_timeout_ms = static_cast<std::uint32_t>(seconds * 1000);
         } else if (arg == "--no-cuda-graph") {
             options.use_cuda_graph = false;
         } else if (arg == "--no-prefix-reuse") {
@@ -423,6 +435,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.max_request_bytes == 0) {
         throw std::invalid_argument("--max-request-mib must be positive");
+    }
+    if (options.vision_idle_timeout_ms && !options.enable_vision) {
+        throw std::invalid_argument("--vision-idle-seconds requires --vision");
     }
     if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");

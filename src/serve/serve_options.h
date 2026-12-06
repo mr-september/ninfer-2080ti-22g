@@ -56,6 +56,8 @@ struct ServeOptions {
     ContextCacheOptions context_cache;
     bool enable_vision      = false;
     std::uint32_t vision_max_item_tokens = kMaximumVisionItemTokens;
+    // --vision-idle-seconds (Inkling-2-Mini): unset is the Engine's default for the family.
+    std::optional<std::uint32_t> vision_idle_timeout_ms;
     bool use_cuda_graph     = true;
     bool allow_prefix_reuse = true;
     std::optional<bool> enable_thinking;

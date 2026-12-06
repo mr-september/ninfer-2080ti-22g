@@ -6,11 +6,15 @@
 #include "core/tensor.h"
 #include "models/inkling2/execution/executor.h"
 #include "models/inkling2/execution/parameters.h"
+#include "models/inkling2/load/bindings.h"
 #include "models/inkling2/program/internal.h"
+#include "ninfer/memory_errors.h"
 #include "ninfer/ops/sampling.h"
+#include "runtime/contract/request_failure.h"
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -64,6 +68,22 @@ struct ProgramImpl {
     std::size_t executor_bytes = 0; // device growth of the executor, measured at construction
     std::size_t session_bytes  = 0;
 
+    // The vision tower's residency. The weights are a component the Program loads from the artifact
+    // when a request with an image first needs them and releases on the Engine's order after its
+    // idle timeout; the scratch of an encode is acquired for the request and released after it. A
+    // pinned tower (idle timeout zero) is loaded at construction, with the scratch of the widest
+    // image, and kept.
+    struct Vision {
+        const bool pinned;
+        const std::uint32_t max_patches;
+        const std::size_t weight_bytes;
+        const std::size_t scratch_bytes;
+        std::optional<models::ComponentWeights> weights;
+        Clock::time_point idle_since{};
+        std::uint64_t loads = 0, unloads = 0;
+        double last_load_seconds = 0.0;
+    } vision;
+
     struct Lane {
         Lifecycle lifecycle = Lifecycle::Empty;
         std::uint64_t epoch = 0;
@@ -97,7 +117,9 @@ struct ProgramImpl {
                                             layout.workspace_offset,
                                         layout.workspace_bytes, device_context.device()}),
           host_backing(sizeof(HostOperands)),
-          mask_host(std::size_t(mask_words(source.model.resources().public_token_count)) * 4) {
+          mask_host(std::size_t(mask_words(source.model.resources().public_token_count)) * 4),
+          vision{plan.vision_pinned, plan.vision_max_patches, plan.vision_weight_bytes,
+                 plan.vision_scratch_bytes, std::nullopt} {
         if (logit_rows < token_domain) {
             throw std::invalid_argument("the head scores fewer rows than the token domain");
         }
@@ -105,6 +127,14 @@ struct ProgramImpl {
             throw std::invalid_argument("the drafter proposes fewer tokens than requested");
         }
         new (host_backing.data()) HostOperands{};
+        if (executor.vision()) {
+            vision.weights.emplace(*source.model.vision_source(),
+                                   loading::vision_binder(*source.model.config().vision));
+            if (vision.pinned) {
+                load_vision();
+                executor.acquire_vision_scratch(vision.max_patches);
+            }
+        }
         session = executor.make_session();
         device.synchronize();
         session_bytes = session->device_bytes();
@@ -113,6 +143,15 @@ struct ProgramImpl {
             throw std::logic_error("Session allocation differs from its planned bytes");
         }
     }
+
+    ~ProgramImpl() {
+        if (vision.weights) {
+            executor.unbind_vision();
+            vision.weights->release();
+        }
+    }
+    ProgramImpl(const ProgramImpl&)            = delete;
+    ProgramImpl& operator=(const ProgramImpl&) = delete;
 
     [[nodiscard]] HostOperands& host() noexcept {
         return *static_cast<HostOperands*>(host_backing.data());
@@ -344,20 +383,91 @@ struct ProgramImpl {
                pending.epoch_ == lane.epoch;
     }
 
+    // Loads the tower's weights from the artifact and binds the tower over them. Throws what the
+    // load throws and leaves nothing loaded.
+    void load_vision() {
+        const auto started = Clock::now();
+        vision.weights->load(device);
+        try {
+            executor.bind_vision(vision.weights->weights());
+        } catch (...) {
+            vision.weights->release();
+            throw;
+        }
+        ++vision.loads;
+        vision.last_load_seconds = seconds_since(started);
+        vision.idle_since        = Clock::now();
+    }
+
+    // Makes the tower ready for images of up to `patches` patches: the weights loaded if they are not,
+    // the scratch acquired if it is not held. A load that cannot be had (device memory, the host
+    // staging, the artifact file) is a failure of this request alone: whatever this call loaded is
+    // released again and the Program is as it was.
+    void ensure_vision(std::uint32_t patches) {
+        const bool loaded_here = !vision.weights->resident();
+        try {
+            if (loaded_here) { load_vision(); }
+            if (!vision.pinned) { executor.acquire_vision_scratch(patches); }
+        } catch (const DeviceAllocationError& error) {
+            fail_vision_load(loaded_here, "not enough device memory", error);
+        } catch (const HostMemoryError& error) {
+            fail_vision_load(loaded_here, "not enough host memory", error);
+        } catch (const artifact::ArtifactError& error) {
+            fail_vision_load(loaded_here, "the artifact could not be read", error);
+        }
+    }
+
+    [[noreturn]] void fail_vision_load(bool loaded_here, const char* reason,
+                                       const std::exception& error) {
+        if (loaded_here && vision.weights->resident()) {
+            executor.unbind_vision();
+            vision.weights->release();
+            ++vision.unloads;
+        }
+        throw runtime::RequestScopedFailure(std::string("the vision tower could not be loaded for "
+                                                        "this request (") +
+                                            reason + "): " + error.what());
+    }
+
+    // Releases the tower's weights and its binding; the Engine calls it when no request that carries
+    // an image is queued or running and the tower has been idle for its timeout.
+    bool release_vision() {
+        if (!executor.vision() || vision.pinned || !vision.weights->resident()) { return false; }
+        if (lane.lifecycle != Lifecycle::Empty && lane.base && !lane.base->images.empty()) {
+            throw std::logic_error("the vision tower is released while a request with images runs");
+        }
+        executor.unbind_vision();
+        vision.weights->release();
+        ++vision.unloads;
+        return true;
+    }
+
     // The tower's rows of every image of the request, in host memory for the chunks that carry them.
     void encode_images() {
         const auto started       = Clock::now();
         const std::size_t hidden = parameters.model.config().hidden_size;
-        lane.image_rows.clear();
+        std::uint32_t widest     = 0;
         for (const PreparedImage& image : lane.base->images) {
-            auto& rows = lane.image_rows.emplace_back(std::size_t(image.cells) * hidden);
-            const std::uint32_t made =
-                executor.encode_image(*image.patches, image.grid_w, image.grid_h, rows);
-            if (made != image.cells) {
-                throw std::logic_error("the vision tower made a different number of rows than the "
-                                       "image's cells");
-            }
+            widest = std::max(widest, std::uint32_t(image.grid_w) * std::uint32_t(image.grid_h));
         }
+        ensure_vision(widest);
+        lane.image_rows.clear();
+        try {
+            for (const PreparedImage& image : lane.base->images) {
+                auto& rows = lane.image_rows.emplace_back(std::size_t(image.cells) * hidden);
+                const std::uint32_t made =
+                    executor.encode_image(*image.patches, image.grid_w, image.grid_h, rows);
+                if (made != image.cells) {
+                    throw std::logic_error("the vision tower made a different number of rows than "
+                                           "the image's cells");
+                }
+            }
+        } catch (...) {
+            if (!vision.pinned) { executor.release_vision_scratch(); }
+            throw;
+        }
+        if (!vision.pinned) { executor.release_vision_scratch(); }
+        vision.idle_since = Clock::now();
         lane.timings.vision_seconds += seconds_since(started);
     }
 
@@ -645,6 +755,12 @@ struct ProgramImpl {
         release();
     }
 
+    // When the weights became idle; nothing while they are not on the device or are pinned.
+    [[nodiscard]] std::optional<Clock::time_point> vision_idle_since() const noexcept {
+        if (!executor.vision() || vision.pinned || !vision.weights->resident()) { return {}; }
+        return vision.idle_since;
+    }
+
     MemorySummary memory_summary() const {
         MemorySummary out;
         const auto& stats = parameters.model.storage_stats();
@@ -652,14 +768,28 @@ struct ProgramImpl {
         out.max_context   = capacity;
         out.prefill_chunk = chunk;
         out.kv_capacity   = kv_capacity;
-        out.weights       = ArenaMemorySummary{stats.device_capacity_bytes,
-                                               stats.device_capacity_bytes,
-                                               stats.device_capacity_bytes};
+        // A pinned tower is part of the startup weights; a releasable one is reported on its own.
+        const std::size_t weights =
+            stats.device_capacity_bytes + (vision.pinned ? vision.weight_bytes : 0);
+        out.weights       = ArenaMemorySummary{weights, weights, weights};
         out.sequence      = ArenaMemorySummary{session_bytes, session_bytes, session_bytes};
         const std::size_t scratch = executor_bytes + layout.total_bytes;
         out.workspace             = ArenaMemorySummary{scratch, scratch, scratch};
         out.kv_payload_bytes      = session_bytes;
         out.kv_cache              = KvCacheStorage::Mxfp8;
+        if (executor.vision()) {
+            const auto& config = *parameters.model.config().vision;
+            out.vision_residency = VisionResidencySummary{
+                .always_resident = vision.pinned,
+                .resident        = vision.weights->resident(),
+                .weights_bytes   = vision.weight_bytes,
+                .scratch_bytes   = vision.scratch_bytes,
+                .reserved_bytes  = execution::vision_stage_bytes(config, chunk) +
+                                  (vision.pinned ? vision.weight_bytes + vision.scratch_bytes : 0),
+                .loads           = vision.loads,
+                .unloads         = vision.unloads,
+                .last_load_seconds = vision.last_load_seconds};
+        }
         return out;
     }
 };
@@ -741,6 +871,12 @@ MemorySummary Program::memory_summary() const { return impl_->memory_summary(); 
 
 void Program::reset_memory_peaks() noexcept {}
 
+std::optional<std::chrono::steady_clock::time_point> Program::vision_idle_since() const noexcept {
+    return impl_->vision_idle_since();
+}
+
+bool Program::release_vision() { return impl_->release_vision(); }
+
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters, SequencePlan&& plan,
                                         DeviceContext& device, const StartupObserver&) {
     if (plan.impl_ == nullptr) { throw std::invalid_argument("sequence plan is empty"); }
@@ -753,7 +889,9 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
     const auto after = device_memory_snapshot(device.device());
     const std::int64_t growth = device_memory_growth(before, after);
     const auto grown        = static_cast<std::size_t>(std::max<std::int64_t>(0, growth));
-    const auto accounted    = impl->session_bytes + impl->layout.total_bytes;
+    // A pinned tower's weights are accounted as weights, not as the executor's growth.
+    const auto accounted = impl->session_bytes + impl->layout.total_bytes +
+                           (impl->vision.pinned ? impl->vision.weight_bytes : 0);
     impl->executor_bytes    = grown > accounted ? grown - accounted : 0;
     plan.impl_.reset();
     return std::unique_ptr<Program>(new Program(std::move(impl)));

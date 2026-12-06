@@ -47,7 +47,7 @@ struct ImageRows {
 // call still reads, and its convolution histories hold kVerifyRows + 3 slots (a call of w rows
 // reads the 3 positions before its first row while writing w slots; w <= kVerifyRows).
 inline constexpr std::uint32_t kVerifyRows   = 8;   // widest speculative verification
-inline constexpr std::uint32_t kPrefillChunk = 512; // prompt rows per prefill call
+inline constexpr std::uint32_t kPrefillChunk = 2048; // prompt rows per prefill call (default and maximum)
 
 // Receives the logits rows [first_row, first_row + rows) of a prefill call (indices into the call's
 // tokens) as device bf16 [rows][unpadded_vocab_size], after the compute stream has drained; the
@@ -85,11 +85,29 @@ public:
                  std::size_t logits_from = kLastRow, const LogitSink& sink = {},
                  std::span<const ImageRows> images = {});
 
-    // The vision tower (the constructor's vision_max_patches > 0, the model loaded with it): the rows
-    // of an image of grid_w x grid_h patches (BF16 [grid_h * grid_w][patch^2 * 3], row-major, each
-    // patch's values by row, column, channel) into `rows` (BF16 [span][hidden], host memory), which
-    // must hold them; returns their count once they have arrived. Takes the executor's stream.
+    // Images (the constructor's vision_max_patches > 0, the config carrying the tower): `vision()` is
+    // whether the executor takes images at all, in which case it holds the staging of the rows of an
+    // image on their way into a prompt chunk. The tower itself is the caller's to supply and take
+    // back, so that it can sit outside the device while unused:
+    //   bind_vision(weights)           builds the tower over the vision component's weights
+    //                                  (`vision_bound()`); the weights must outlive the binding;
+    //   acquire_vision_scratch(n)      the workspace, patches and rows for images of up to n patches
+    //                                  (n at most the constructor's capacity); throws
+    //                                  DeviceAllocationError and then holds nothing;
+    //   release_vision_scratch()       frees it after the stream has drained;
+    //   unbind_vision()                drains the stream, frees the scratch and the tower, after
+    //                                  which the weights may go.
+    // encode_image needs all three: the rows of an image of grid_w x grid_h patches (BF16
+    // [grid_h * grid_w][patch^2 * 3], row-major, each patch's values by row, column, channel) into
+    // `rows` (BF16 [span][hidden], host memory), which must hold them; returns their count once they
+    // have arrived. Takes the executor's stream. A prefill call's `images` need only `vision()`: their
+    // rows are already in host memory.
     [[nodiscard]] bool vision() const noexcept;
+    [[nodiscard]] bool vision_bound() const noexcept;
+    void bind_vision(std::span<const BoundWeight> weights);
+    void unbind_vision() noexcept;
+    void acquire_vision_scratch(std::uint32_t patches);
+    void release_vision_scratch() noexcept;
     std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
                                std::span<std::uint16_t> rows);
 
@@ -115,10 +133,12 @@ public:
     // unpadded_vocab_size values, the scored vocabulary: the donor head is cut there).
     [[nodiscard]] const void* logits(std::size_t row = 0) const noexcept;
 
-    // Calls `probe(visit, state, rows)` after each visit of every later prefill or decode call (not
-    // under a captured graph: use it with prefill), with the device FP32 state the visit leaves
-    // ([rows][hidden_size], after the residual edit) once the stream has drained. For calibration.
-    using StateProbe = std::function<void(std::size_t visit, const float* state, std::size_t rows)>;
+    // Calls `probe(site, visit, x, rows)` in every later prefill or decode call (not under a captured
+    // graph: use it with prefill), once the stream has drained, with the device FP32 rows
+    // ([rows][hidden_size]) at each site, after that site's edit: EditSite::AttnOut after the
+    // attention output projection of every visit, EditSite::Residual after each visit. For calibration.
+    using StateProbe =
+        std::function<void(EditSite site, std::size_t visit, const float* x, std::size_t rows)>;
     void set_state_probe(StateProbe);
 
     // The physical layer a visit runs (visits in order: 0..5, 6..17 three times, 18..23).
@@ -163,9 +183,10 @@ private:
     std::unique_ptr<Storage> store;   // KV planes + conv histories (site-addressed)
 };
 
-// Device bytes the vision tower's buffers take beside the model's weights (workspace, patches, rows)
-// for images of up to `max_patches` patches.
-[[nodiscard]] std::size_t vision_device_bytes(const VisionConfig&, std::uint32_t max_patches);
+// Device bytes of the vision scratch (workspace, patches, the rows the tower makes) for images of up
+// to `max_patches` patches, and of the staging that an executor with `vision()` always holds.
+[[nodiscard]] std::size_t vision_scratch_bytes(const VisionConfig&, std::uint32_t max_patches);
+[[nodiscard]] std::size_t vision_stage_bytes(const VisionConfig&, std::uint32_t max_rows);
 
 // Device bytes a Session of these parameters allocates (equal to Session::device_bytes()).
 [[nodiscard]] std::size_t session_device_bytes(const Config&, std::uint32_t max_context,

@@ -15,7 +15,7 @@ Canonical files:
   miss at step 0 on long anchors; length bisect matches the int8 server at 28-32 tokens).
 - The probe and run scripts of the session (`run_m2`, `m2_bisect2`, `probe_*`) were deleted 2026-12-05:
   they loaded the Unbound v2 GGUF, which is gone; their outputs are the files above and below.
-- `inkling2_vision.py` — the float64 reference of the vision tower the roadmap and model card cite.
+- `inkling2_vision.py` — the float64 reference of the vision tower the model card cites.
 - `traces/` — per-layer trace dumps from the root-cause session (port vs donor F16 and
   int8-KV servers), moved from `.agent-tmp/` (ignored scratch) for durability 2026-11-27.
 - `m2_step0.log`, `m2_step0_int8.log`, `m2_bisect.log`, `inv_dbg.txt`, `expert7.pt` —

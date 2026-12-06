@@ -230,6 +230,18 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("kv cache dtype", format_kv_cache(memory.kv_cache));
     print_metric("kv cache payload", format_bytes(memory.kv_payload_bytes));
     print_metric("gpu workspace peak", format_arena_peak(memory.workspace));
+    if (memory.vision_residency) {
+        const ninfer::VisionResidencySummary& vision = *memory.vision_residency;
+        print_metric("vision tower", vision.always_resident ? "resident from startup"
+                                     : vision.resident     ? "loaded for this request"
+                                                           : "not loaded");
+        print_metric("vision weights", format_bytes(vision.weights_bytes));
+        print_metric("vision scratch (largest image)", format_bytes(vision.scratch_bytes));
+        print_metric("vision reserved at startup", format_bytes(vision.reserved_bytes));
+        if (vision.loads != 0) {
+            print_metric("vision weights load", format_seconds(vision.last_load_seconds));
+        }
+    }
     print_metric("runtime reservation", format_bytes(memory.runtime_reservation_bytes));
     print_metric("free after weights", format_bytes(memory.available_after_weights_bytes));
     print_metric("free after startup", format_bytes(memory.available_after_startup_bytes));

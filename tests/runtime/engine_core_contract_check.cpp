@@ -1,6 +1,7 @@
 // Compile-only. A model contract with kContextCache = false must instantiate EngineCore without
 // any checkpoint, snapshot, capture, replay or asynchronous-binding Program method. MockProgram
 // declares exactly the Program surface that contract leaves; nothing here runs or links.
+#include "models/inkling2/program/runtime_types.h"
 #include "models/qwen3_5/program/runtime_types.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/engine_core.h"
@@ -81,6 +82,11 @@ using MockCore     = rt::EngineCore<MockInstance>;
 
 static_assert(!MockCore::kContextCache);
 static_assert(rt::EngineCore<rt::ModelInstance<q::RuntimeTypes>>::kContextCache);
+// Only a Program that answers when its vision tower was last used and releases it takes part in the
+// Engine's idle release; the Qwen Programs have neither method.
+static_assert(!MockCore::kVisionResidency);
+static_assert(!rt::EngineCore<rt::ModelInstance<q::RuntimeTypes>>::kVisionResidency);
+static_assert(rt::EngineCore<rt::ModelInstance<ninfer::models::inkling2::RuntimeTypes>>::kVisionResidency);
 
 // Calls the Engine-facing API so that every member reachable from it is instantiated.
 [[maybe_unused]] void instantiate(MockInstance& instance, ninfer::DeviceContext& device,

@@ -13,7 +13,9 @@ namespace ninfer::artifact {
 
 struct Reader::Impl {
     std::filesystem::path entry;
-    Directory directory;
+    // Shared so that a later reader of the same artifact can skip parsing it (the constructor that
+    // takes a parsed directory).
+    std::shared_ptr<const Directory> directory;
     ArtifactId id{};
     std::uint64_t entry_payload_start = 0;
     std::uint64_t file_bytes          = 0;
@@ -21,7 +23,9 @@ struct Reader::Impl {
     mutable std::vector<std::unique_ptr<io::ReadOnlyFile>> files;
     mutable std::vector<std::optional<WeightGeometry>> geometries;
 
-    explicit Impl(const std::filesystem::path& path) : entry(path) {
+    explicit Impl(const std::filesystem::path& path,
+                  std::shared_ptr<const Directory> parsed = {}, const ArtifactId* expected_id = nullptr)
+        : entry(path) {
         auto file    = std::make_unique<io::ReadOnlyFile>(entry);
         auto& header = entry_header;
         file->read_exact(0, header);
@@ -41,30 +45,38 @@ struct Reader::Impl {
             throw ArtifactError(entry.string() + ": invalid directory length");
         }
         std::copy_n(header.begin() + 16, id.size(), id.begin());
-        std::string text(static_cast<std::size_t>(json_bytes), '\0');
-        file->read_exact(kHeaderBytes, std::as_writable_bytes(std::span(text.data(), text.size())));
-        directory =
-            parse_directory(parse_json(text, "artifact directory"), entry.filename().string());
+        if (parsed) {
+            if (expected_id == nullptr || id != *expected_id) {
+                throw ArtifactError(entry.string() + ": the artifact is not the one that was parsed");
+            }
+            directory = std::move(parsed);
+        } else {
+            std::string text(static_cast<std::size_t>(json_bytes), '\0');
+            file->read_exact(kHeaderBytes,
+                             std::as_writable_bytes(std::span(text.data(), text.size())));
+            directory = std::make_shared<const Directory>(parse_directory(
+                parse_json(text, "artifact directory"), entry.filename().string()));
+        }
         entry_payload_start = align_up(checked_add(kHeaderBytes, json_bytes, "metadata end"),
                                        kPayloadAlignment, "entry payload start");
         const auto expected =
-            checked_add(entry_payload_start, directory.files[0].payload_bytes, "entry length");
+            checked_add(entry_payload_start, directory->files[0].payload_bytes, "entry length");
         if (expected != file->bytes()) {
             throw ArtifactError(entry.string() + ": entry length differs from directory");
         }
-        file_bytes = checked_add(entry_payload_start, directory.payload_bytes, "file bytes");
+        file_bytes = checked_add(entry_payload_start, directory->payload_bytes, "file bytes");
         file_bytes = checked_add(
             file_bytes,
-            checked_mul(directory.files.size() - 1, kPayloadAlignment, "continuation headers"),
+            checked_mul(directory->files.size() - 1, kPayloadAlignment, "continuation headers"),
             "file bytes");
-        files.resize(directory.files.size());
+        files.resize(directory->files.size());
         files[0] = std::move(file);
-        geometries.resize(directory.objects.size());
+        geometries.resize(directory->objects.size());
     }
 
     io::ReadOnlyFile open_file(std::size_t index, io::ReadMode mode) const {
         if (index >= files.size()) { throw ArtifactError("invalid continuation index"); }
-        const auto& record = directory.files[index];
+        const auto& record = directory->files[index];
         io::ReadOnlyFile input(index ? entry.parent_path() / *record.path : entry, mode);
         const auto prefix = index ? kPayloadAlignment : entry_payload_start;
         if (input.bytes() != checked_add(prefix, record.payload_bytes, "file length"))
@@ -110,11 +122,24 @@ Reader::Reader(const std::filesystem::path& path) {
     } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
 }
 
+Reader::Reader(const std::filesystem::path& path, std::shared_ptr<const Directory> directory,
+               const ArtifactId& id) {
+    try {
+        impl_ = std::make_unique<Impl>(path, std::move(directory), &id);
+    } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
+}
+
 Reader::~Reader()                            = default;
 Reader::Reader(Reader&&) noexcept            = default;
 Reader& Reader::operator=(Reader&&) noexcept = default;
 
-const Directory& Reader::directory() const noexcept { return impl_->directory; }
+const std::filesystem::path& Reader::path() const noexcept { return impl_->entry; }
+
+const Directory& Reader::directory() const noexcept { return *impl_->directory; }
+
+std::shared_ptr<const Directory> Reader::shared_directory() const noexcept {
+    return impl_->directory;
+}
 
 const ArtifactId& Reader::artifact_id() const noexcept { return impl_->id; }
 

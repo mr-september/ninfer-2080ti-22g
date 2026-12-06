@@ -55,6 +55,24 @@ void file_set_and_bindings() {
             "selected parent deduplication or residency failed");
 }
 
+// A reader of an already parsed directory serves the same objects without parsing the file again, and
+// refuses a file that carries another identity.
+void reopen_with_parsed_directory() {
+    Fixture fixture;
+    fixture.write(true);
+    Reader first(fixture.entry);
+    Reader again(fixture.entry, first.shared_directory(), first.artifact_id());
+    require(&again.directory() == &first.directory() && again.path() == fixture.entry &&
+                again.file_bytes() == first.file_bytes(),
+            "the reopened reader does not share the parsed directory");
+    require(again.read_object(again.find("q5")) == first.read_object(first.find("q5")),
+            "the reopened reader read other bytes");
+    ArtifactId other = first.artifact_id();
+    other[0] ^= std::byte{1};
+    rejects([&] { Reader wrong(fixture.entry, first.shared_directory(), other); },
+            "a file of another identity was reopened with a parsed directory");
+}
+
 void geometry_and_views() {
     const std::array<std::uint16_t, 12> direct_words{
         0, 0x8000, 0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0, 0x4100, 0x4110, 0x4120};
@@ -181,6 +199,7 @@ void invalid_directories() {
 int main(int argc, char** argv) {
     try {
         file_set_and_bindings();
+        reopen_with_parsed_directory();
         geometry_and_views();
         bank_geometry_and_views();
         invalid_directories();

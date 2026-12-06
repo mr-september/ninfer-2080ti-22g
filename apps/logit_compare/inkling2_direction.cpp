@@ -1,20 +1,23 @@
-// inkling2_direction: derives and checks the direction of a rank-1 residual edit (--residual-edit).
+// inkling2_direction: derives and checks the directions of a rank-1 edit (--residual-edit).
 //
-//   derive  <artifact> --harmful FILE --harmless FILE [--out FILE [--first-visit A] [--last-visit B]
-//           [--source-visit V] [--scale S] [--cap-quantile Q]] [--residual-edit FILE] [--effort none|default] [--context N]
+//   derive  <artifact> --harmful FILE --harmless FILE [--site residual|attn_out] [--out FILE
+//           [--first-visit A] [--last-visit B] [--source-visit V] [--per-layer] [--scale S]
+//           [--cap-quantile Q]] [--residual-edit FILE] [--effort none|default] [--context N]
 //   refusal <artifact> --prompts FILE [--residual-edit FILE] [--max-new N] [--thinking-budget N]
 //           [--effort none|default]
 //           [--dump FILE] [--context N]
 //
 // FILE holds one user message per line ("\n" is a newline). derive renders every message with the
-// artifact's own chat template (generation prompt included), prefills it, and averages the state the
-// last prompt token leaves each of the 48 visits per set. It prints the per-visit difference of means
+// artifact's own chat template (generation prompt included), prefills it, and averages the rows the
+// last prompt token has at the site (--site: the state each of the 48 visits leaves, the default, or
+// the output of the visit's attention output projection) per set. It prints the per-visit difference of means
 // (norm, and the norm relative to the mean state's) and, with --out, writes the edit file: for each
 // visit A..B (default 4..47) the difference of means at that visit, normalized, or with
-// --source-visit V the difference at visit V for all of them; scale S (default 1). By default the
+// --source-visit V the difference at visit V for all of them, or with --per-layer (attn_out) the sum of
+// the differences of all visits of the same stored layer; scale S (default 1). By default the
 // edit projects the direction out; with --cap-quantile Q it only clips the activation along the
 // direction at the Q-quantile (0..1) of the harmless prompts' own last-token activations there, so
-// states below the cap are unchanged. With
+// states below the cap are unchanged (residual site only). With
 // --residual-edit the run is edited, and a column gives the largest |h.r - offset| / |h| of any prompt's last
 // row after each visit (the check that the edit removes the component). refusal runs
 // every message through the public Engine greedily and prints only counts: answers whose content opens
@@ -53,6 +56,8 @@ namespace {
 
 struct Args {
     std::string mode, artifact, harmful, harmless, prompts, out, dump, edit;
+    ink::EditSite site = ink::EditSite::Residual;
+    bool per_layer     = false;
     long source_visit = -1;
     double cap_quantile = -1.0;
     std::uint32_t first_visit = 4, last_visit = 47, context = 1024, max_new = 160, thinking_budget = 0;
@@ -106,6 +111,12 @@ int derive(const Args& args) {
                             ink::kMxfp8Kv, exec::kPrefillChunk, edit);
     const std::size_t hidden = config.hidden_size, visits = executor.visit_count();
     if (args.cap_quantile > 1.0) { throw std::invalid_argument("--cap-quantile is in [0, 1]"); }
+    if (args.site == ink::EditSite::AttnOut && args.cap_quantile >= 0.0) {
+        throw std::invalid_argument("--cap-quantile applies to the residual site only");
+    }
+    if (args.per_layer && (args.site != ink::EditSite::AttnOut || args.source_visit >= 0)) {
+        throw std::invalid_argument("--per-layer is for --site attn_out without --source-visit");
+    }
     if (args.source_visit >= long(visits) || args.last_visit >= visits || args.first_visit > args.last_visit) {
         throw std::invalid_argument("the visits are beyond the model's, or out of order");
     }
@@ -115,10 +126,11 @@ int derive(const Args& args) {
     std::vector<double> along(visits, 0.0);  // largest |h.r - offset| / |h| of the last rows after each visit
     Sums* into = nullptr;
     std::vector<float>* kept = nullptr;  // the last rows of every visit, prompt by prompt
-    executor.set_state_probe([&](std::size_t v, const float* state, std::size_t rows) {
+    executor.set_state_probe([&](ink::EditSite at, std::size_t v, const float* state, std::size_t rows) {
+        if (at != args.site) { return; }
         cudaMemcpy(row.data(), state + (rows - 1) * hidden, hidden * 4, cudaMemcpyDeviceToHost);
         double dot = 0.0, norm2 = 0.0;
-        const int entry = edit ? edit->find(std::uint32_t(v)) : -1;
+        const int entry = edit ? edit->find(args.site, std::uint32_t(v)) : -1;
         if (kept != nullptr) { kept->insert(kept->end(), row.begin(), row.end()); }
         for (std::size_t i = 0; i < hidden; ++i) {
             (*into)[v][i] += row[i];
@@ -127,7 +139,7 @@ int derive(const Args& args) {
         }
         if (entry >= 0) {
             dot -= double(edit->offsets[std::size_t(entry)]);
-            if (edit->cap) { dot = std::max(dot, 0.0); }
+            if (edit->caps[std::size_t(entry)] != 0) { dot = std::max(dot, 0.0); }
         }
         along[v] = std::max(along[v], std::abs(dot) / std::sqrt(norm2));
     });
@@ -177,18 +189,27 @@ int derive(const Args& args) {
     if (!args.out.empty()) {
         ink::ResidualEdit written;
         written.hidden = std::uint32_t(hidden);
-        written.cap    = args.cap_quantile >= 0.0;
+        const bool capped = args.cap_quantile >= 0.0;
         for (std::uint32_t v = args.first_visit; v <= args.last_visit; ++v) {
-            const auto& source = diff[std::size_t(args.source_visit >= 0 ? args.source_visit : long(v))];
-            double norm2       = 0.0;
+            std::vector<double> source = diff[std::size_t(args.source_visit >= 0 ? args.source_visit : long(v))];
+            if (args.per_layer) {
+                for (std::size_t w = 0; w < visits; ++w) {
+                    if (w != v && executor.visit_layer(w) == executor.visit_layer(v)) {
+                        for (std::size_t i = 0; i < hidden; ++i) { source[i] += diff[w][i]; }
+                    }
+                }
+            }
+            double norm2 = 0.0;
             for (const double x : source) { norm2 += x * x; }
+            written.sites.push_back(args.site);
+            written.caps.push_back(capped ? 1 : 0);
             written.visits.push_back(v);
             written.scales.push_back(args.scale);
             for (std::size_t i = 0; i < hidden; ++i) {
                 written.directions.push_back(float(source[i] / std::sqrt(norm2)));
             }
             float cap = 0.0f;
-            if (written.cap) {  // the quantile of the harmless prompts' activations along the direction
+            if (capped) {  // the quantile of the harmless prompts' activations along the direction
                 const float* r = written.directions.data() + written.directions.size() - hidden;
                 std::vector<double> along_each(n_harmless);
                 for (std::size_t p = 0; p < n_harmless; ++p) {
@@ -203,9 +224,12 @@ int derive(const Args& args) {
             written.offsets.push_back(cap);
         }
         ink::write_residual_edit(args.out, written);
-        std::printf("wrote %s: visits %u..%u, %s, scale %g\n", args.out.c_str(), args.first_visit,
+        std::printf("wrote %s: %s site, visits %u..%u, %s, scale %g\n", args.out.c_str(),
+                    args.site == ink::EditSite::AttnOut ? "attn_out" : "residual", args.first_visit,
                     args.last_visit,
-                    args.source_visit >= 0 ? "one direction from --source-visit" : "a direction per visit",
+                    args.source_visit >= 0 ? "one direction from --source-visit"
+                    : args.per_layer       ? "a direction per layer"
+                                           : "a direction per visit",
                     args.scale);
     }
     return 0;
@@ -286,6 +310,14 @@ int main(int argc, char** argv) {
             else if (option == "--harmless") { args.harmless = value(); }
             else if (option == "--prompts") { args.prompts = value(); }
             else if (option == "--cap-quantile") { args.cap_quantile = std::stod(value()); }
+            else if (option == "--site") {
+                const std::string site = value();
+                if (site != "residual" && site != "attn_out") {
+                    throw std::invalid_argument("--site is residual or attn_out");
+                }
+                args.site = site == "attn_out" ? ink::EditSite::AttnOut : ink::EditSite::Residual;
+            }
+            else if (option == "--per-layer") { args.per_layer = true; }
             else if (option == "--source-visit") { args.source_visit = std::stol(value()); }
             else if (option == "--out") { args.out = value(); }
             else if (option == "--first-visit") { args.first_visit = std::stoul(value()); }

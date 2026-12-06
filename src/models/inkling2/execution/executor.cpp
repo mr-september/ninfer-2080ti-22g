@@ -304,12 +304,16 @@ std::size_t Session::device_bytes() const noexcept {
            store->spark_kv.size() + store->spark_contexts.size();
 }
 
-std::size_t vision_device_bytes(const VisionConfig& vc, std::uint32_t max_patches) {
+std::size_t vision_scratch_bytes(const VisionConfig& vc, std::uint32_t max_patches) {
     const std::size_t cells = std::size_t(max_patches) / (vc.merge_size * vc.merge_size);
-    // The tower's workspace, the patches, and the rows (at least a chunk's, which stage a piece).
+    // The tower's workspace, the patches and the rows it makes.
     return round_up(VisionTower::workspace_bytes(vc, max_patches), 256) +
            round_up(std::size_t(max_patches) * vc.patch_features() * 2, 256) +
-           round_up(std::max(cells, std::size_t(kPrefillChunk)) * vc.text_hidden_size * 2, 256);
+           round_up(cells * vc.text_hidden_size * 2, 256);
+}
+
+std::size_t vision_stage_bytes(const VisionConfig& vc, std::uint32_t max_rows) {
+    return round_up(std::size_t(max_rows) * vc.text_hidden_size * 2, 256);
 }
 
 std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, bool mxfp8_kv,
@@ -414,17 +418,25 @@ struct Executor::Impl {
     };
     std::unique_ptr<Spark> spark;
 
-    // The vision tower (vision_max_patches > 0): its scratch arena, an image's patches and its rows
-    // (also the staging of an image piece on its way into a chunk's states).
+    // Images (vision_capacity > 0, the most patches one image may have): the staging of an image
+    // piece on its way into a chunk's states lives as long as the executor; the tower (over weights
+    // its caller lent) and the per-request scratch, an arena for its workspace, the patches and the
+    // rows it makes, are bound and acquired by the caller and released by it.
+    std::uint32_t vision_capacity = 0;
+    DeviceBuffer d_image_rows;
     std::unique_ptr<VisionTower> tower;
-    DeviceBuffer vision_backing, d_patches, d_image_rows;
-    std::optional<DeviceArena> vision_ws;
+    struct VisionScratch {
+        DeviceBuffer backing, patches, rows;
+        std::optional<DeviceArena> workspace;
+        std::uint32_t capacity = 0;
+    };
+    std::optional<VisionScratch> vision_scratch;
 
-    // The rank-1 residual edit (null: none), its directions on the device, the entry each visit
-    // applies (-1: none), and the state probe.
+    // The rank-1 edit (null: none), its directions on the device, the entry each visit applies at
+    // the residual site and at the attention output (-1: none), and the state probe.
     std::shared_ptr<const ResidualEdit> edit;
     DeviceBuffer edit_directions;
-    std::vector<int> edit_at;
+    std::vector<int> edit_at, attn_edit_at;
     StateProbe state_probe;
 
     struct StateBook {
@@ -477,11 +489,15 @@ struct Executor::Impl {
             if (edit->hidden != std::uint32_t(hidden) || edit->entries() == 0 ||
                 edit->directions.size() != edit->entries() * std::size_t(hidden) ||
                 edit->scales.size() != edit->entries() || edit->offsets.size() != edit->entries() ||
-                edit->visits.back() >= visits.size()) {
+                edit->sites.size() != edit->entries() || edit->caps.size() != edit->entries() ||
+                *std::max_element(edit->visits.begin(), edit->visits.end()) >= visits.size()) {
                 throw std::invalid_argument("inkling2: the residual edit does not fit the model");
             }
             edit_at.assign(visits.size(), -1);
-            for (std::size_t e = 0; e < edit->entries(); ++e) { edit_at[edit->visits[e]] = int(e); }
+            attn_edit_at.assign(visits.size(), -1);
+            for (std::size_t e = 0; e < edit->entries(); ++e) {
+                (edit->sites[e] == EditSite::AttnOut ? attn_edit_at : edit_at)[edit->visits[e]] = int(e);
+            }
             edit_directions = DeviceBuffer(dev, edit->directions.size() * 4);
             cudaMemcpy(edit_directions.data(), edit->directions.data(), edit->directions.size() * 4,
                        cudaMemcpyHostToDevice);
@@ -523,41 +539,74 @@ struct Executor::Impl {
         if (config.dspark) { plan_spark(); }
         plan_chunk_space();
         if (spark) { fold_head_into_table(); }
-        if (vision_max_patches > 0) { plan_vision(vision_max_patches); }
+        if (vision_max_patches > 0) {
+            if (!config.vision) {
+                throw std::invalid_argument("inkling2 executor: images need the model's vision tower");
+            }
+            vision_capacity = vision_max_patches;
+            d_image_rows    = DeviceBuffer(dev, vision_stage_bytes(*config.vision, max_rows));
+        }
     }
 
-    // ---- The vision tower: its scratch, an image's patches and the rows it makes ----------------
+    // ---- The vision tower: bound over lent weights, scratch acquired per request ----------------
 
-    void plan_vision(std::uint32_t max_patches) {
-        if (!config.vision) {
-            throw std::invalid_argument("inkling2 executor: images need the model's vision tower");
+    void bind_vision(std::span<const BoundWeight> weights) {
+        if (vision_capacity == 0) { throw std::logic_error("inkling2 executor: no vision capacity"); }
+        if (tower) { throw std::logic_error("inkling2 executor: the vision tower is bound"); }
+        tower = std::make_unique<VisionTower>(*config.vision, weights, vision_capacity);
+    }
+
+    // The caller has finished every call that uses the tower's weights; the scratch goes first.
+    void unbind_vision() noexcept {
+        if (tower || vision_scratch) { cudaStreamSynchronize(stream); }
+        vision_scratch.reset();
+        tower.reset();
+    }
+
+    void acquire_vision_scratch(std::uint32_t patches) {
+        if (vision_capacity == 0 || patches == 0 || patches > vision_capacity) {
+            throw std::invalid_argument("inkling2 vision scratch: patches outside the capacity");
         }
+        if (vision_scratch) { throw std::logic_error("inkling2 executor: vision scratch is held"); }
         const VisionConfig& vc = *config.vision;
-        tower = std::make_unique<VisionTower>(vc, bound, max_patches);
-        const std::size_t cells = std::size_t(max_patches) / (vc.merge_size * vc.merge_size);
-        vision_backing = DeviceBuffer(dev, VisionTower::workspace_bytes(vc, max_patches));
-        vision_ws.emplace(DeviceSpan{vision_backing.data(), vision_backing.size()});
-        d_patches    = DeviceBuffer(dev, std::size_t(max_patches) * vc.patch_features() * 2);
-        d_image_rows = DeviceBuffer(dev, std::max(cells, std::size_t(max_rows)) * hidden * 2);
+        const std::size_t cells = std::size_t(patches) / (vc.merge_size * vc.merge_size);
+        try {
+            auto& s = vision_scratch.emplace();
+            s.backing  = DeviceBuffer(dev, VisionTower::workspace_bytes(vc, patches));
+            s.patches  = DeviceBuffer(dev, std::size_t(patches) * vc.patch_features() * 2);
+            s.rows     = DeviceBuffer(dev, cells * vc.text_hidden_size * 2);
+            s.capacity = patches;
+            s.workspace.emplace(DeviceSpan{s.backing.data(), s.backing.size()});
+        } catch (...) {
+            vision_scratch.reset();
+            throw;
+        }
+    }
+
+    void release_vision_scratch() noexcept {
+        if (vision_scratch) { cudaStreamSynchronize(stream); }
+        vision_scratch.reset();
     }
 
     std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
                                std::span<std::uint16_t> rows) {
-        if (!tower) { throw std::invalid_argument("inkling2 encode_image: no vision tower"); }
+        if (!tower) { throw std::invalid_argument("inkling2 encode_image: the vision tower is not bound"); }
+        if (!vision_scratch) { throw std::invalid_argument("inkling2 encode_image: no vision scratch"); }
         const VisionConfig& vc   = *config.vision;
         const std::uint32_t span = VisionTower::span_rows(grid_w, grid_h);
         if (grid_w <= 0 || grid_h <= 0 || grid_w % 2 != 0 || grid_h % 2 != 0 ||
-            std::uint64_t(grid_w) * std::uint64_t(grid_h) > tower->max_patches() ||
+            std::uint64_t(grid_w) * std::uint64_t(grid_h) > vision_scratch->capacity ||
             patches.size() != std::size_t(grid_w) * grid_h * vc.patch_features() ||
             span > vc.max_image_tokens || rows.size() < std::size_t(span) * hidden) {
             throw std::invalid_argument("inkling2 encode_image: invalid image");
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_patches.data(), patches.data(), patches.size() * 2,
+        VisionScratch& s = *vision_scratch;
+        CUDA_CHECK(cudaMemcpyAsync(s.patches.data(), patches.data(), patches.size() * 2,
                                    cudaMemcpyHostToDevice, stream));
-        vision_ws->reset();
-        tower->encode(static_cast<const __nv_bfloat16*>(d_patches.data()), grid_w, grid_h,
-                      static_cast<__nv_bfloat16*>(d_image_rows.data()), *vision_ws, stream);
-        CUDA_CHECK(cudaMemcpyAsync(rows.data(), d_image_rows.data(), std::size_t(span) * hidden * 2,
+        s.workspace->reset();
+        tower->encode(static_cast<const __nv_bfloat16*>(s.patches.data()), grid_w, grid_h,
+                      static_cast<__nv_bfloat16*>(s.rows.data()), *s.workspace, stream);
+        CUDA_CHECK(cudaMemcpyAsync(rows.data(), s.rows.data(), std::size_t(span) * hidden * 2,
                                    cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         return span;
@@ -1607,6 +1656,17 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
     // 9. Output projection; the residual update with the fused FFN mix.
     float* y = ws_f32(std::size_t(c.plane));
     project(c, chunk ? static_cast<const void*>(attn) : attn_q, q_floats, {{&p.output, y, hidden, 0}});
+    if (const int entry = edit ? attn_edit_at[v] : -1; entry >= 0) {
+        // The output-space edit of the projection, before the post-convolution and the residual add.
+        kern::project_out(y,
+                          static_cast<const float*>(edit_directions.data()) +
+                              std::size_t(entry) * std::size_t(hidden),
+                          edit->scales[std::size_t(entry)], 0.0f, false, t, hidden, stream);
+    }
+    if (state_probe) {
+        cudaStreamSynchronize(stream);
+        state_probe(EditSite::AttnOut, v, y, std::size_t(t));
+    }
     if (vp.start) {
         st.blocks.push_back(st.cur);
         st.cur = st.acquire();
@@ -1671,7 +1731,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
                               static_cast<const float*>(edit_directions.data()) +
                                   std::size_t(entry) * std::size_t(hidden),
                               edit->scales[std::size_t(entry)], edit->offsets[std::size_t(entry)],
-                              edit->cap, t, hidden, stream);
+                              edit->caps[std::size_t(entry)] != 0, t, hidden, stream);
             if (mixed) { kern::mix(next, stream); }
         }
     }
@@ -1897,7 +1957,7 @@ void Executor::Impl::run_call(Session& session, Call& c, std::span<const ImageRo
         visit(session, v, c);
         if (state_probe) {
             cudaStreamSynchronize(stream);
-            state_probe(v, c.state[st.cur], std::size_t(t));
+            state_probe(EditSite::Residual, v, c.state[st.cur], std::size_t(t));
         }
         if (spark && spark->tap_after[v] >= 0) {  // the state this visit leaves, a drafter tap
             cudaMemcpyAsync(taps + std::size_t(spark->tap_after[v]) * std::size_t(c.plane),
@@ -2061,7 +2121,7 @@ void Executor::prefill(Session& session, std::span<const std::uint32_t> tokens,
     if (logits_from > n || (logits_from + 1 < n && !sink)) {
         throw std::invalid_argument("inkling2 prefill: rows beyond the last need a sink");
     }
-    if (!images.empty() && !im.tower) {
+    if (!images.empty() && im.vision_capacity == 0) {
         throw std::invalid_argument("inkling2 prefill: images need the vision tower");
     }
     std::size_t image_end = 0;
@@ -2096,7 +2156,19 @@ void Executor::prefill(Session& session, std::span<const std::uint32_t> tokens,
     }
 }
 
-bool Executor::vision() const noexcept { return impl->tower != nullptr; }
+bool Executor::vision() const noexcept { return impl->vision_capacity != 0; }
+
+bool Executor::vision_bound() const noexcept { return impl->tower != nullptr; }
+
+void Executor::bind_vision(std::span<const BoundWeight> weights) { impl->bind_vision(weights); }
+
+void Executor::unbind_vision() noexcept { impl->unbind_vision(); }
+
+void Executor::acquire_vision_scratch(std::uint32_t patches) {
+    impl->acquire_vision_scratch(patches);
+}
+
+void Executor::release_vision_scratch() noexcept { impl->release_vision_scratch(); }
 
 std::uint32_t Executor::encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
                                      std::span<std::uint16_t> rows) {

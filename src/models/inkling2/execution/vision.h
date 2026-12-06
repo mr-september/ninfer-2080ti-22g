@@ -12,9 +12,10 @@
 // llama.cpp's inkling2v graph (the release ships no modeling code). Matrices are BF16, multiplied
 // with BF16 inputs into FP32 results (cuBLAS); everything between is FP32.
 //
-// The tower owns no device memory but its cuBLAS handle: its scratch comes from the workspace the
-// caller sized with workspace_bytes(), and cuBLAS works in `blas_workspace`, a region of that
-// workspace the caller names.
+// The tower borrows its weights (the caller keeps them resident while it exists) and owns no device
+// memory but its cuBLAS handle: its scratch comes from the workspace the caller sized with
+// workspace_bytes(), and cuBLAS works in `blas_workspace`, a region of that workspace the caller
+// names.
 
 #include "core/arena.h"
 #include "core/weight.h"

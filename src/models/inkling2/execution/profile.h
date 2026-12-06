@@ -3,6 +3,7 @@
 #include "models/inkling2/port_config.h"
 #include "models/load_options.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -17,6 +18,9 @@ struct ModelProfile {
     Config config;
     models::LoadOptions options;
     std::uint32_t public_tokens; // rows the head scores
+    // Device bytes of the vision tower's weights, which are not part of the Model's backing but
+    // loaded by the Program (0: the tower is not selected).
+    std::size_t vision_weight_bytes = 0;
 };
 
 [[nodiscard]] std::shared_ptr<const ModelProfile> describe_model(const LoadPlan&);

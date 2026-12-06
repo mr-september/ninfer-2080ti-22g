@@ -196,9 +196,14 @@ The C++ prefix/MTP integration test is separately opt-in because it loads the fu
 runs the real engine:
 
 ```bash
-NINFER_TEST_ARTIFACT=$PWD/out/qwen3_6_27b.ninfer \
+NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer \
   ctest --test-dir build/dev -R ninfer_qwen3_5_prefix_real_test --output-on-failure
 ```
+
+The artifact-frontend check pins the Chinese chat prompt token counts per artifact `model_name`
+(`qwen3.8-27b` and `qwen3.6-27b`); a model name without a pinned entry fails and prints the
+measured counts. The `qwen3.6-27b` entry predates the Qwen3.8 template and has not been rerun
+since; run the test with a Qwen3.6 artifact to confirm it.
 
 The causal-scoring integration test uses the same artifact variable and checks a full 1,024-column
 score tile, overlapping target suffixes, and repeated-window State/KV isolation:

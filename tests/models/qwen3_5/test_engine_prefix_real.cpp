@@ -134,16 +134,42 @@ ninfer::PromptInput chinese_chat(bool enable_thinking) {
     return input;
 }
 
+// Token counts of the Chinese chat prompt belong to the artifact's tokenizer and chat template, so
+// the golden is keyed on the artifact's model_name (LoadSummary). A template without a pinned entry
+// fails with the measured counts.
 int exercise_artifact_frontend(const ninfer::Engine& engine) {
-    if (engine.count_tokens(chinese_chat(true)) != 16) {
-        std::cerr << "artifact tokenizer/chat template changed the thinking prompt golden\n";
-        return 1;
+    struct Golden {
+        std::string_view model_name;
+        std::uint32_t thinking;
+        std::uint32_t no_thinking;
+    };
+    // The Qwen3.6 counts predate the Qwen3.8 template; no local artifact carries it, so untested.
+    constexpr Golden goldens[] = {
+        {"qwen3.6-27b", 16, 18},
+        {"qwen3.8-27b", 58, 18},
+    };
+    const std::string& name         = engine.load_summary().model_name;
+    const std::uint32_t thinking    = engine.count_tokens(chinese_chat(true));
+    const std::uint32_t no_thinking = engine.count_tokens(chinese_chat(false));
+    for (const Golden& golden : goldens) {
+        if (golden.model_name != name) continue;
+        if (thinking != golden.thinking) {
+            std::cerr << "artifact tokenizer/chat template changed the thinking prompt golden for "
+                      << name << ": expected " << golden.thinking << ", got " << thinking << '\n';
+            return 1;
+        }
+        if (no_thinking != golden.no_thinking) {
+            std::cerr << "artifact tokenizer/chat template changed the no-thinking prompt golden "
+                         "for "
+                      << name << ": expected " << golden.no_thinking << ", got " << no_thinking
+                      << '\n';
+            return 1;
+        }
+        return 0;
     }
-    if (engine.count_tokens(chinese_chat(false)) != 18) {
-        std::cerr << "artifact tokenizer/chat template changed the no-thinking prompt golden\n";
-        return 1;
-    }
-    return 0;
+    std::cerr << "no frontend golden pinned for model_name \"" << name
+              << "\": thinking=" << thinking << " no_thinking=" << no_thinking << '\n';
+    return 1;
 }
 
 class ObservationSink final : public ninfer::OutputSink {
@@ -630,6 +656,8 @@ int exercise_nested_tool_markers(const char* artifact) {
     request.execution.sampling.temperature    = 0.0F;
     request.execution.allow_prefix_reuse      = true;
     request.stop.include_model_defaults       = false;
+    // Marker mechanics, not constrained tool calling: Basic (the default) requires model stops.
+    request.tool_choice.constraints = ninfer::ToolConstraintMode::Automatic;
 
     // A single source creates both markers. Each probe changes the user suffix so the
     // private response/endpoint cannot satisfy the shared-prefix conformance check.
@@ -1102,6 +1130,7 @@ int exercise_rewrite_checkpoints(ninfer::Engine& engine) {
         ninfer::RequestOptions result;
         result.execution.requested_output_tokens = 4;
         result.execution.sampling.temperature    = 0.0F;
+        result.tool_choice.constraints           = ninfer::ToolConstraintMode::Automatic;
         result.execution.allow_prefix_reuse      = reuse;
         result.stop.include_model_defaults       = false;
         return result;
@@ -1358,6 +1387,7 @@ int exercise_rewrite_branch(const char* artifact) {
         ninfer::RequestOptions value;
         value.execution.requested_output_tokens = 4;
         value.execution.sampling.temperature    = 0.0F;
+        value.tool_choice.constraints           = ninfer::ToolConstraintMode::Automatic;
         value.execution.allow_prefix_reuse      = reuse;
         value.stop.include_model_defaults       = false;
         return value;
@@ -1954,7 +1984,7 @@ int exercise_attention_integration(const char* artifact) {
     return 0;
 }
 
-int main() {
+int run() {
     const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
     if (!artifact || !*artifact) {
         std::cout << "skip: NINFER_TEST_ARTIFACT is not set\n";
@@ -2007,4 +2037,13 @@ int main() {
     }
     if (result == 0) { std::cout << "ok\n"; }
     return result;
+}
+
+int main() {
+    try {
+        return run();
+    } catch (const std::exception& error) {
+        std::cerr << "prefix integration failed: " << error.what() << '\n';
+        return 1;
+    }
 }

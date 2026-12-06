@@ -137,6 +137,9 @@ struct RequestRecord {
     RequestRecord(const RequestRecord&)            = delete;
     RequestRecord& operator=(const RequestRecord&) = delete;
 
+    // The prompt carries an image (set at submission, for families with a releasable vision tower).
+    bool has_images = false;
+
     [[nodiscard]] bool is_prefilling() const noexcept {
         return model_state == EngineRequestState::Prefill;
     }

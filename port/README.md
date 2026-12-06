@@ -1,6 +1,6 @@
 # Inkling-2-Mini port records
 
-The goal, targets, status and the remaining work are in the [roadmap](../plans/inkling2-port-roadmap.md); the code is `src/models/inkling2` (executor, Program, Frontend, loader) and its bridge to the ggml-derived block-quant kernels, `src/models/inkling2/bridge`. Commands and flags are in [CLI](../docs/cli.md#inkling-2-mini) and [HTTP serving](../docs/serving.md); the artifact is described by the [model card](../model-cards/Inkling-2-Mini-NInfer/README.md).
+The goal, measured results, decisions and the remaining work are in the [roadmap](roadmap.md); the code is `src/models/inkling2` (executor, Program, Frontend, loader) and its bridge to the ggml-derived block-quant kernels, `src/models/inkling2/bridge`. Commands and flags are in [CLI](../docs/cli.md#inkling-2-mini) and [HTTP serving](../docs/serving.md); the artifact is described by the [model card](../model-cards/Inkling-2-Mini-NInfer/README.md).
 
 | Topic | Owner |
 |---|---|
@@ -16,4 +16,4 @@ The goal, targets, status and the remaining work are in the [roadmap](../plans/i
 | Geometry, memory ledger, kernel inventories, parity harness against the donor server | [m0/](m0/) |
 | External reference clone | [BASALT-REFERENCE.md](BASALT-REFERENCE.md) |
 
-The `m` prefixes are the milestones of the roadmap's first versions and are kept so the records keep their dates and paths.
+The `m` prefixes are the milestones of the port's first versions and are kept so the records keep their dates and paths.

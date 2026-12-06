@@ -26,6 +26,7 @@ struct LoadPlan::Impl {
     artifact::PreparedResources prepared_resources;
     qwen::FrontendResources resources;
     InstanceInfo info;
+    std::optional<ComponentSource> vision;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -41,6 +42,8 @@ const LoadOptions& LoadPlan::options() const { return impl_->options; }
 const ModelWeights& LoadPlan::weights() const { return impl_->weights; }
 
 const qwen::FrontendResources& LoadPlan::resources() const { return impl_->resources; }
+
+const std::optional<ComponentSource>& LoadPlan::vision_source() const { return impl_->vision; }
 
 LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     auto out     = std::make_unique<LoadPlan::Impl>();
@@ -67,8 +70,10 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             throw artifact::ArtifactError(
                 "the artifact carries no vision tower (convert with --components text,vision)");
         }
+        // The tower is not part of the Model's backing: the Program loads and releases it
+        // (ComponentWeights), so only its size is planned here.
         out->config.vision = vision_config_from_directory(reader.directory(), out->config);
-        loading::bind_vision(bindings, *out->config.vision);
+        out->vision = describe_component(reader, loading::vision_binder(*out->config.vision));
     }
     out->pending            = std::move(bindings.weights);
     out->resources          = loading::bind_resources(binder, out->config);
@@ -123,7 +128,8 @@ std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&& plan, DeviceContext&
     return std::unique_ptr<Model>(new Model(std::move(data->config), data->options,
                                             std::move(data->info),
                                             std::move(data->weights), std::move(bound),
-                                            std::move(data->resources), std::move(backing)));
+                                            std::move(data->resources), std::move(data->vision),
+                                            std::move(backing)));
 }
 
 } // namespace ninfer::models::inkling2

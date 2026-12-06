@@ -2,7 +2,7 @@
 
 Historical record, kept for its dates and measurements. The code it describes is now `src/models/inkling2/bridge` (formerly `graft/`, with `graft/donor` now `bridge/support`); the flash-attention and sm_70 small-T translation units it lists were deleted as unreferenced, and the donor-name tolerances its checklist still lists were removed from the binder, bindings and `load/text.cpp`.
 
-Goal (owned by the roadmap, `plans/inkling2-port-roadmap.md`): close the decode-speed
+Goal (current results in [the roadmap](../roadmap.md)): close the decode-speed
 gap (GPU-busy 23.49 → the donor's 14.16 ms/token) by running the donor's kernel *readers*,
 then land the NVFP4-pack artifact on the same plumbing.
 Evidence basis: `.agent-tmp/census/` node-traced censuses (see plan.md
@@ -35,7 +35,7 @@ converter/loader change.
    artifact from the existing Q4_K_M GGUF lineage (blocks copied verbatim,
    matching what the donor oracle loads), re-point executor dispatch at
    `ninfer_inkling2_ggml`, keep everything else fixed.
-   Acceptance (roadmap, "Step 1"): this step changes numerics (the donor path quantizes
+   Acceptance (step 1): this step changes numerics (the donor path quantizes
    activations to q8_1; the port passed BF16 rows), so fingerprints and perplexity are
    compared to the DONOR, not to the pre-change port: corpus PPL per window against
    `ppl_donor_reference_20261128.json` (the requantization term vanishes; a residual is an

@@ -19,6 +19,8 @@ The machine needs only an NVIDIA driver (no CUDA Toolkit and no Visual Studio). 
 hf download neroued/Qwen3.8-27B-NInfer qwen3_8_27b.ninfer --local-dir models
 ```
 
+The second family, Inkling-2-Mini, is at [Flakily6416/Inkling-2-Mini-NInfer](https://huggingface.co/Flakily6416/Inkling-2-Mini-NInfer): `hf download Flakily6416/Inkling-2-Mini-NInfer inkling_2_mini.ninfer --local-dir models` fetches the 16.29 GB artifact (text, vision tower and DSpark drafter); the refusal-edit file is a separate optional download; its [model card](model-cards/Inkling-2-Mini-NInfer/README.md) lists the files, and the [CLI guide](docs/cli.md#inkling-2-mini) the options.
+
 ## Requirements
 
 | | |
@@ -129,13 +131,14 @@ The benchmark corpus is random token ids, so its MTP acceptance (0.377) is far b
 | Qwen3.6-35B-A3B | no kernels in this tree (its Ops were removed); its 21.2 GiB artifact also cannot fit a 22 GB card |
 | Qwen4Exp (Flash Next), PLE, NF4, MoE experts | model-side code, planning and formats are kept for the Qwen4 series; the Ops without Turing kernels throw "unsupported", so none of it runs on a 2080 Ti today |
 | FP8 weights and KV | the formats are readable, but there are no Turing kernels; NVFP4 and K8V4 were removed |
+| Inkling-2-Mini (`Inkling2LoopForCausalLM`) | text and image chat through the CLI and all three server protocols, one request at a time; 71.8 tok/s plain and 97.3 with DSpark on the 2080 Ti ([roadmap](port/roadmap.md)). `--spec dspark` with `--draft-tokens 1..7` (default 2, on by default when the artifact has the drafter), `--prefill-chunk` up to 2048 (default 2048), `--reasoning-effort none\|minimal\|low\|medium\|high\|xhigh\|max` or a number in [0, 0.99] (default `medium`), `--thinking-budget N`, `--vision` with `--image PATH\|URL\|DATA_URI` (the tower loads on the first image; `ninfer-serve --vision-idle-seconds N`, default 600, `0` keeps it), `--residual-edit FILE` ([CLI](docs/cli.md#inkling-2-mini)) |
 
 Checked on one 2080 Ti 22 GB with Qwen3.8-27B `groupwise-int` (2026-10-30, the `v0.3.0` tree): on native Windows the full CTest suite (all pass), protocol-B perplexity (4.796799, identical to `v0.1.0` in every digit and domain), `ninfer-logit-compare` and greedy CLI transcripts including the vision examples (bit-identical to `v0.1.0`), the startup memory plan and `ninfer-serve` startup lines, per-kernel SASS hashes of the compiled device objects (2,529 kernels, identical to the post-cut-down reference), the release zip's `ninfer.exe` started from an empty directory with a stripped `PATH`, and a speed smoke against `v0.1.0` that was inconclusive (session noise of about 14%; device code is identical). On Linux the Docker dev build compiled the whole tree and its CTest ran 141 tests (119 pass, 22 skip: FP8 cases and real-model tests that need an artifact path, 0 fail), 50 repeats of `ninfer_linear_swiglu_q4_test` pass, and the real 27B loading test passed. Earlier checks on the same kernels covered CLI text, image and image+video prompts, a 64k-token needle retrieval, and `ninfer-serve` with OpenAI chat, SSE streaming, Responses, Anthropic messages, tool calls and two concurrent requests. See [Tests](tests/README.md).
 
 ## Known limitations
 
 - Turing only. FP8 weights and KV have no kernels.
-- Qwen3.8-27B is the only tested model.
+- Qwen3.8-27B is the only tested Qwen model; Inkling-2-Mini is the only other family.
 - The 64k default context leaves little VRAM headroom; other programs using the GPU can force a smaller context at startup.
 - Page-locked host memory must be free RAM; on a machine short of RAM the server starts with a smaller host context, and an explicit `--host-context-mib` that cannot be pinned fails at startup.
 - Reading the model through `\\wsl$` is slow; keep it on an NTFS drive (Windows) or a Linux filesystem (WSL2).
@@ -224,4 +227,4 @@ Derived from [Neroued/ninfer](https://github.com/Neroued/ninfer); see [NOTICE](N
 
 NInfer is licensed under the [Apache License 2.0](LICENSE); [NOTICE](NOTICE) records its origin.
 
-The artifact this project downloads, [neroued/Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer), is derived from [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), which is distributed under Apache-2.0. Vendored dependencies retain their own license files under `third_party/`. The release zip includes `cudart64_12.dll` from the NVIDIA CUDA Toolkit, redistributed under NVIDIA's CUDA Toolkit license.
+The artifact this project downloads, [neroued/Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer), is derived from [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), which is distributed under Apache-2.0. The Inkling-2-Mini artifact, [Flakily6416/Inkling-2-Mini-NInfer](https://huggingface.co/Flakily6416/Inkling-2-Mini-NInfer), is derived from [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache-2.0, as in the artifact model card). Vendored dependencies retain their own license files under `third_party/`. The release zip includes `cudart64_12.dll` from the NVIDIA CUDA Toolkit, redistributed under NVIDIA's CUDA Toolkit license.

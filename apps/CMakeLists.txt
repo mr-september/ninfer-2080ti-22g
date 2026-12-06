@@ -62,3 +62,10 @@ add_executable(ninfer-inkling2-direction logit_compare/inkling2_direction.cpp)
 ninfer_internal_includes(ninfer-inkling2-direction)
 target_link_libraries(ninfer-inkling2-direction PRIVATE ninfer_engine ninfer::json CUDA::cudart)
 ninfer_windows_utf8(ninfer-inkling2-direction)
+
+# The vision tower's load, idle release and failure behavior through the public Engine.
+add_executable(ninfer-inkling2-vision-residency logit_compare/inkling2_vision_residency.cpp)
+ninfer_internal_includes(ninfer-inkling2-vision-residency)
+target_link_libraries(ninfer-inkling2-vision-residency PRIVATE
+  ninfer_engine ninfer_product_prompt_input ninfer::json CUDA::cudart)
+ninfer_windows_utf8(ninfer-inkling2-vision-residency)

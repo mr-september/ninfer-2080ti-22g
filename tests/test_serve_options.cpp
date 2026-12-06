@@ -98,6 +98,28 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "serve accepted an invalid --vision-max-item-tokens");
     }
+    failures += check(!defaults.vision_idle_timeout_ms,
+                      "the vision idle timeout is not left to the Engine by default");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-idle-seconds",
+                             "90"})
+                              .vision_idle_timeout_ms == 90'000u,
+                      "serve lost --vision-idle-seconds");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-idle-seconds",
+                             "0"})
+                              .vision_idle_timeout_ms == 0u,
+                      "serve lost --vision-idle-seconds 0 (always resident)");
+    for (const std::vector<std::string>& bad :
+         {std::vector<std::string>{"ninfer-serve", "model.ninfer", "--vision-idle-seconds", "30"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--vision", "--vision-idle-seconds",
+                                   "x"},
+          std::vector<std::string>{"ninfer-serve", "model.ninfer", "--vision", "--vision-idle-seconds",
+                                   "4294968"}}) {
+        bool rejected = false;
+        try {
+            (void)parse(bad);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "serve accepted an invalid --vision-idle-seconds");
+    }
     failures += check(defaults.chat_template_path.empty() && !defaults.artifact_chat_template,
                       "the embedded Sharp template is not the server default");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--artifact-chat-template"})

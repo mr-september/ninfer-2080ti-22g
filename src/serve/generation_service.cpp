@@ -361,6 +361,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.residual_edit            = options_.residual_edit;
     engine_options.enable_vision            = options_.enable_vision;
     engine_options.vision_max_item_tokens   = options_.vision_max_item_tokens;
+    engine_options.vision_idle_timeout_ms   = options_.vision_idle_timeout_ms;
     engine_options.use_cuda_graph           = options_.use_cuda_graph;
     engine_options.speculative = product::resolve_speculative(
         options_.artifact_path, options_.speculative, options_.speculative_explicit);

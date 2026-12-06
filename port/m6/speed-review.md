@@ -28,7 +28,7 @@ Weight traffic alone sets a floor of 5.75 ms (3.35 GB at 582.5 GB/s; 174 tokens/
 
 ## Why only parity
 
-1. The hot kernels are the donor's. `ggml_bridge_vec.cuh` is the ggml vector kernel (one warp, two rows, one 32-value slice per lane and pass); the roadmap's M4 census matched the donor group by group (13.9 to 14.0 against 14.14 ms of kernel time). A Turing-aware rewrite of these classes has not happened; DP4A is already the Turing integer path.
+1. The hot kernels are the donor's. `ggml_bridge_vec.cuh` is the ggml vector kernel (one warp, two rows, one 32-value slice per lane and pass); the M4 census (`port/m4/plan.md`) matched the donor group by group (13.9 to 14.0 against 14.14 ms of kernel time). A Turing-aware rewrite of these classes has not happened; DP4A is already the Turing integer path.
 2. Their efficiency is bounded by shape: K = 2304 gives 72 slices over 3 passes of 32 lanes (the third 25 percent occupied), K = 1152 of the down projections 36 slices over 2 passes (the second 12.5 percent occupied), and every kernel begins with a chain of dependent loads (active count, expert id, bounds, sorted pair, table, weights) before the first weight byte is requested. At 20 to 55 us a kernel that fixed latency is a visible fraction.
 3. 1320 serial kernels. Even at 2 us each they cost 2.6 ms; the measured small kernels average 4 us.
 
@@ -65,4 +65,156 @@ Per added row the call now costs 2.6 to 3.7 ms against 2.95 ms for streaming 8 m
 
 Gates (release build, artifact `inkling_2_mini_official.ninfer`): decode fingerprint dd7a5c9cd3b6b55b at `max_rows` 8 and 512 unchanged; full-corpus decode ppl JSON byte-identical to `.agent-tmp/ablate/ppl_final.json`; `--verify-check` over five configurations (rows 512 and 8, prefix 300, no drafter, `--poison`): 10,719 rows and 2,246 draft comparisons, 0 mismatches; plain decoding token ids of the four chat prompts equal those before the change and equal the speculative ids; dev build and CTest 137 of 137 (skipped tests need artifacts or removed formats). No Qwen file changed.
 
-Speculative decoding through the `ninfer` CLI (width 2, greedy, 256 tokens, one run each; tokens/s plain / speculative): reasoning 71.5 / 99.3, code 71.5 / 110.0, factual 71.9 / 88.5, itinerary 71.8 / 90.1; mean 71.7 / 97.0 against 70.8 / 92.8 before (+4.5 percent), the donor's 85.0 not re-measured here.
+Speculative decoding through the `ninfer` CLI (width 2, greedy, 256 tokens, one run each; tokens/s plain / speculative): reasoning 71.5 / 99.3, code 71.5 / 110.0, factual 71.9 / 88.5, itinerary 71.8 / 90.1; mean 71.7 / 97.0 against 70.8 / 92.8 before (+4.5 percent); the donor measured side by side is in [Head to head](#head-to-head).
+
+## Head to head
+
+Session 2026-12-06, one machine, one protocol, interleaved (repetition outermost, then prompt, then configuration), one GPU job at a time on the compute card (`CUDA_VISIBLE_DEVICES=<bus id>`; the other card carries the desktop and was not used). Driver 621.47, 250 W limit, card at 35 to 37 C before the first run, 42.5 C maximum during, SM clock while busy 1,877 to 1,890 MHz in every configuration (no throttling in the 200 ms `nvidia-smi` samples), nothing else on the card (180 MiB resident before each run: Explorer and PowerToys).
+
+Engines. Ours: release build `build\windows`, `inkling_2_mini_official.ninfer` (16.29 GB with vision and DSpark). Donor: ninfer-all release 2026-11-22.5 (source 719119a, CUDA 12.9, sm_70 to 89 fat binary, built-in device profile for the 2080 Ti at 250 W), `ninfer` CLI. The donor's 18.67 GB artifact is text-only and carries no drafter, so a new artifact was converted with the donor converter from the same bartowski Q4_K_M GGUF, `mmproj-Inkling-2-Mini-Q8_0.gguf` and `dspark-Inkling-2-Mini-Q8_0.gguf` (`--components text,vision,dspark`, 19.42 GB, 1,125 objects, on F:); its text objects are those of the 18.67 GB artifact. Vision stays unloaded in both (no image request).
+
+Protocol. Context 4096, greedy, 256 new tokens, `--reasoning-effort medium` passed explicitly to both (ours defaults to it; the donor's default is thinking off), KV mxfp8 chosen by both for this model, the four prompts of the table above (sheep puzzle, fast-doubling Fibonacci, sky blue, Kyoto itinerary; prompt tokens 55, 42, 33, 40 in both engines), a fresh process per run (so each run includes the first request after startup), three runs per prompt and configuration. Neither CLI takes token ids, so the prompts are text and equality was checked by prompt token counts; all 256 tokens were generated on every run. Donor configurations: plain (`--spec none`); DSpark at the engine's default (draft window 3, adaptive, confidence floor 0.5); DSpark at 2 drafts (`--spec dspark --draft-tokens 2 --draft-min-p 0.5`). Ours: `--spec none`; DSpark at 2 drafts (default); at 3.
+
+Definitions. Both CLIs print decode speed as (generated - 1) / decode seconds. Ours sums per-step timers (a step or round from launch to synchronize), the donor's decode seconds is the wall time from the end of prefill to the last token, which includes host work between steps. To make them comparable, wall decode speed was also computed for both from the Engine totals, (generated - 1) / (total - prepare - vision - prefill); it differs from the native figure by 0.1 to 0.4 percent per configuration (below), so the native figures are used. Prefill speed is prompt tokens over prefill seconds.
+
+Decode, tokens/s, mean (min to max) over 12 runs, and per-prompt means (each prompt's three runs lie within 1.2 percent of its mean):
+
+| configuration | all runs | wall-based mean | reasoning | code | factual | itinerary | tokens per round |
+|---|---|---|---|---|---|---|---|
+| donor plain | 69.5 (69.4 to 69.6) | 69.6 | 69.5 | 69.5 | 69.6 | 69.5 | |
+| ours plain | 71.8 (71.6 to 71.9) | 71.9 | 71.8 | 71.7 | 71.9 | 71.7 | |
+| donor DSpark, default (3 adaptive) | 95.6 (80.2 to 116.3) | 95.7 | 104.7 | 116.2 | 80.3 | 81.3 | 2.42 |
+| donor DSpark, 2 drafts | 92.0 (78.1 to 106.6) | 92.4 | 104.0 | 106.5 | 79.2 | 78.1 | 2.13 |
+| ours DSpark, 2 drafts (default) | 97.3 (88.8 to 110.7) | 97.1 | 99.2 | 110.4 | 88.8 | 90.7 | 2.15 |
+| ours DSpark, 3 drafts | 96.5 (80.8 to 116.1) | 96.6 | 103.1 | 115.9 | 80.9 | 86.3 | 2.42 |
+
+Ours against the donor: plain +3.3 percent; DSpark 2 drafts against the donor's default +1.8 percent, against its 2-draft setting +5.8 percent; 3 drafts against the default +0.9 percent. The earlier figure for the donor (85.0 with DSpark) is 11 percent below what its CLI does here. Acceptance per round is equal at three drafts (2.42 both); at 3 drafts the two engines are within 0.3 percent on code and 1.5 percent on reasoning, and the factual and itinerary prompts, where drafts are accepted least (about 2 tokens per round), are where ours is ahead. Two further prompts were run on both engines at the default widths (two runs each; not part of the mean): Spanish explanation (`u_es`), donor 67.5 (1.49 tokens per round), ours width 2 70.4 to 70.5 (1.55), neither speeds up over plain; Chinese explanation (`u_zh`), donor 87.4 to 87.5 (2.15), ours 104.9 to 105.2 (2.31).
+
+Prefill, a 2,099-token prompt (a wikitext excerpt sent as a chat message), three runs: donor 1.28k tokens/s in all three (prefill 1.6 s, prompt chunks of 2,048 tokens), ours 959, 963 and 968 tokens/s (2.2 s, chunk 512, then the engine's maximum: `--prefill-chunk` above 512 was refused; the cap was lifted the same day, see [Prefill chunk](#prefill-chunk)). For the short prompts of the table (33 to 55 tokens) prefill is latency-bound: donor 261 to 377 tokens/s (0.13 to 0.14 s), ours 134 to 239 (about 0.2 to 0.25 s), the first request of each process in both.
+
+Load (time to engine ready, `ninfer` CLI start to first request, three runs each). The artifacts on E: read at a flat 512 MiB/s for both engines in every run (the weights stage, not the OS cache, is the limit): donor 18.67 GB text-only artifact 35.7 s (weights 34.5 s), ours 30.5 s (weights 28.3 s). From F: with the file in the OS cache (a copy of ours was made for this): donor 8.3 s (weights 7.1 s at 2.5 GiB/s), ours 7.9 s (weights 5.8 s); ours spends about 2.1 s after the weights and the donor 1.2 s (graph capture). The first load of the donor artifact from F: after it had left the cache took about 14 minutes (F: reads 12 to 100 MiB/s cold); that run is excluded.
+
+Memory. Peak `nvidia-smi` memory.used on the compute card over the run (MiB, includes the 180 MiB desktop share): donor plain 19,971, donor DSpark 20,583 (19.5 and 20.1 GiB); ours plain 15,631, ours DSpark 16,193 (15.3 and 15.8 GiB), context 4096. The startup plans: donor 18.9 GiB (workspace 1.25 GiB at the 2,048-token chunk), ours 15.0 GiB. Artifact size on disk: donor 18,672,477,184 B text-only and 19,415,410,688 B with vision and DSpark; ours 16,285,106,176 B with vision and DSpark (15.25 GB text-only).
+
+Quality reference. The donor's corpus perplexity was rerun in this session (`ninfer-perplexity`, the pinned 59,988-token wikitext text, context 4096, stride 2048, kv mxfp8): 6.311175 (nll 1.842322), equal to the recorded 6.3112. Ours 6.316778.
+
+### Greedy battery
+
+Twelve prompts, greedy, 256 new tokens, context 4096, effort medium (high for the last), the donor plain against ours plain and ours DSpark at 2 drafts, one run each. Ours plain and ours DSpark are identical token for token on all twelve (same length, no divergence). The donor's DSpark output also equalled its plain output on the one prompt checked (code, 256 tokens, both widths). Ids are not equal to the donor's anywhere: each prompt diverges within 256 tokens, which the different weights make expected (ours are the official NVFP4 experts with Q8_0 attention and a Q6_G64 embedding, the donor's a Q4_K_M requantization of the official base). Positions are of generated token indices (0 is the first token after the prompt, so the thinking opener is positions 0 to 3).
+
+| prompt | first divergence | donor continues with | ours continues with | outcome |
+|---|---|---|---|---|
+| reasoning puzzle (sheep) | 33 | ` Interpretation: "All but ` | ` Means 9 remain (` | wording of the thinking |
+| code (fast doubling) | 96 | ` pair (F(n)` | ` F(n). Could` | wording of the thinking |
+| factual (sky) | 46 | ` blue wavelengths more strongly (` | ` wavelengths (blue) more` | word order of the thinking |
+| itinerary | 4 | ` wants a three-day trip` | ` asks for a three-day` | synonym, first words of the thinking |
+| math (n squared plus 1 mod 5) | 141 | ` residues 2 and 3` | ` each block of 5,` | two ways to count in the thinking |
+| factual (continental drift) | 39 | ` accurate. Continental drift proposed` | ` careful: continental drift proposed` | synonym |
+| multi-turn (name, then Rust move error) | 25 | `: name Priya. Provide` | ` in English. Need be careful` | thinking differs; both answers state the name and give the same move-error example; donor stops at 245 tokens, ours at the 256 limit |
+| long context (2,099-token summary) | 20 | ` themes:\n\n1. Overview` | ` points:\n\n1. Overview` | wording of the thinking |
+| tool call (JSON) | 126 | ` "get_weather",` | `"get_weather",` | spacing only; both emit the same call (156 tokens) |
+| Chinese | 24 | ` clear explanation. Mention objective` | ` explanation: definition, intuition,` | wording of the thinking |
+| Spanish | 74 | ` pure water but leaves salts` | ` freshwater but leaves salts` | synonym |
+| thinking high (pets puzzle) | 10 | ` carefully. Let's re` | ` through. Let's solve` | wording of the thinking |
+
+Positions: median 36 (4 to 141). The first four generated tokens agree on all twelve. The outcomes were judged from the decoded text; no logit margin was taken (the donor exposes no logprobs, and our probe tools take token ids while the CLIs do not print the rendered prompt), so "wording" means a swap between phrasings that are both fluent, not a measured near-tie.
+
+### What could bias the comparison
+
+- The donor artifact is a fresh conversion with vision and drafter, run without `--vision`; text weights are those of the 18.67 GB artifact, but the file is not the one measured before.
+- The donor's default (3 adaptive drafts) and ours (2 fixed) are each engine's own default; the width-matched rows are the 2-draft donor and 3-draft ours. Four prompts, one drafter; speed-ups follow acceptance, which is prompt-dependent (1.49 to 3.00 tokens per round).
+- Different definitions of decode time (above); the wall-based figures agree to 0.4 percent.
+- CUDA synchronization mode: the donor logs `auto`, ours `spin` (each product default; not changed). Neither CLI exposes the other's setting here.
+- Non-ASCII prompts must go through `--messages` files. As command-line arguments the two CLIs decode them differently (Chinese: 20 against 38 prompt tokens; the donor rejected the Spanish argument as invalid UTF-8), so the first battery pass for those three prompts, and the long prompt (7 extra tokens), was discarded and rerun from UTF-8 message files with equal prompt tokens.
+- Each run starts a fresh process, so every figure includes first-request effects (graph capture and first-use kernels); short-prompt prefill is dominated by them. Decode figures are steady (runs within 1.2 percent of their mean).
+- Storage differs by engine only through the file location; load figures with both on E: and both from the OS cache on F: are given above. Page-cache state was not controlled for the E: runs.
+- Prefill chunk sizes differ (2,048 against 512 at the time of the measurement; ours is 2,048 since the cap was lifted, see [Prefill chunk](#prefill-chunk)).
+- Scratch: `.agent-tmp/h2h` (raw logs, `nvidia-smi` samples, parsers); the donor artifact and the copy of ours are in `F:\h2h`.
+
+## Prefill chunk
+
+Question (2026-12-06): why does prefill of a 2,099-token prompt run at 0.97k tokens/s against the donor's 1.28k, and is the chunk of 512 a real constraint? Artifact `inkling_2_mini_official.ninfer`, context 4096, mxfp8, DSpark loaded, RTX 2080 Ti at 250 W.
+
+### Attribution
+
+Nsight Systems 2025.1.3 (`--trace=cuda`), `ninfer-inkling2-ppl --bench 2048` (one untimed call and three timed, each of 2,048 tokens on a fresh session; kernel times are the mean of the four), kernels classed by name. The kernel sum equals the wall time of a call (1.87 s against 1.89 s timed at chunk 512), so the GPU is busy throughout and host gaps are not a factor.
+
+| class | chunk 512, ms | share | chunk 2048, ms | share |
+|---|---|---|---|---|
+| MoE experts (`moe_mul_mat_q`: NVFP4 in 44 visits, Q4_K gate-up and Q4_0 down in the 4 visits of layers 20 to 23) | 986 | 52.7 % | 634 | 44.2 % |
+| attention (chunk kernel, 40 sliding and 8 full visits) | 457 | 24.4 % | 435 | 30.3 % |
+| elementwise and mixes (residual, controller, situ, mix, routing) | 198 | 10.5 % | 190 | 13.2 % |
+| dense Q8_0 projections (`mul_mat_q` and the activation quantization) | 175 | 9.4 % | 131 | 9.1 % |
+| FP32 gemms (controller, router, sink; cuBLAS) | 57 | 3.0 % | 46 | 3.2 % |
+| total | 1,873 | | 1,435 | |
+
+Only the MoE and dense classes fall with the chunk; attention and the elementwise kernels are per token and do not. The 512 to 2048 gain (438 ms) is 352 ms of MoE, 44 ms of dense projections and 11 ms of FP32 gemms.
+
+Roofline (derived from shapes, not counted; ncu replay of these kernels is impractically slow, see above). The routed experts cost 3.06 G multiply-accumulates per token over the 48 visits (8 of 128 experts, 3 x 1152 x 2304 each), 12.9 TOP for 2,099 tokens; the 2080 Ti's INT8 tensor-core peak at the 1.88 GHz it holds is 261 TOPS, a floor of 49 ms. The expert weights are 573 MB per visit (128 x 4.47 MB) and every expert is active in every chunk of 512 or more rows (4,096 pairs over 128 experts), so a chunk reads 27.5 GB: 47 ms at the measured 582.5 GB/s, 189 ms for the four chunks of 512, 47 ms for one of 2,048. The MoE kernels take 986 ms (chunk 512) and 634 ms (chunk 2048): 5 and 8 percent of the INT8 peak and 5.2 and 13.5 times their bandwidth floor, so neither DRAM nor the MMA is the limit. The remaining cost is plausibly the decode of the 4-bit blocks into int8 operands, paid once per output tile; the 2048 build instantiates the 128-column tile (`moe_mul_mat_q<..., 128, ...>`) where 512 uses 32 columns (about 32 pairs per expert), so the decode is amortized over four times the columns. That mechanism is inferred from the template parameter and the scaling, not from counters. Attention does 0.98 TFLOP (2,048 rows x 24 heads x average keys x 128 x 4: 773 GFLOP in the sliding visits at an average of 768 keys in the 1,024 window, 206 GFLOP in the full ones) in 435 to 457 ms, 2.1 to 2.3 TFLOP/s, 13 to 14 percent of the FP32 peak (16.4 TFLOP/s) and independent of the chunk. The vendored `attention_kernel` has no tensor-core call (the `mma_f16` calls of `kernels.cu` are in `far_attention_kernel`, the far field past the 1,024 window). It is the largest class that lifting the chunk cannot reduce and the next prefill lever; a tensor-core chunk kernel is new numerics, outside the behavior-preserving gates.
+
+### The cap
+
+`kPrefillChunk` was a constant, checked in `make_sequence_planner`, and the planner's executor-scratch estimate was a fixed 512 MiB (459.6 MiB measured at chunk 512 when it was set; 628 MiB incl. sampler operands with DSpark loaded, now). The executor itself takes any `max_rows`: its workspace is planned from it (`plan_chunk_space`), no kernel has a row limit below 2,048 (routing pairs are 16,384 at 2,048), and the sliding rings are window + `max_rows` slots. Decode and verification do not depend on it: decode logits fingerprint `dd7a5c9cd3b6b55b` (1,536 steps) at `max_rows` 8, 512, 1024 and 2048; `--verify-bench` per-call times at 512 and 2048 rows agree within 0.04 ms (verify 1 row 14.14 to 14.18 ms, 8 rows 35.83 to 35.87 ms, decode step 14.17 ms).
+
+The cap is now 2,048 and the default, and the estimate is `320 MiB + 640 KiB per row` (measured workspace at chunks of 128, 256, 512, 1024 and 2048: 392, 470, 628, 942 and 1,566 MiB including the sampler operands, linear at 0.61 MiB per row; the Session adds 160 KiB per row for the sliding rings). Cost against 512 at context 4096: peak `nvidia-smi` 15,633 MiB (512), 16,003 (1024) and 16,743 (2048); the printed plan 15.5, 15.9 and 16.7 GiB.
+
+### Result
+
+`ninfer` CLI, the 2,099-token prompt (wikitext excerpt as one chat message, `--max-new 256 --greedy --reasoning-effort medium`, fresh process per run, interleaved over three repetitions, first request of each process); tokens/s as the CLI prints them, prefill seconds in brackets:
+
+| chunk | run 1 | run 2 | run 3 | planned total |
+|---|---|---|---|---|
+| 512 (before) | 977.6 (2.1 s) | 967.3 (2.2 s) | 974.0 (2.2 s) | 15.5 GiB |
+| 1024 | 1,150 (1.8 s) | 1,140 (1.8 s) | 1,150 (1.8 s) | 15.9 GiB |
+| 2048 (now) | 1,260 (1.7 s) | 1,250 (1.7 s) | 1,240 (1.7 s) | 16.7 GiB |
+
++29 percent against 512; the donor's 1.28k is 2 percent above the 2048 mean (1.25k) on the same prompt length (the donor figures are those of the head to head above, not remeasured). Warm calls through the executor (`--bench`, three timed runs each): 1,081, 1,292 and 1,417 tokens/s at 512, 1024 and 2048. The CLI figures include the first-request cost of the process (about 0.2 s of the 1.7).
+
+Numerics. A different chunk is a different tiling of the matrix routes, so prefill logits change in the last bits; the decode path does not. Prefill perplexity (corpus60k, context 4096, stride 2048, mxfp8): 6.317240 at 512 (byte-identical to `ppl_prefill_final.json`), 6.318229 at 1024, 6.314677 at 2048 (mean nll 1.843282, 1.843439, 1.842877). Paired per-window nll against the decode path (29 windows, prefill minus decode): +0.00028 (SD 0.00255, SE 0.00047) at 512, +0.00040 (0.00229, 0.00042) at 1024, -0.00016 (0.00246, 0.00046) at 2048; no chunk differs from decode by more than its standard error, so the 2048 default computes the same function to within the noise the 512 path already had.
+
+The CLI decode speed on this prompt fell with the larger chunk (94.3 tokens/s at 512, 90.0 at 1024, 90.6 at 2048). Per-call times are unchanged (above); the difference is DSpark acceptance on this one prompt, whose greedy continuation depends on the prefill bits: 116 rounds at 512 (2.20 tokens per round), 121 at 1024 and 2048 (2.10 and 2.11). It is a property of the prompt and the speculation, not of the chunk.
+
+### Why 2048
+
+Not a kernel limit, and not the largest value that fits. The measurements below used a scratch build with the cap at 4096 (reverted; `--prefill-chunk` is refused above 2048), `inkling_2_mini_official.ninfer`, DSpark loaded, RTX 2080 Ti at 250 W, prompts cut from the pinned wikitext text.
+
+Thresholds in the code. `select_moe_launch` takes the narrowest column tile J in {16, 32, 64, 128} that holds the average pairs per active expert, `ceil(8 x rows / 128) = ceil(rows / 16)`, and 128 when none does. The tile is 16 up to 256 rows, 32 up to 512, 64 up to 1,024 and 128 from 1,025; above 2,048 rows the average exceeds the widest tile and an expert simply gets more tiles, so nothing switches between 2,048 and 4,096 (`device_route_schedule` finds no installed profile, so the synchronous kernel is always used). The dense projections (`select_matrix_launch`, fewest column tiles) are on J = 128 from about 65 rows. Attention, the FP32 gemms, the vision staging and the routing have no row threshold; the executor scratch is linear in the rows. The one other chunk-dependent branch is the far field of the full-attention visits: it runs on tensor cores only when the chunk starts past the 1,024-distance extent (`c.first > relative_extent`), so chunk 0 of any size is scalar attention throughout and larger chunks put more rows on the scalar path. Attention is therefore not strictly chunk-invariant for prompts past 1,024 tokens; its size was not measured (no profile at 4,096).
+
+Per-call throughput (`ninfer-inkling2-ppl --bench`, rows = chunk, from position 0, a fresh session per call, three timed calls after one untimed; tokens/s):
+
+| rows per call | 51 | 512 | 1,024 | 1,050 | 1,536 | 2,048 | 3,072 | 4,096 |
+|---|---|---|---|---|---|---|---|---|
+| tokens/s | 283 to 373 | 1,252 to 1,260 | 1,432 to 1,435 | 1,176 to 1,277 | 1,186 to 1,314 | 1,303 to 1,433 | 1,461 to 1,463 | 1,453 to 1,455 |
+
+The curve is a sawtooth in the tile: it peaks where the tile is full (1,024 rows on J = 64, 2,048 on J = 128), drops 11 percent from 1,024 to 1,050 rows, where J = 128 is half full (a 1,050-row call takes 0.82 s against 0.715 s for 1,024), and is flat from 2,048 to 4,096 (2 percent). That is the amortization limit of the expert decode and weight reads: once an expert's tile is full, more rows add no reuse. A call of 51 rows costs 0.14 s, a floor set by reading every expert (47 ms of bandwidth for the MoE alone) and the fixed per-visit work.
+
+Steady state, a 6,144-token prompt (`ninfer` CLI, fresh process per run, three runs interleaved, `--max-new 1`, first request of each process; tokens/s, median of three with the range; the third repetition ran slower in about half of the configurations, cause not established):
+
+| chunk | calls | tokens/s | planned total, context 8,192 | peak `nvidia-smi`, context 65,536 |
+|---|---|---|---|---|
+| 1,024 | 6 | 1.17k (1.16 to 1.17k) | 16.0 GiB | |
+| 1,536 | 4 | 1.19k (1.00 to 1.20k) | 16.4 GiB | |
+| 2,048 | 3 | 1.27k (1.26 to 1.27k) | 16.8 GiB | 18,983 MiB (planned 17.9 GiB) |
+| 3,072 | 2 | 1.32k (1.31 to 1.33k) | 17.5 GiB | |
+| 4,096 | 4,096 + 2,048 | 1.33k (1.27 to 1.33k) | 18.3 GiB | 20,595 MiB (planned 19.5 GiB) |
+
+Past 2,048 the whole-prompt gain is 4 percent at 3,072 and 5 percent at 4,096, against 0.7 and 1.5 GiB. Warm calls over the same prompt (`--bench 6144`) agree and drift with temperature (2,048: 1,326 three times; 3,072: 1,298 to 1,359; 4,096: 1,307 to 1,389, falling across the three calls).
+
+Tail chunks, the 2,099-token prompt (tokens/s, three runs; warm calls in brackets):
+
+| split | calls | tokens/s | seconds |
+|---|---|---|---|
+| chunk 1,024 | 1,024 + 1,024 + 51 | 1.14 to 1.15k | 1.8 |
+| chunk 2,048, greedy (the default) | 2,048 + 51 | 1.18 to 1.25k (1,239 to 1,293) | 1.7 to 1.8 |
+| balanced | 1,050 + 1,049 | 1.09 to 1.12k (1,103 to 1,174) | 1.9 |
+| one call (chunk 2,176 or 4,096) | 2,099 | 1.28 to 1.34k (1,425 to 1,441) | 1.6 |
+
+Balanced splitting loses: the two half-full 1,050-row calls cost 1.65 s against 1.43 s for the full 2,048-row call plus 0.14 s for the tail. The same holds on the 6,144-token prompt at cap 4,096 (3,072 + 3,072 against 4,096 + 2,048: 1.33, 1.33, 1.35k against 1.33, 1.33, 1.27k, no difference beyond the noise). Greedy full chunks are the right plan while the tile structure rewards full tiles. What helps the 2,099-token prompt is a call wide enough to hold it (+7 percent), which a larger cap provides only for prompts between 2,049 and the cap.
+
+Memory. The cap costs `320 MiB + 0.78 MiB per row` of the plan (above). At context 65,536, the CLI default, with DSpark: planned 17.9 GiB at 2,048 and 19.5 GiB at 4,096 against the 20.8 GiB device budget; peak `nvidia-smi` 18,983 and 20,595 MiB. The vision tower is loaded on demand and not planned (610 MiB of weights and 631 MiB of scratch for the largest image): resident, it brings 4,096 to 21,836 MiB of the card's 22 GB (20,595 + 1,241 MiB) and the plan to 20.7 GiB of the 20.8 GiB budget, while 2,048 stays at 19.1 GiB. At context 8,192 to 16,384 4,096 fits with vision (18.3 to 18.5 GiB planned, peak 19.4 to 19.6 GiB).
+
+Decision. 2,048 is the smallest cap that fills the 128-column tile (2,048 rows x 8 / 128 experts = 128 pairs per expert), the knee of the per-call curve, and it leaves the default context 65,536 with the tower resident inside the budget. 4,096 is within 5 percent of it in throughput and costs 1.5 GiB. Not changed: a balanced plan, a larger default. Open, not tried: the tile rule picks J = 128 for 65 to 128 average pairs, where a J = 64 tile would be fuller (the 1,050 and 1,536-row dips); it only matters for tail chunks of 1,025 to 1,535 rows and changes a launch parameter of a kernel under the identical-SASS gates.
+
+### Gates
+
+Release and dev builds, CTest (139 run, 0 failed; the tests that need an artifact are skipped as before), no CUDA source touched (device objects not rebuilt, SASS unchanged by construction). Decode logits fingerprint `dd7a5c9cd3b6b55b` at `max_rows` 8 and 2048; `--verify-check` (1,400 positions, 2,247 rows, 614 draft comparisons) at rows 8 and 2048: 0 logits, greedy and draft mismatches (512 prints the same tables); greedy text of the 2,099-token prompt, 256 tokens, with and without DSpark byte-identical; decode perplexity 6.316778 with the per-window JSON byte-identical to `ppl_final.json`; prefill perplexity at the default chunk 6.314677 (the 512 value, 6.317240, is reproduced with `--chunk 512`). The startup plan changes by design: default chunk 512 to 2048 and the estimate formula (above). Qwen code is untouched, so the Qwen gates were not rerun.

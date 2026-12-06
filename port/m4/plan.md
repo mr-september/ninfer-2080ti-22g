@@ -1,6 +1,6 @@
 # M4 — Gating and Serving
 
-The goal, targets and gates are owned by [the roadmap](../../plans/inkling2-port-roadmap.md) (beat the donor on speed, size and quality). This file keeps the M4 working record, the memory policy and the measurements; the M5 plan is `backend-port.md`.
+The goal and current results are in [the roadmap](../roadmap.md) (beat the donor on speed, size and quality). This file keeps the M4 working record, the memory policy and the measurements; the M5 plan is `backend-port.md`.
 
 ## Baselines (from M1, same card, same prompt style)
 | System | Decode t/s | VRAM |
@@ -12,7 +12,7 @@ The goal, targets and gates are owned by [the roadmap](../../plans/inkling2-port
 
 Oracle (ninfer-all donor server, port 8191) is the correctness reference and, for M5, the speed and quality baseline (it carries DSpark and quantized-KV machinery that arrives in M5 step 3).
 
-## Sequence (M4 original; items 1 and 3 are superseded by the roadmap's gates)
+## Sequence (M4 original; items 1 and 3 are superseded by the gates recorded in `backend-port.md`)
 1. **Token parity**: reported against `port/m0/parity/reference_baseline.json` on the 20-prompt set, not used alone as a gate (greedy prefixes are chaos-dominated beyond short lengths). The M3 closure it carried was void until the 11-29 fixes.
 2. **Serve integration**: engine-level load.cpp (Reader→Binder→materialize→resolve_weights, mirroring qwen3_5/load.cpp), registry entry, Startup memory plan, Program/graph path if the direct-launch decode misses the gate.
 3. **Speed gate**: 64-token greedy decode, warm, on the compute card (CUDA_VISIBLE_DEVICES=<bus id>). Measure t/s and nvidia-smi peak. Compare vs 38.7 / target ~39.
@@ -22,7 +22,7 @@ Oracle (ninfer-all donor server, port 8191) is the correctness reference and, fo
 ## Memory policy (revised 2026-11-28 — supersedes the "≤ 14.4 GB" gate)
 
 The 14.4 GB absolute was arbitrary and is RETIRED (violated the quantitative-gate rule: no basis,
-invented into the roadmap). The actual criterion: each component's quantization (per-tile expert
+invented into the plan). The actual criterion: each component's quantization (per-tile expert
 tiers, attention q8-class, embeddings/head, conv/norm fp32 keeps, KV dtype) is chosen by known
 rules of thumb plus first-principles reasoning — smallest size with minimal behavior
 degradation/divergence for that component's sensitivity class — and each choice must be
@@ -32,7 +32,7 @@ justify components; the PPL/behavior gates already in this plan are the qualific
 
 ### Artifact pass (after the engine line is clean/integrated) — two options
 
-The roadmap sequences this as step 2 from the official pack (option 2 below); whether option 1 (bf16 Unbound, uncensored lineage) stays a candidate depends on the roadmap's open decision on which model is the product.
+The port took option 2 (the official pack); option 1 (bf16 Unbound, uncensored lineage) was not built, since the product is the official base and the refusal edit is a runtime companion file.
 
 Soft size basis: the Q4_K_M GGUF (16.56 GiB) and our requantized v3 artifact (15.74 GB); the donor's ninfer artifact (18.55 GB) includes vision and DSpark objects and is not a basis for ours.
 ~15 GB with no extra degradation is a commendable outcome. No vendor supplies NVFP4/MXFP8 for the
