@@ -84,6 +84,28 @@ Greedy generation, four prompts (reasoning puzzle, Python function, short factua
 ## Residual edit
 
 The artifact is the unmodified official base. `--residual-edit FILE` applies rank-1 edits at run time, at the residual stream or at the attention output projection (a direction per layer visit, 0.4 MB); without the flag the executor runs the same kernels as before. The edit file `inkling_2_mini_unbound_attn_edit.bin` is a separate, optional download. It carries the per-layer rank-1 directions published with Unbound v1 by nokeepai (strength 3.0, layers 4 to 23, listed at all 44 visits). With it, 0 of 104 held-out harmful requests start with a refusal phrase (keyword screen of greedy answers, thinking capped at 48 tokens; 104 of 104 without it) at ppl +0.66% on the first 14k tokens and +0.0058 nll per token on the full corpus (6.3168 to 6.3536), for 0.13 ms more per decode step. At the residual stream, with the one-sided cap at the harmless prompts' maximum activation along each visit's direction, over layers 4 to 23 at every pass: refusal-phrase answers fall from 104 to 35 of 104 held-out harmful requests (greedy, thinking capped at 48 tokens; a keyword screen), full-corpus ppl rises from 6.3168 to 6.4108 (+0.0148 nll per token, paired per-window +0.0144, SE 0.0012, all 29 windows), and a decode step costs 0.13 ms more (14.06 to 14.19). Lower caps remove more and cost more (14 refusals at +10% ppl on the first 14k tokens, 2 at +33%).
+## Two GPUs and 256k context
+
+`--vision-device N` and `--dspark-device N` put the vision tower and the DSpark drafter on a second GPU; `--device-link auto|host|peer` selects the transfer between the cards. With the drafter off the main card, the native 262,144-token context fits one 22 GB card (`--max-context 262144 --prefill-chunk 1024`). The host-staged link is tested on two RTX 2080 Ti; the NVLink (peer) path is implemented but not yet validated on hardware. Details: [Devices](https://github.com/mr-september/ninfer-2080ti-22g/blob/master/docs/cli.md#devices).
+
+## Linux and Docker
+
+Not yet verified on Linux: the Inkling-2 path (the NVFP4 reader, DSpark, vision, `--vision-device`) has been built and run on Windows only. The Qwen path has Linux and Docker records in [Turing port](../../docs/turing-port.md); the Inkling-2 bridge compiles in the same Linux build but has not been run there.
+
+Build with `cmake --preset release` (apps in `build/release/apps`) or the repository [Dockerfile](../../Dockerfile), whose image contains only `ninfer` and `ninfer-serve`. With the artifact on a Linux filesystem, `ninfer` and `ninfer-serve` take the same options as on Windows:
+
+```bash
+docker build -t ninfer .
+docker run --rm --gpus all -v /srv/models:/models:ro ninfer \
+  ninfer /models/inkling_2_mini.ninfer --prompt "What is 17 * 23? Answer briefly." --greedy --max-new 400
+docker run --rm --gpus all -v /srv/models:/models:ro -p 8080:8080 ninfer \
+  ninfer-serve /models/inkling_2_mini.ninfer --host 0.0.0.0
+```
+
+- Select GPUs with `--gpus all` and the engine's `--device`; do not also set `CUDA_VISIBLE_DEVICES`, which makes `--vision-device` and `--dspark-device` indices refer to the reduced set. For a second device add `-e CUDA_DEVICE_ORDER=PCI_BUS_ID` so indices follow the PCI order.
+- The loader opens artifacts with `O_DIRECT`. The artifact must live on a native Linux filesystem (ext4, xfs, or a bind mount of one); a WSL2 `/mnt/c` or other 9p/DrvFs path fails to open.
+- Pinned host staging counts against VRAM only under Windows WDDM; on Linux it comes out of system RAM alone.
+
 ## Engine and verification
 
 - Decode path: fused device-routed MoE (route kernel, up/down vector products with fixed-point expert sum), per-group q8_1 activation quantization with FP32 outputs, key/value 4-tap convolutions, key-split full-attention decode, CUDA graphs with 1,320 nodes per token.

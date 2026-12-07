@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,7 +13,7 @@ from tools.convert.quantization.ggml_blocks import nvfp4_blocks, q8_0_blocks
 from tools.convert.sources.inkling2_pack import Inkling2Pack, _expert_source, _scale_source, resolve_tiers
 from tools.convert.sources.logical import array_source
 
-PACK = Path(r"<path>")
+PACK = Path(os.environ.get("NINFER_INKLING2_PACK", "Inkling-2-Mini-pack-not-set"))
 
 
 class FakeStore:

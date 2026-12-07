@@ -15,7 +15,7 @@ Oracle (ninfer-all donor server, port 8191) is the correctness reference and, fo
 ## Sequence (M4 original; items 1 and 3 are superseded by the gates recorded in `backend-port.md`)
 1. **Token parity**: reported against `port/m0/parity/reference_baseline.json` on the 20-prompt set, not used alone as a gate (greedy prefixes are chaos-dominated beyond short lengths). The M3 closure it carried was void until the 11-29 fixes.
 2. **Serve integration**: engine-level load.cpp (Reader→Binder→materialize→resolve_weights, mirroring qwen3_5/load.cpp), registry entry, Startup memory plan, Program/graph path if the direct-launch decode misses the gate.
-3. **Speed gate**: 64-token greedy decode, warm, on the compute card (CUDA_VISIBLE_DEVICES=<bus id>). Measure t/s and nvidia-smi peak. Compare vs 38.7 / target ~39.
+3. **Speed gate**: 64-token greedy decode, warm, on the compute card (CUDA_VISIBLE_DEVICES=<compute bus id>). Measure t/s and nvidia-smi peak. Compare vs 38.7 / target ~39.
 4. **int8-KV decision**: measure FP16-KV fit at the 80K ctx budget first. If the model fits the 22 GB card with headroom under the Memory policy, int8-KV stays deferred (lean mandate); if not, implement via the vendored KvPlaneView quantized codings (already in kernels).
 5. **Quality spot-check** (only if int8-KV lands): same-word + KL on the Strata corpus (sha256 9ff6aa…82c57) vs FP16-KV serve, same harness as M1.
 
@@ -72,7 +72,7 @@ Unbound lineage (it is community-abliterated) and sm_75 has no FP4/FP8 tensor co
 ## Measurements
 - **2026-11-27 speed gate, step 3 run early (lean probe, direct launch).** artifact
   `inkling_2_mini_v3.ninfer`, prompt code-1, 64-token greedy, warm, compute card
-  (<bus id>), two independent processes: **22.33 / 23.34 t/s** (median over 61 steps,
+  (<compute bus id>), two independent processes: **22.33 / 23.34 t/s** (median over 61 steps,
   first 2 steps excluded; probe now prints `[decode-timing]`). FAIL vs gate ~39.
   Roofline: ~1.87 GB/token active bytes -> ~320 t/s at 600 GB/s; measured 44 ms/token
   = ~42 GB/s effective = ~7 % of bandwidth. Verdict: launch/overhead-bound at this
@@ -94,7 +94,7 @@ Unbound lineage (it is community-abliterated) and sm_75 has no FP4/FP8 tensor co
 
 ## 2026-11-30 speed diagnosis — CLOSED (kernel census, nsys node-traced graphs)
 Method: `nsys profile --cuda-graph-trace=node` over full decode on both sides, same card
-(<bus id>), `--spec none`. Reports: `.agent-tmp/census/census7_graph` (ours, probe app,
+(<compute bus id>), `--spec none`. Reports: `.agent-tmp/census/census7_graph` (ours, probe app,
 256 steps), `.agent-tmp/census/donor_census` (donor serve :8191, 768 tokens, 66.6 t/s
 under tracer).
 - Ours: GPU busy **23.49 ms/token** vs wall 23.6 → duty cycle ~99%. Host idle is NOT a
@@ -112,6 +112,6 @@ under tracer).
 - Gap decomposition (per token): GEMV/MoE −8.3 ms, elementwise fusion −1.8, attention −0.9.
 - Fix = wire the donor's ggml-vec + fused inkling2 kernel backends into our executor's
   linear dispatch (source pattern already lives in `execution/vendor/models/inkling2/`;
-  donor source in <path>). Not a tensor-core research problem — a backend port.
+  donor source in <donor>). Not a tensor-core research problem — a backend port.
   Note: our ninfer-serve currently cannot construct Inkling2 ("no Engine construction
   route", model_construction.cpp) — serve seam is separately pending.

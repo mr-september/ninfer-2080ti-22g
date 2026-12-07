@@ -13,7 +13,7 @@ duty cycle is ~99%, so only kernel throughput matters.
 ## Key structural finding (2026-11-30 evening)
 Our tree already vendors the donor's complete GGUF reader backend, **byte-
 identical** to the donor (`diff` = 0 lines):
-`<path>,cuh,h}` (now `bridge/gguf`; vec + mmq +
+`<repo>\src\models\inkling2\graft\gguf\ggml_bridge*.{cu,cuh,h}` (now `bridge/gguf`; vec + mmq +
 fattn + sm70 launchers), built as target **`ninfer_inkling2_ggml`** (objs
 present in build tree). The fused family is likewise partly vendored at
 `execution/vendor/models/inkling2/kernels.cu`. The port's executor simply does
@@ -30,7 +30,7 @@ blocks verbatim — which is simultaneously what the NVFP4-pack route needs
 (expert bytes copied as-is). Engine port and artifact port converge on one
 converter/loader change.
 
-## Sequencing (decided 2026-11-30, with owner)
+## Sequencing (decided 2026-11-30, with the owner)
 1. **Backend port first, same artifact semantics**: build a block-layout
    artifact from the existing Q4_K_M GGUF lineage (blocks copied verbatim,
    matching what the donor oracle loads), re-point executor dispatch at
@@ -53,7 +53,7 @@ converter/loader change.
 ## Dispatch skeleton (mapped inline 2026-12-01 after child died: :8191 was DOWN —
 ## pitfall: check server before delegating; child burned 50 retries/6h7m on
 ## "Connection error". Re-dispatch only with :8191 up, or just do it inline.)
-Donor chain (file:line from <path>):
+Donor chain (file:line from <donor>/repo/src):
 - **Every linear** (executor AND generic facade `ops/linear/part_projection.cpp:50`):
   → `ops::detail::gguf_project` → `ops/linear/gguf/gguf_linear.cpp`.
   Decode/verify = ≤ `kMaxVectorColumns` (file comment line 17): column-sliced
@@ -109,7 +109,7 @@ From git-bash, use the direct `cmd /c` chain with QUOTE-FREE 8.3 short paths (qu
 re-escaped into `'\"C:\...\"'` and fail; `cmd //c foo.bat` is a silent no-op; batch files under
 `.agent-tmp` proved unreliable too):
 `MSYS_NO_PATHCONV=1 cmd /c 'call C:\PROGRA~2\MICROS~3\2022\BUILDT~1\VC\Auxiliary\Build\vcvars64.bat
->nul && cd /d <path> &&
+>nul && cd /d <repo> &&
 C:\PROGRA~2\MICROS~3\2022\BUILDT~1\Common7\IDE\COMMON~1\MICROS~1\CMake\Ninja\ninja.exe
 -C build\windows <targets> 2>&1 && echo BUILD_DONE'`
 Two traps: (1) after any CMakeLists edit, ninja's in-build cmake regeneration can make the FIRST
@@ -117,14 +117,14 @@ ninja invocation exit with `FAILED: build.ninja` having built nothing — just r
 (2) verify via `BUILD_DONE`/log content + exe mtime, never cmd's exit code alone.
 
 ## Inputs status
-- 2026-11-30 21:0x: official pack DOWNLOADED — `<path>\`
+- 2026-11-30 21:0x: official pack DOWNLOADED — `<models>/Inkling-2-Mini\`
   (19,526,019,168 B safetensors + `mtp.safetensors` 636 MB + `hf_quant_config.json`
   with parameter_groups + 48 `.scale` sidecars over 1,244 tensors). DSpark drafter
   head is inside this pack (mtp) — serves step 3 too.
 - DISK: E: free was 9.0 GB after the download. v1 and v2 requantized artifacts were
   deleted 12-03 (E: free 34 GB); `out/inkling2/inkling_2_mini_v3.ninfer` (15.74 GB, not the
   donor artifact's 18.5) stays until step 1 passes. The step-1 `gguf_blocks` artifact
-  (18.04 GB) lives in `<path>`.
+  (18.04 GB) lives in `<donor>/models`.
 - Dispatch map: delegated to subagent sa-0-b21f79e0 (donor `ops::gguf` chain),
   lands into the checklist below.
 
@@ -132,7 +132,7 @@ ninja invocation exit with `FAILED: build.ninja` having built nothing — just r
 `vec_launch<type>`, `moe_launch<type>`, `moe_matrix_sm70_launch<type>`,
 `moe_decode_up/down/prep_launch<type>`, `slice_dequantize<type,dst_t>`.
 Fused family API surface: `execution/vendor/models/inkling2/kernels.h` (donor
-`<path>`, 484 lines).
+`<donor>/repo/src\models\inkling2\kernels.h`, 484 lines).
 
 ## Donor-artifact load probe (2026-12-01, Stage A3) — closed by decision
 Loaded the donor artifact through the port binder to validate the GGUF-vec path early.

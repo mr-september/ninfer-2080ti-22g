@@ -1,6 +1,6 @@
 """FP32 single-visit decode reference for Inkling-2-Mini (M2).
 
-Authoritative math: the reference server source <path>
+Authoritative math: the reference server source <donor>/repo/src/models/inkling2
 (executor.cpp + kernels.cu), cross-checked by port/specs/*. Math is quoted from that
 source as the reference is written; no semantics is copied from the port's C++ yet to
 exist. Weights are the FP32 dequantizations of the source GGUF — the same decoded

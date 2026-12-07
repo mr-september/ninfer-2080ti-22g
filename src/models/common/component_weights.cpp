@@ -8,12 +8,15 @@
 namespace ninfer::models {
 namespace {
 
-std::vector<artifact::PlacementRequest> placement_requests(const std::vector<PendingWeight>& pending,
-                                                           Device cuda) {
+std::vector<artifact::PlacementRequest> placement_requests(const artifact::Reader& reader,
+                                                           const std::vector<PendingWeight>& pending,
+                                                           Device cuda, const ComponentTail& tail) {
     std::vector<artifact::PlacementRequest> requests;
     for (const PendingWeight& weight : pending) {
         for (const auto& part : weight.reference.binding.parts) {
-            requests.push_back({part.object, cuda, artifact::HostAccess::CpuOnly, 0});
+            const std::size_t bytes =
+                tail ? tail(weight.reference.name, reader.geometry(part.object).format) : 0;
+            requests.push_back({part.object, cuda, artifact::HostAccess::CpuOnly, bytes});
         }
     }
     return requests;
@@ -21,11 +24,12 @@ std::vector<artifact::PlacementRequest> placement_requests(const std::vector<Pen
 
 } // namespace
 
-ComponentSource describe_component(const artifact::Reader& reader, const ComponentBinder& bind) {
+ComponentSource describe_component(const artifact::Reader& reader, const ComponentBinder& bind,
+                                   const ComponentTail& tail) {
     artifact::Binder binder(reader);
     Bindings bindings(binder);
     bind(bindings);
-    const auto requests = placement_requests(bindings.weights, Device::cuda(0));
+    const auto requests = placement_requests(reader, bindings.weights, Device::cuda(0), tail);
     const auto plan = artifact::plan_materialization(reader, requests, std::move(binder).finish());
     if (plan.host_capacity_bytes != 0 || !plan.resources.objects.empty()) {
         throw artifact::ArtifactError("a releasable component holds device weights only");
@@ -39,8 +43,8 @@ ComponentSource describe_component(const artifact::Reader& reader, const Compone
     return out;
 }
 
-ComponentWeights::ComponentWeights(ComponentSource source, ComponentBinder bind)
-    : source_(std::move(source)), bind_(std::move(bind)) {}
+ComponentWeights::ComponentWeights(ComponentSource source, ComponentBinder bind, ComponentTail tail)
+    : source_(std::move(source)), bind_(std::move(bind)), tail_(std::move(tail)) {}
 
 void ComponentWeights::load(DeviceContext& device, const StartupObserver* observer) {
     if (resident()) { return; }
@@ -49,7 +53,7 @@ void ComponentWeights::load(DeviceContext& device, const StartupObserver* observ
     artifact::Binder binder(reader);
     Bindings bindings(binder);
     bind_(bindings);
-    const auto requests = placement_requests(bindings.weights, device.device());
+    const auto requests = placement_requests(reader, bindings.weights, device.device(), tail_);
     auto plan = artifact::plan_materialization(reader, requests, std::move(binder).finish());
     if (plan.device_capacity_bytes != source_.device_bytes) {
         throw artifact::ArtifactError("the component's device size differs from its plan");

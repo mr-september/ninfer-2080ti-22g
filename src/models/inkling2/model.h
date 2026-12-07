@@ -52,6 +52,12 @@ public:
         return vision_;
     }
 
+    // The drafter and the embedding and head it reads, when the drafter lives on another device: the
+    // Program loads them there; the Model's own backing holds none of them.
+    [[nodiscard]] const std::optional<ComponentSource>& drafter_source() const noexcept {
+        return drafter_;
+    }
+
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
 
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
@@ -65,7 +71,8 @@ private:
                                                     const StartupObserver*);
     Model(Config config, LoadOptions options, InstanceInfo info, ModelWeights weights,
           std::vector<BoundWeight> bound, qwen::FrontendResources resources,
-          std::optional<ComponentSource> vision, artifact::MaterializedArtifact backing);
+          std::optional<ComponentSource> vision, std::optional<ComponentSource> drafter,
+          artifact::MaterializedArtifact backing);
 
     // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
     artifact::MaterializedArtifact backing_;
@@ -76,6 +83,7 @@ private:
     std::vector<BoundWeight> bound_;
     qwen::FrontendResources resources_;
     std::optional<ComponentSource> vision_;
+    std::optional<ComponentSource> drafter_;
 };
 
 } // namespace ninfer::models::inkling2

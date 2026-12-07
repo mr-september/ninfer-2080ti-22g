@@ -16,6 +16,20 @@ namespace {
 
 namespace detail {
 
+VisionPlanBytes vision_plan_bytes(const execution::ModelProfile& profile, const EngineOptions& options,
+                                  std::uint32_t chunk) {
+    const auto& vision = profile.config.vision;
+    if (!vision) { throw std::invalid_argument("vision is enabled but the model has no tower"); }
+    VisionPlanBytes out;
+    out.max_patches =
+        image_cell_budget(options, *vision) * vision->merge_size * vision->merge_size;
+    out.pinned = options.vision_idle_timeout_ms.value_or(kDefaultVisionIdleTimeoutMs) == 0;
+    out.weights = profile.vision_weight_bytes;
+    out.scratch = execution::vision_scratch_bytes(*vision, out.max_patches);
+    out.stage   = execution::vision_stage_bytes(*vision, chunk);
+    return out;
+}
+
 SamplingLayout sampling_layout(std::uint32_t token_domain) {
     constexpr std::size_t kAlign = 256;
     SamplingLayout out;
@@ -55,6 +69,10 @@ std::size_t SequencePlan::workspace_capacity_bytes() const noexcept {
     return impl_ ? impl_->scratch_bytes : 0;
 }
 
+std::size_t SequencePlan::host_capacity_bytes() const noexcept {
+    return impl_ ? impl_->link_host_bytes : 0;
+}
+
 SequencePlanner::SequencePlanner(std::unique_ptr<detail::SequencePlanImpl> impl) noexcept
     : impl_(std::move(impl)) {}
 
@@ -65,6 +83,26 @@ SequencePlanner::~SequencePlanner()                                     = defaul
 const runtime::SequenceCapacityCurve& SequencePlanner::capacity_curve() const noexcept {
     static const runtime::SequenceCapacityCurve empty;
     return impl_ ? impl_->curve : empty;
+}
+
+void SequencePlanner::place_sidecars(std::vector<detail::SidecarPlan> plans,
+                                     std::optional<DeviceLinkProbe> link) {
+    if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
+    bool vision = false, drafter = false;
+    for (const detail::SidecarPlan& plan : plans) {
+        vision  = vision || plan.vision;
+        drafter = drafter || plan.drafter;
+    }
+    if (vision != impl_->vision_off_device || drafter != impl_->drafter_off_device) {
+        throw std::logic_error("the sidecar plans do not match the components placed off the main device");
+    }
+    if (drafter) {
+        if (!link) { throw std::logic_error("a drafter on another device needs its link probe"); }
+        impl_->link_host_bytes = DeviceLink::host_bytes_for(
+            link->backend, impl_->drafter_slot_bytes, execution::kTapSlots);
+    }
+    impl_->link     = std::move(link);
+    impl_->sidecars = std::move(plans);
 }
 
 SequencePlan SequencePlanner::finalize(std::uint32_t page_groups) && {
@@ -99,25 +137,39 @@ SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProf
         impl->residual_edit = std::make_shared<const ResidualEdit>(
             read_residual_edit(options.residual_edit, impl->profile->config));
     }
+    impl->drafter_off_device = detail::drafter_off_device(options);
+    if (impl->drafter_off_device && !impl->profile->config.dspark) {
+        throw std::invalid_argument("the artifact carries no DSpark drafter to place on another device");
+    }
     impl->session_bytes = execution::session_device_bytes(impl->profile->config, impl->kv_capacity,
-                                                          kMxfp8Kv, chunk);
+                                                          kMxfp8Kv, chunk, !impl->drafter_off_device);
     impl->scratch_bytes = detail::executor_scratch_estimate_bytes(chunk) +
                           detail::sampling_layout(impl->profile->public_tokens).total_bytes;
+    if (impl->drafter_off_device) {
+        // The estimate was measured with the drafter on the same device; its injection and draft
+        // workspace now sits on the drafter's device, and the taps are exported into slots here.
+        const std::size_t drafter_scratch =
+            execution::local_drafter_workspace_bytes(impl->profile->config, chunk);
+        impl->scratch_bytes -= std::min(impl->scratch_bytes, drafter_scratch);
+        const auto remote = execution::remote_drafter_plan(impl->profile->config, impl->kv_capacity, chunk);
+        impl->export_bytes        = remote.export_bytes;
+        impl->drafter_slot_bytes  = remote.slot_bytes;
+        impl->scratch_bytes      += remote.export_bytes;
+    }
     if (options.enable_vision) {
-        const auto& vision = impl->profile->config.vision;
-        if (!vision) { throw std::invalid_argument("vision is enabled but the model has no tower"); }
-        impl->vision_max_patches =
-            detail::image_cell_budget(options, *vision) * vision->merge_size * vision->merge_size;
-        impl->vision_pinned = options.vision_idle_timeout_ms.value_or(kDefaultVisionIdleTimeoutMs) == 0;
-        impl->vision_weight_bytes  = impl->profile->vision_weight_bytes;
-        impl->vision_scratch_bytes =
-            execution::vision_scratch_bytes(*vision, impl->vision_max_patches);
-        impl->vision_stage_bytes = execution::vision_stage_bytes(*vision, chunk);
+        const detail::VisionPlanBytes bytes = detail::vision_plan_bytes(*impl->profile, options, chunk);
+        impl->vision_max_patches   = bytes.max_patches;
+        impl->vision_pinned        = bytes.pinned;
+        impl->vision_weight_bytes  = bytes.weights;
+        impl->vision_scratch_bytes = bytes.scratch;
+        impl->vision_stage_bytes   = bytes.stage;
+        impl->vision_off_device    = detail::vision_off_device(options);
         // What the plan holds while no image is being encoded: the staging of image rows into a
-        // chunk, and with a zero idle timeout the whole tower. Otherwise the weights and the
-        // scratch are loaded on the first request with an image and are not reserved.
+        // chunk, and with a zero idle timeout the whole tower unless it sits on another device.
+        // Otherwise the weights and the scratch are loaded on the first request with an image and
+        // are not reserved.
         impl->scratch_bytes += impl->vision_stage_bytes;
-        if (impl->vision_pinned) {
+        if (impl->vision_pinned && !impl->vision_off_device) {
             impl->scratch_bytes += impl->vision_weight_bytes + impl->vision_scratch_bytes;
         }
     }

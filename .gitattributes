@@ -7,3 +7,7 @@
 /bench/fixtures/ttft/** -text
 /examples/cli/messages/** -text
 /examples/cli/media/** -text
+
+# Templates and golden data are read byte-exact by tests and tools; keep LF on every platform.
+/tools/chat_templates/*.jinja text eol=lf
+/port/m4/ppl_port/*.json text eol=lf

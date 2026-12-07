@@ -644,6 +644,37 @@ std::string format_server_start_json(
              {"host_context_reserved_bytes", memory.host_context_reserved_bytes},
              {"host_state_occupied_slots", memory.host_state_occupied_slots},
              {"host_kv_occupied_bytes", memory.host_kv_occupied_bytes}};
+    if (!memory.sidecar_devices.empty()) {
+        Json sidecars = Json::array();
+        for (const ninfer::SidecarDeviceSummary& sidecar : memory.sidecar_devices) {
+            sidecars.push_back({{"device", sidecar.device},
+                                {"name", sidecar.name},
+                                {"pci_bus_id", sidecar.pci_bus_id},
+                                {"components", sidecar.components},
+                                {"device_budget_bytes", sidecar.device_budget_bytes},
+                                {"reserved_bytes", sidecar.reserved_bytes},
+                                {"on_demand_bytes", sidecar.on_demand_bytes},
+                                {"headroom_bytes", sidecar.kv_capacity_headroom_bytes},
+                                {"planned_slack_bytes", sidecar.planned_slack_bytes},
+                                {"available_after_startup_bytes",
+                                 sidecar.available_after_startup_bytes}});
+        }
+        record["memory"]["sidecar_devices"] = std::move(sidecars);
+    }
+    if (memory.device_link) {
+        const ninfer::DeviceLinkSummary& link = *memory.device_link;
+        record["memory"]["device_link"] = {{"from_device", link.from_device},
+                                          {"to_device", link.to_device},
+                                          {"requested", link.requested},
+                                          {"backend", link.backend},
+                                          {"reason", link.reason},
+                                          {"host_round_trip_us", link.host_round_trip_us},
+                                          {"peer_round_trip_us", link.peer_round_trip_us},
+                                          {"probe_bytes", link.probe_bytes},
+                                          {"bytes_per_round", link.bytes_per_round},
+                                          {"export_bytes", link.export_bytes},
+                                          {"pinned_host_bytes", link.pinned_host_bytes}};
+    }
     record["environment"] =
         Json{{"device", environment.device},
              {"gpu_name", environment.gpu_name},

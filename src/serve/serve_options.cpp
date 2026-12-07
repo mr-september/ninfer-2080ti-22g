@@ -14,6 +14,13 @@
 namespace ninfer::serve {
 namespace {
 
+DeviceLinkMode parse_device_link(std::string_view text) {
+    if (text == "auto") { return DeviceLinkMode::Auto; }
+    if (text == "host") { return DeviceLinkMode::Host; }
+    if (text == "peer") { return DeviceLinkMode::Peer; }
+    throw std::invalid_argument("invalid device-link (auto, host or peer): " + std::string(text));
+}
+
 int parse_nonnegative_int(const char* text, const char* label) {
     char* end        = nullptr;
     const long value = std::strtol(text, &end, 10);
@@ -137,7 +144,8 @@ std::string serve_usage_text(const char* argv0) {
            "[--kv-dtype bf16|int8] [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens "
            "N] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
-           "[--vision] [--vision-max-item-tokens N] [--vision-idle-seconds N] [--no-cuda-graph] [--no-prefix-reuse] "
+           "[--vision] [--vision-max-item-tokens N] [--vision-idle-seconds N] [--vision-device N] "
+           "[--dspark-device N] [--device-link auto|host|peer] [--no-cuda-graph] [--no-prefix-reuse] "
            "[--chat-template FILE | --artifact-chat-template] [--lm-head-draft|--no-lm-head-draft] [--residual-edit FILE] "
            "[--no-thinking] [--reasoning-effort NAME|NUMBER] [--preserve-thinking] "
            "[--cors] "
@@ -162,6 +170,14 @@ std::string serve_usage_text(const char* argv0) {
            "       --vision-idle-seconds (Inkling-2-Mini) is how long the vision tower stays on the "
            "GPU after its last image: it loads from the artifact on the first request with an "
            "image (default 600; 0 loads it at startup and keeps it)\n"
+           "       --vision-device N (Inkling-2-Mini, needs --vision) puts the vision tower's weights and "
+           "scratch on device N, an index of the devices this process sees (CUDA_VISIBLE_DEVICES decides "
+           "which); the default and a value equal to --device keep them on the main device. "
+           "--dspark-device N names the drafter's device the same way: its weights, caches and scratch, with "
+           "its own copies of the embedding table and LM head, sit there. --device-link chooses how the "
+           "target's tapped states reach it: auto (default) takes peer access when it works and beats host "
+           "staging, host forces staging through pinned memory, peer fails startup unless peer access "
+           "works; it needs --dspark-device other than --device\n"
            "       --prefill-chunk requires a positive multiple of 128; defaults to 4096 for "
            "Qwen4Exp or CPU expert offload, otherwise 1024; Inkling-2-Mini defaults to 2048, "
            "its maximum\n"
@@ -344,6 +360,12 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 throw std::invalid_argument("--default-thinking-budget is out of range");
             }
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
+        } else if (arg == "--vision-device") {
+            options.vision_device = parse_nonnegative_int(require_value("--vision-device"), "vision-device");
+        } else if (arg == "--dspark-device") {
+            options.dspark_device = parse_nonnegative_int(require_value("--dspark-device"), "dspark-device");
+        } else if (arg == "--device-link") {
+            options.device_link = parse_device_link(require_value("--device-link"));
         } else if (arg == "--vision") {
             options.enable_vision = true;
         } else if (arg == "--vision-max-item-tokens") {
@@ -438,6 +460,14 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.vision_idle_timeout_ms && !options.enable_vision) {
         throw std::invalid_argument("--vision-idle-seconds requires --vision");
+    }
+    if (options.vision_device && !options.enable_vision) {
+        throw std::invalid_argument("--vision-device requires --vision");
+    }
+    if (options.device_link != DeviceLinkMode::Auto &&
+        (!options.dspark_device || *options.dspark_device == options.device)) {
+        throw std::invalid_argument(
+            "--device-link host|peer requires --dspark-device N with N other than --device");
     }
     if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");

@@ -89,6 +89,12 @@ enum class ProposalHead : std::uint8_t {
     Auto,
 };
 
+enum class DeviceLinkMode : std::uint8_t {
+    Auto,
+    Host,
+    Peer,
+};
+
 enum class SpeculativeBackend : std::uint8_t {
     None,
     Mtp,
@@ -217,7 +223,17 @@ struct EngineOptions {
     // startup and keeps it. Unset is kDefaultVisionIdleTimeoutMs there and always resident for the
     // Qwen families, which refuse a nonzero value. Engine::options() returns the resolved value.
     std::optional<std::uint32_t> vision_idle_timeout_ms;
-    bool use_cuda_graph                    = true;
+    // Inkling-2-Mini: the device (an index of the visible set, like `device`) that holds the vision
+    // tower's weights and scratch, and the device that holds the DSpark drafter. Unset is `device`,
+    // and so is a value equal to it; the Qwen families refuse them. Engine::options() returns
+    // them as given only when they name another device.
+    std::optional<int> vision_device;
+    std::optional<int> dspark_device;
+    // Inkling-2-Mini with `dspark_device` on another device: how the target's tapped states reach the
+    // drafter. Auto probes peer access and takes it only when its measured round trip beats host
+    // staging; Host forces staging through pinned memory; Peer fails startup unless peer access works.
+    DeviceLinkMode device_link = DeviceLinkMode::Auto;
+    bool use_cuda_graph                   = true;
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;
     StartupObserver startup_observer;
@@ -1057,6 +1073,38 @@ struct VisionResidencySummary {
     double last_load_seconds   = 0.0;
 };
 
+// One device besides the main one that holds a component of the Program (Inkling-2-Mini's vision
+// tower or drafter), with its own budget. The startup plan of the main device covers what stays on it.
+struct SidecarDeviceSummary {
+    int device = 0;
+    std::string name;
+    std::string pci_bus_id;
+    std::string components; // "vision" or "dspark"
+    std::size_t device_budget_bytes = 0;
+    std::size_t reserved_bytes      = 0; // held from startup (a pinned tower; the drafter)
+    std::size_t on_demand_bytes     = 0; // loaded with the first request that needs it (vision)
+    std::size_t kv_capacity_headroom_bytes = 0;
+    std::size_t planned_slack_bytes = 0;
+    std::size_t available_after_startup_bytes = 0;
+};
+
+// How the drafter's inputs reach a drafter on another device: the backend in use, why it was chosen
+// and the probe's measurements (microseconds, median of a round trip of `probe_bytes` each way; the
+// peer figure is 0 when peer access was not available or not tested).
+struct DeviceLinkSummary {
+    int from_device = 0; // the main device
+    int to_device   = 0; // the drafter's device
+    std::string requested; // auto, host or peer
+    std::string backend;   // host-staged or peer
+    std::string reason;
+    double host_round_trip_us = 0.0;
+    double peer_round_trip_us = 0.0;
+    std::size_t probe_bytes   = 0;
+    std::size_t bytes_per_round = 0; // tap bytes across the link in a round of the default draft count
+    std::size_t export_bytes = 0;    // slots on the main device
+    std::size_t pinned_host_bytes = 0;
+};
+
 struct MoeMemorySummary {
     std::size_t host_weights_bytes    = 0;
     std::size_t registered_host_bytes = 0;
@@ -1102,6 +1150,11 @@ struct MemorySummary {
     ArenaMemorySummary workspace;
     std::optional<VisionWorkspaceMemorySummary> vision_workspace;
     std::optional<VisionResidencySummary> vision_residency;
+    // Set with sidecar_devices: the main device's name and PCI bus id, which the plan then prints beside theirs.
+    std::string main_device_name;
+    std::string main_device_pci_bus_id;
+    std::vector<SidecarDeviceSummary> sidecar_devices; // empty unless a component sits off the main device
+    std::optional<DeviceLinkSummary> device_link;      // set when the drafter sits off the main device
     std::size_t minimum_runtime_reservation_bytes = 0;
     std::size_t kv_capacity_increment_bytes       = 0;
     // Explicit Program backing, excluding Graphs.

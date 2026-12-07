@@ -7,7 +7,7 @@ Only Text weights and resources are loaded; Vision and speculative components ar
 
 ## Run the fixed corpus
 
-The repository includes `ninfer-ppl-1m-v1`, a fixed set of 16 independent UTF-8 streams covering
+`ninfer-ppl-1m-v1` is a fixed set of 16 independent UTF-8 streams (not distributed with the repository; place it at `eval/corpora/perplexity-1m/`) covering
 English reference text, English long-form text, Chinese reference text, and NInfer C++/CUDA code.
 `full` selects all streams; `--quick` selects one stream from each domain.
 

@@ -6,7 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace ninfer {
 
@@ -33,6 +36,20 @@ struct DeviceMemorySnapshot {
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 
 #define CUDA_CHECK(expr) ::ninfer::cuda_check((expr), #expr, __FILE__, __LINE__)
+
+// A CUDA device of the visible set (CUDA_VISIBLE_DEVICES applies; indices are those of the set).
+struct DeviceDescription {
+    int ordinal = 0;
+    std::string name;
+    std::string pci_bus_id; // domain:bus:device.function, e.g. 00000000:01:00.0
+    int compute_major = 0, compute_minor = 0;
+    std::size_t total_bytes = 0;
+};
+
+// Describes the visible device `ordinal`. `role` names what asked for it ("--dspark-device"). Throws
+// std::invalid_argument naming the role, the visible device count and CUDA_VISIBLE_DEVICES (with its
+// value) when the ordinal is not in the visible set, and std::runtime_error when the driver fails.
+[[nodiscard]] DeviceDescription describe_device(int ordinal, std::string_view role);
 
 // Borrowed execution context. Its stream and device facts have one owning source.
 class CudaExecutionView {
@@ -105,6 +122,24 @@ public:
 private:
     int previous_ = -1;
     bool changed_ = false;
+};
+
+// The DeviceContext of a device the calling thread does not run on by default (a component of a
+// Program placed off the main device). Created and destroyed under a device scope, so the thread
+// keeps its device; callers scope every call that launches or synchronizes on it with
+// CudaDeviceScope(context().device()).
+class SidecarDevice {
+public:
+    explicit SidecarDevice(int ordinal);
+    ~SidecarDevice();
+    SidecarDevice(const SidecarDevice&)            = delete;
+    SidecarDevice& operator=(const SidecarDevice&) = delete;
+
+    [[nodiscard]] DeviceContext& context() noexcept { return *context_; }
+    [[nodiscard]] const DeviceContext& context() const noexcept { return *context_; }
+
+private:
+    std::unique_ptr<DeviceContext> context_;
 };
 
 // An additional nonblocking stream. Its owner orders and completes borrowed buffer uses.

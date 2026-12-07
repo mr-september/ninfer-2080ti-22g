@@ -1,5 +1,5 @@
 {
-  "source": "<path>",
+  "source": "<models>/Inkling-2-Mini-Unbound-v2-Q4_K_M.gguf",
   "file_bytes": 17782517280,
   "gguf_version": 3,
   "metadata": {

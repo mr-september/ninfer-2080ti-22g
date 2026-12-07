@@ -208,6 +208,33 @@ An image keeps its size and is padded on the right and bottom to whole 40 x 40 p
 `--spec dspark [--draft-tokens N]` (the default for an artifact with the drafter; N in [1,7], default 2) runs each decode round as: the drafter proposes N tokens after the newest token, the target verifies the newest token and the drafts as one N+1-row call, and the round yields the tokens plain decoding would yield, namely the target's sampled token after each row through the first draft that differs from it (all of them, plus the token after the last draft, when every draft stands). Each row is sampled by the same sampler launch, keyed by the token's position, that a plain decode round makes, so greedy and seeded sampled output equal plain decoding token for token, and stop tokens, stop strings, the output limit, the thinking budget and its vocabulary mask act on the round's tokens exactly as on single-token rounds (the round yields at most the Engine's remaining output budget). Rounds fall back to a plain decode step when the request has a presence or frequency penalty (the counts would include rejected rows), when one token of output budget remains, or when the drafter's 8-row block would pass the context; the summary's `dspark fallback steps` counts them. The verification call costs about 2 to 3 ms per row up to four rows and 7 ms more from five, so widths 1 to 3 measure alike and wider ones lose; `--prefill-chunk` must be at least N+1.
 
 The KV cache has a fixed layout of one sequence of `--max-context` tokens, held in full-attention planes (MXFP8) and sliding-window rings (F16), so `--kv-capacity` can only equal `--max-context` (to the page of 128 tokens), `--kv-dtype` does not apply and the summary reports `mxfp8`. `--prefill-chunk` is at most 2048 (default 2048); the workspace grows by about 0.6 MiB per row and the sliding rings by 160 KiB per row, so the default plans 1.2 GiB more than a chunk of 512 does, and a chunk of 512 prefills a long prompt about 25 percent slower (see [speed review](../port/m6/speed-review.md#prefill-chunk)). The decode CUDA Graph belongs to the model's executor: `--no-cuda-graph` is ignored (set `INK2_NO_GRAPHS=1` to disable it).
+### Devices
+
+`--vision-device N` and `--dspark-device N` (Inkling-2-Mini) put the vision tower and the DSpark drafter on device `N`, an index of the devices the process sees. Both default to `--device`. They need `--vision` and `--spec dspark` respectively; the Qwen families refuse them. Both devices must be `sm_75`.
+
+`--device-link auto|host|peer` (default `auto`) sets how the target's hidden states reach a drafter on another device: `host` stages them through pinned host memory, `peer` copies directly (NVLink or PCIe peer-to-peer), `auto` probes peer access and uses it only if it works and is faster. `peer` fails at startup when peer access is unavailable.
+
+Status: the drafter and the tower on a second RTX 2080 Ti over the host-staged link are tested (output identical to the single-device run; decode 4 to 5 percent slower with the drafter remote, so the second device buys memory, not speed). The peer/NVLink backend is implemented but not yet validated on hardware: peer access is not available on the test machine (no bridge), so `auto` selects `host` there. A failure on the second device fails the engine with a message naming it; there is no fallback to single-device decoding.
+
+`CUDA_VISIBLE_DEVICES` must list every device the process should use (a single-device value hides the second one); set `CUDA_DEVICE_ORDER=PCI_BUS_ID` to index devices in PCI order. `NINFER_VRAM_BUDGET_MIB_<N>` caps the budget of device `N`, which otherwise is its free memory less 1 GiB. With a component on another device the startup summary adds a `device N` block and a `device link` line.
+
+### Linux and Docker
+
+The Inkling-2 path is not yet verified on Linux; it has been built and run on Windows only. The [model card](../model-cards/Inkling-2-Mini-NInfer/README.md#linux-and-docker) has the build, `docker run` commands and the Linux constraints: native Linux filesystem for the artifact (`O_DIRECT` fails on `/mnt/*`), `--gpus all` with `--device` instead of `CUDA_VISIBLE_DEVICES`, and `CUDA_DEVICE_ORDER=PCI_BUS_ID` when `--vision-device` or `--dspark-device` names a second device.
+
+### 256k context
+
+The native context is 262,144 tokens. One 22 GB card holds it with `--spec none --prefill-chunk 512` (or `1024`) and `--max-context 262144`; with DSpark on the same card the plan fails. Moving the drafter to a second device (`--dspark-device 1`) restores it, at `--prefill-chunk 512` or `1024`. Chunk 2048 does not plan at this context in either case.
+
+| configuration | `--prefill-chunk` | planned total on the main card | slack |
+|---|---|---|---|
+| `--spec none` | 512 | 19.2 GiB | 0.65 GiB |
+| `--spec none` | 1024 | 19.6 GiB | 0.26 GiB |
+| `--spec dspark --dspark-device 1` | 512 | 19.2 GiB | 0.65 GiB |
+| `--spec dspark --dspark-device 1` | 1024 | 19.6 GiB | 0.25 GiB |
+
+The second device reserves about 2.2 GiB for the drafter. Requests at this depth were checked only to start and generate a short continuation: prefill time and decode speed at depth are not measured (a full-context prompt prefills in about 6.5 minutes by extrapolation, and every request prefills again). With `--vision`, the tower loads on demand outside the plan and does not fit the main card's slack at this context; add `--vision-device 1`.
+
 ### Residual edit
 
 `--residual-edit FILE` (Inkling-2-Mini; refused for other families) runs the unmodified official-base artifact with rank-1 edits at run time. An entry names a site, a visit (0 to 47 in execution order: layers 0 to 5, 6 to 17 three times, 18 to 23), a unit direction `r`, a scale `s` and an offset, and turns each row `x` at that site into `x - s a r` with `a = x . r - offset`:
@@ -246,6 +273,9 @@ The table lists the executable defaults of this build.
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` (DFlash needs it explicitly) | `3` |
 | `--residual-edit FILE` | Inkling-2-Mini only: rank-1 residual edit file ([Residual edit](#residual-edit)) | off |
 | `--lm-head-draft` / `--no-lm-head-draft` | force the optimized or the full proposal head | automatic: optimized when the artifact has one |
+| `--vision-device N` | Inkling-2-Mini with `--vision`: device that holds the vision tower's weights and scratch, an index of the devices the process sees; the default and `--device` keep them on the main device ([Devices](cli.md#devices)) | `--device` |
+| `--dspark-device N` | Inkling-2-Mini with `--spec dspark`: device that holds the drafter, its caches and scratch and its copies of the embedding table and head ([Devices](cli.md#devices)) | `--device` |
+| `--device-link auto|host|peer` | with `--dspark-device` other than `--device`: how the target's taps reach the drafter; `peer` fails startup unless peer access works | `auto` |
 | `--vision` | enable image/video input; the Qwen families load the Vision GPU allocations at startup, Inkling-2-Mini loads its tower when a request carries an image | off |
 | `--vision-max-item-tokens N` | with `--vision`, largest single image or video item in merged tokens (`256..16384`); larger media is downscaled by the processor's resize rule, and a smaller value shrinks the Vision workspace | `16384` |
 | `--image PATH\|URL\|DATA_URI` | with `--prompt` and `--vision`, an image placed ahead of the prompt text; repeatable. A `--messages` file carries its own image parts | none |

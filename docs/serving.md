@@ -67,6 +67,12 @@ selected for this process.
 
 `ninfer-serve out/inkling2/inkling_2_mini_official.ninfer` serves `Inkling2LoopForCausalLM` artifacts as chat through all three protocols, with image input when started with `--vision` on an artifact that carries the vision tower (see [Images](cli.md#images)). Without flags it renders with the artifact's chat template and speculates with the artifact's DSpark drafter (width 2) when it carries one, with the same output as plain decoding, `--spec none` turning that off (see [CLI](cli.md#dspark)); the family serves one sequence at a time, so concurrent requests queue behind `--max-concurrency 1` and the pending-queue limits apply as for any family. The KV cache is the family's fixed layout (see [CLI](cli.md#inkling-2-mini)): `--kv-capacity` can only equal `--max-context`, `--kv-dtype` and `--no-cuda-graph` are accepted and ignored, there is no prefix reuse, and `--spec mtp|dflash|dflash2`, `--max-concurrency` above 1 and `--prefill-chunk` above 2048 fail at startup with the family's own message.
 
+### Inkling-2-Mini vision on another device
+
+`--vision-device N` puts the vision tower on device `N`; it loads there with the first image and leaves after `--vision-idle-seconds`, as on the main device. The startup log gains a `device N` line with that device's budget and slack.
+
+`--dspark-device N` puts the DSpark drafter on device `N`, and `--device-link auto|host|peer` sets how the target's states reach it. The startup log adds a `device link` line. A failure on the second device fails the engine; restart without the flag. See [Devices](cli.md#devices) for the rules and for what is validated (host-staged link tested; NVLink/peer implemented, not yet validated).
+
 ### Inkling-2-Mini vision residency
 
 With `--vision` the tower's weights (610 MiB) are not on the GPU at startup. The first request that carries an image reads them from the artifact file (the Engine reopens it and checks its identity; the file must stay where it was), and they leave the GPU again after `--vision-idle-seconds` (default 600) without an image; `0` loads the tower at startup and keeps it, as before. The encode scratch (workspace, patches and the tower's rows; 631 MiB for a 4,096-cell image, less for smaller ones) is acquired for each request that has images, sized for its widest image, and freed after the encode. The release happens on the Engine's worker between two units, only when no request that carries an image is queued or running, so a request that arrives while the tower is leaving waits for the release and then reloads it.
@@ -622,6 +628,9 @@ The table lists executable defaults. The startup example selects a two-lane 64K 
 | `--residual-edit FILE` | Inkling-2-Mini only: rank-1 residual or attention-output edit applied to every request ([CLI](cli.md#residual-edit)) | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests | unset |
+| `--vision-device N` | Inkling-2-Mini with `--vision`: device that holds the vision tower's weights and scratch, an index of the devices the process sees; the default and `--device` keep them on the main device ([Devices](cli.md#devices)) | `--device` |
+| `--dspark-device N` | Inkling-2-Mini with `--spec dspark`: device that holds the drafter, its caches and scratch and its copies of the embedding table and head ([Devices](cli.md#devices)) | `--device` |
+| `--device-link auto|host|peer` | with `--dspark-device` other than `--device`: how the target's taps reach the drafter; `peer` fails startup unless peer access works | `auto` |
 | `--vision` | enable media input; the Qwen families load the Vision GPU allocations at startup, Inkling-2-Mini loads its tower when a request carries an image ([residency](#inkling-2-mini-vision-residency)) | off |
 | `--vision-idle-seconds N` | Inkling-2-Mini with `--vision`: seconds the vision tower stays on the GPU after its last image before its weights are released; `0` loads it at startup and keeps it | `600` |
 | `--vision-max-item-tokens N` | with `--vision`, largest single image or video item in merged tokens (`256..16384`); larger media is downscaled, or rejected under `oversized_image: error`; a smaller value shrinks the Vision workspace | `16384` |

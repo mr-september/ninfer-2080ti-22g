@@ -211,6 +211,44 @@ int main() {
                           }),
                           "CLI accepted an invalid --vision-max-item-tokens");
     }
+    {
+        const auto defaults = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--vision"});
+        failures += check(!defaults.vision_device && !defaults.dspark_device,
+                          "CLI placed a component off the main device by default");
+        const auto placed = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--vision",
+                                   "--vision-device", "1", "--dspark-device", "0"});
+        failures += check(placed.vision_device == 1 && placed.dspark_device == 0,
+                          "CLI lost --vision-device or --dspark-device");
+        failures += check(defaults.device_link == ninfer::DeviceLinkMode::Auto, "CLI default --device-link is not auto");
+        const auto linked = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--dspark-device", "1",
+                                   "--device-link", "peer"});
+        failures += check(linked.device_link == ninfer::DeviceLinkMode::Peer, "CLI lost --device-link peer");
+        failures += check(rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                           "--device-link", "host"});
+                          }),
+                          "CLI accepted --device-link host without --dspark-device");
+        failures += check(rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                           "--dspark-device", "0", "--device-link", "host"});
+                          }),
+                          "CLI accepted --device-link host with the drafter on the main device");
+        failures += check(rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                           "--dspark-device", "1", "--device-link", "nvlink"});
+                          }),
+                          "CLI accepted an unknown --device-link");
+        failures += check(rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                           "--vision-device", "1"});
+                          }),
+                          "CLI accepted --vision-device without --vision");
+        failures += check(rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                           "--dspark-device", "-1"});
+                          }),
+                          "CLI accepted a negative --dspark-device");
+    }
     for (const auto k : {1U, 2U, 7U, 15U}) {
         const auto dflash2 = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec",
                                     "dflash2", "--draft-tokens", std::to_string(k)});

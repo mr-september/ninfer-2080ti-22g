@@ -11,6 +11,7 @@
 
 #include "ninfer/engine.h"
 
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <fstream>
@@ -259,6 +260,37 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     }
     print_metric("startup retained", std::to_string(memory.startup_retained_bytes) + " B");
     print_metric("planned device total", format_bytes(reserved));
+    if (!memory.sidecar_devices.empty()) {
+        print_metric("main device", std::to_string(memory.device) + " (" + memory.main_device_name +
+                                        ", " + memory.main_device_pci_bus_id + ")");
+        for (const ninfer::SidecarDeviceSummary& sidecar : memory.sidecar_devices) {
+            const std::string tag = "device " + std::to_string(sidecar.device);
+            print_metric(tag, sidecar.name + ", " + sidecar.pci_bus_id + ": " + sidecar.components);
+            print_metric(tag + " budget", format_bytes(sidecar.device_budget_bytes));
+            print_metric(tag + " reserved", format_bytes(sidecar.reserved_bytes));
+            print_metric(tag + " on demand", format_bytes(sidecar.on_demand_bytes));
+            print_metric(tag + " headroom", format_bytes(sidecar.kv_capacity_headroom_bytes));
+            print_metric(tag + " slack", format_bytes(sidecar.planned_slack_bytes));
+            print_metric(tag + " free",
+                         format_bytes(sidecar.available_after_startup_bytes));
+        }
+    }
+    if (memory.device_link) {
+        const ninfer::DeviceLinkSummary& link = *memory.device_link;
+        const std::string tag = "link " + std::to_string(link.from_device) + "->" +
+                                std::to_string(link.to_device);
+        print_metric(tag, link.backend + " (--device-link " + link.requested + "): " + link.reason);
+        print_metric(tag + " rtt",
+                     "host-staged " + std::to_string(std::llround(link.host_round_trip_us)) + " us, peer " +
+                         (link.peer_round_trip_us > 0
+                              ? std::to_string(std::llround(link.peer_round_trip_us)) + " us"
+                              : std::string("not available")) +
+                         ", " + std::to_string(link.probe_bytes) + " B each way");
+        print_metric(tag + " per round", format_bytes(link.bytes_per_round));
+        print_metric(tag + " slots", format_bytes(link.export_bytes) + " on device " +
+                                         std::to_string(link.from_device) + ", " +
+                                         format_bytes(link.pinned_host_bytes) + " pinned host");
+    }
 
     const ninfer::SpeculativeStats& speculative = result.speculative;
     if (speculative.enabled) {
@@ -377,6 +409,9 @@ int main(int argc, char** argv) {
             cli.artifact_path, cli.speculative, cli.speculative_explicit);
         engine_options.residual_edit      = cli.residual_edit;
         engine_options.enable_vision      = cli.enable_vision;
+        engine_options.vision_device      = cli.vision_device;
+        engine_options.dspark_device      = cli.dspark_device;
+        engine_options.device_link        = cli.device_link;
         engine_options.vision_max_item_tokens = cli.vision_max_item_tokens;
         engine_options.use_cuda_graph     = cli.use_cuda_graph;
         // One CLI invocation owns exactly one request and needs neither history nor pause

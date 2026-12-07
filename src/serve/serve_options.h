@@ -55,6 +55,9 @@ struct ServeOptions {
     bool speculative_explicit              = false; // --spec, --draft-tokens or --lm-head-draft given
     ContextCacheOptions context_cache;
     bool enable_vision      = false;
+    std::optional<int> vision_device; // --vision-device N (Inkling-2-Mini; needs --vision)
+    std::optional<int> dspark_device; // --dspark-device N (Inkling-2-Mini)
+    DeviceLinkMode device_link = DeviceLinkMode::Auto; // --device-link auto|host|peer (needs --dspark-device)
     std::uint32_t vision_max_item_tokens = kMaximumVisionItemTokens;
     // --vision-idle-seconds (Inkling-2-Mini): unset is the Engine's default for the family.
     std::optional<std::uint32_t> vision_idle_timeout_ms;

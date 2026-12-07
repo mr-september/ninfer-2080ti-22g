@@ -20,6 +20,16 @@ namespace ninfer::models::inkling2::loading {
 [[nodiscard]] DSparkWeights bind_dspark(Bindings& bindings, const Config& config,
                                         const DSparkConfig& dspark);
 
+// Zero bytes after every GGUF block weight: the integer matrix kernels read whole 256-value steps,
+// so rows whose width is not one (the experts' 1152-wide down rows) read up to 128 values past
+// their end; the last row of an object reads into this tail instead of its neighbour.
+inline constexpr std::size_t kGgufRowTailBytes = 512;
+
+// The drafter's component on the device it runs on: its weights, the target's embedding table and norm
+// and the LM head it reads (bound as the text component binds them, with the same tails).
+[[nodiscard]] ComponentBinder drafter_binder(const Config& config, const DSparkConfig& dspark);
+[[nodiscard]] ComponentTail drafter_tail(const Config& config);
+
 // The vision tower's weights (BF16 matrices, FP32 vectors); the tower resolves them by name. They are
 // a releasable component: the Program loads them through ComponentWeights with this binder.
 void bind_vision(Bindings& bindings, const VisionConfig& vision);

@@ -1,6 +1,6 @@
 # Inkling-2-Mini — attention + convolution mathematics (from basalt reference)
 
-Reference clone (read-only): `<path>`
+Reference clone (read-only): `<repo>/port/basalt-reference`
 Files used: `src/models/inkling2/kernels/attn.cu`, `attn_prompt.cu` (note: ~2× attn.cu; used for prompt-tier softmax details), `glue.cu`, `ops.cu`, `prep.cuh`, `include/basalt/models/inkling2/kernels.hpp`.
 Skipped: dspark*, prompt_ops.cu (per brief).
 

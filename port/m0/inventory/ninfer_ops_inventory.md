@@ -1,6 +1,6 @@
-# Inkling-2-Mini reuse map — <path> (branch `owner`, sm_75 / RTX 2080 Ti only)
+# Inkling-2-Mini reuse map — <repo> (sm_75 / RTX 2080 Ti only)
 
-Repo: `<path>` — lean C++/CUDA fork. NVFP4/K8V4/FP8 kernels and Blackwell files removed. Qwen4Exp/PLE/NF4/MoE model-side code and FP8 formats stay, without Turing kernels — Ops without Turing kernels throw `"<op>: not available on the Turing (sm_75) target"` (see `src/ops/unsupported/turing_unsupported.cpp`). V3 `.ninfer` is the only product artifact.
+Repo: `<repo>` — lean C++/CUDA fork. NVFP4/K8V4/FP8 kernels and Blackwell files removed. Qwen4Exp/PLE/NF4/MoE model-side code and FP8 formats stay, without Turing kernels — Ops without Turing kernels throw `"<op>: not available on the Turing (sm_75) target"` (see `src/ops/unsupported/turing_unsupported.cpp`). V3 `.ninfer` is the only product artifact.
 
 Seven Inkling features, each mapped to what the tree already has. Verdicts: **REUSE AS-IS** (fits, no geometry change) / **NEW KERNEL SAME CONTRACT** (same op contract, new geometry/constants) / **NEW OP** (no scaffold).
 

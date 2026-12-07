@@ -24,4 +24,12 @@ private:
     std::size_t limit_, headroom_;
 };
 
+// The most a device may use at startup: `available` bytes, lowered to the MiB the environment
+// variable `variable` names when it is set (a positive integer).
+[[nodiscard]] std::size_t limit_from_environment(const char* variable, std::size_t available);
+
+// The budget of a device that holds components besides the main one: its snapshot now, limited by
+// NINFER_VRAM_BUDGET_MIB_<ordinal> (NINFER_VRAM_BUDGET_MIB limits the main device only).
+[[nodiscard]] StartupMemoryBudget sidecar_budget(Device device, std::size_t headroom);
+
 } // namespace ninfer::runtime

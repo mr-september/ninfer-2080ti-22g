@@ -20,6 +20,10 @@ namespace ninfer::models {
 // and dropped by release(); the Model's main materialization never contains them.
 using ComponentBinder = std::function<void(Bindings&)>;
 
+// Zero bytes reserved after a weight's device region, by the weight's name and storage format
+// (kernels that read whole steps past a row's end read zeros there); empty: none.
+using ComponentTail = std::function<std::size_t(const std::string& name, QType format)>;
+
 // What the Model knows of such a component after planning: where it comes from and what it takes
 // on the device when loaded. Immutable.
 struct ComponentSource {
@@ -31,12 +35,13 @@ struct ComponentSource {
 };
 
 [[nodiscard]] ComponentSource describe_component(const artifact::Reader& reader,
-                                                 const ComponentBinder& bind);
+                                                 const ComponentBinder& bind,
+                                                 const ComponentTail& tail = {});
 
 // Mutable residency of one component on one device; owned by the Program that executes with it.
 class ComponentWeights {
 public:
-    ComponentWeights(ComponentSource source, ComponentBinder bind);
+    ComponentWeights(ComponentSource source, ComponentBinder bind, ComponentTail tail = {});
 
     [[nodiscard]] const ComponentSource& source() const noexcept { return source_; }
     [[nodiscard]] bool resident() const noexcept { return !bound_.empty(); }
@@ -60,6 +65,7 @@ public:
 private:
     ComponentSource source_;
     ComponentBinder bind_;
+    ComponentTail tail_;
     // Destroy the views before the backing they borrow.
     artifact::MaterializedArtifact backing_;
     std::vector<BoundWeight> bound_;

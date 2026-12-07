@@ -27,6 +27,9 @@ public:
     [[nodiscard]] const qwen::FrontendResources& resources() const;
     // The vision tower's weights when the load options ask for it: not materialized by this plan.
     [[nodiscard]] const std::optional<ComponentSource>& vision_source() const;
+    // The DSpark drafter with the embedding table and head it reads, when it is planned for another
+    // device than the main one (`plan_load`'s `drafter_off_device`): not materialized by this plan.
+    [[nodiscard]] const std::optional<ComponentSource>& drafter_source() const;
     [[nodiscard]] artifact::MaterializationPlan placement(Device cuda) const;
 
     struct Impl;
@@ -34,7 +37,7 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
     explicit LoadPlan(std::unique_ptr<Impl> impl);
-    friend LoadPlan plan_load(const artifact::Reader&, LoadOptions);
+    friend LoadPlan plan_load(const artifact::Reader&, LoadOptions, bool);
     friend ResolvedLoadPlan resolve_load(LoadPlan&&, Device);
     friend std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                     const StartupObserver*);
@@ -55,7 +58,9 @@ private:
     std::vector<Device> devices_;
 };
 
-[[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {});
+// `drafter_off_device`: the drafter's weights are not part of the Model's backing (see drafter_source).
+[[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {},
+                                 bool drafter_off_device = false);
 [[nodiscard]] ResolvedLoadPlan resolve_load(LoadPlan&& plan, Device cuda);
 [[nodiscard]] std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&& plan,
                                                        DeviceContext& device,

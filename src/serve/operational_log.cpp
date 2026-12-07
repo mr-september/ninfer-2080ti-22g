@@ -3,6 +3,7 @@
 #include "product/logging/pretty_format.h"
 #include "product/speculative_options.h"
 
+#include <cmath>
 #include <spdlog/logger.h>
 
 #include <algorithm>
@@ -501,6 +502,31 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                               engine.vision_idle_timeout_ms.value_or(0) / 1000.0),
                           product::format_pretty_bytes(vision.reserved_bytes));
         }
+    }
+
+    for (const ninfer::SidecarDeviceSummary& sidecar : memory.sidecar_devices) {
+        logger_->info("device {} | {}, {} | {} | budget {} | reserved at startup {} | on demand {} | "
+                      "slack {} | free {} (main device {}: {}, {})",
+                      sidecar.device, sidecar.name, sidecar.pci_bus_id, sidecar.components,
+                      product::format_pretty_bytes(sidecar.device_budget_bytes),
+                      product::format_pretty_bytes(sidecar.reserved_bytes),
+                      product::format_pretty_bytes(sidecar.on_demand_bytes),
+                      product::format_pretty_bytes(sidecar.planned_slack_bytes),
+                      product::format_pretty_bytes(sidecar.available_after_startup_bytes),
+                      memory.device, memory.main_device_name, memory.main_device_pci_bus_id);
+    }
+
+    if (memory.device_link) {
+        const ninfer::DeviceLinkSummary& link = *memory.device_link;
+        logger_->info("device link {} -> {} | {} (--device-link {}): {} | round trip of {} B: host-staged {:.0f} us, "
+                      "peer {} | bytes per round {} | slots {} on device {} + {} pinned host",
+                      link.from_device, link.to_device, link.backend, link.requested, link.reason,
+                      link.probe_bytes, link.host_round_trip_us,
+                      link.peer_round_trip_us > 0 ? std::to_string(std::llround(link.peer_round_trip_us)) + " us"
+                                                  : std::string("not available"),
+                      product::format_pretty_bytes(link.bytes_per_round),
+                      product::format_pretty_bytes(link.export_bytes), link.from_device,
+                      product::format_pretty_bytes(link.pinned_host_bytes));
     }
 
     const auto graph = memory.cuda_graph.value_or(ninfer::GraphMemorySummary{});

@@ -120,6 +120,28 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "serve accepted an invalid --vision-idle-seconds");
     }
+    failures += check(!defaults.vision_device && !defaults.dspark_device,
+                      "serve placed a component off the main device by default");
+    {
+        const ServeOptions placed = parse({"ninfer-serve", "model.ninfer", "--vision",
+                                           "--vision-device", "1", "--dspark-device", "0"});
+        failures += check(placed.vision_device == 1 && placed.dspark_device == 0,
+                          "serve lost --vision-device or --dspark-device");
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--vision-device", "1"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "serve accepted --vision-device without --vision");
+        failures += check(defaults.device_link == ninfer::DeviceLinkMode::Auto, "serve default --device-link is not auto");
+        const ServeOptions linked = parse({"ninfer-serve", "model.ninfer", "--dspark-device", "1",
+                                           "--device-link", "host"});
+        failures += check(linked.device_link == ninfer::DeviceLinkMode::Host, "serve lost --device-link host");
+        rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--device-link", "peer"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "serve accepted --device-link peer without --dspark-device");
+    }
     failures += check(defaults.chat_template_path.empty() && !defaults.artifact_chat_template,
                       "the embedded Sharp template is not the server default");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--artifact-chat-template"})

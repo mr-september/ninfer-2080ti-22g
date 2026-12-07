@@ -3,7 +3,9 @@
 // construction, the per-kernel dynamic shared-memory attribute cache, and the device binding and
 // rank queries of the donor's DeviceContext.
 
+#include "core/buffer.h"
 #include "core/device.h"
+#include "core/mirror_layout.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
@@ -11,6 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+NINFER_BRIDGE_MIRROR_LAYOUT_ASSERTS();
 
 namespace {
 

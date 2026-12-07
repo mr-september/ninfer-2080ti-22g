@@ -64,19 +64,50 @@ void validate_options(const EngineOptions& options) {
 }
 
 std::size_t device_budget(std::size_t available) {
-    const char* value = std::getenv("NINFER_VRAM_BUDGET_MIB");
-    if (!value) return available;
-    const std::string_view text(value);
-    std::uint64_t mib = 0;
-    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), mib);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !mib ||
-        mib > std::numeric_limits<std::size_t>::max() / (1024ULL * 1024)) {
-        throw std::invalid_argument("NINFER_VRAM_BUDGET_MIB requires a positive MiB integer");
-    }
-    return std::min(available, static_cast<std::size_t>(mib * 1024 * 1024));
+    return limit_from_environment("NINFER_VRAM_BUDGET_MIB", available);
 }
 
 } // namespace
+
+void resolve_component_devices(EngineOptions& options, models::Architecture architecture) {
+    if (!options.vision_device && !options.dspark_device) {
+        if (options.device_link != DeviceLinkMode::Auto) {
+            throw std::invalid_argument(
+                "--device-link host|peer requires --dspark-device N with N other than --device");
+        }
+        return;
+    }
+    if (architecture != models::Architecture::Inkling2) {
+        throw std::invalid_argument(
+            "--vision-device and --dspark-device apply to Inkling-2-Mini artifacts only");
+    }
+    if (options.vision_device && !options.enable_vision) {
+        throw std::invalid_argument("--vision-device requires --vision");
+    }
+    if (options.dspark_device && options.speculative.backend != SpeculativeBackend::DSpark) {
+        throw std::invalid_argument(
+            "--dspark-device requires --spec dspark (the default when the artifact carries the "
+            "drafter)");
+    }
+    const auto resolve = [&](std::optional<int>& device, const char* role) {
+        if (!device) return;
+        const DeviceDescription description = describe_device(*device, role);
+        if (description.compute_major != 7 || description.compute_minor != 5) {
+            throw std::invalid_argument(
+                std::string(role) + " " + std::to_string(*device) + ": " + description.name + " (" +
+                description.pci_bus_id + ") has compute capability " +
+                std::to_string(description.compute_major) + "." +
+                std::to_string(description.compute_minor) + "; this build targets sm_75 only");
+        }
+        if (*device == options.device) device.reset(); // the main device: local placement
+    };
+    resolve(options.vision_device, "--vision-device");
+    resolve(options.dspark_device, "--dspark-device");
+    if (options.device_link != DeviceLinkMode::Auto && !options.dspark_device) {
+        throw std::invalid_argument(
+            "--device-link host|peer requires --dspark-device N with N other than --device");
+    }
+}
 
 EngineOptions normalize_engine_options(EngineOptions options) {
     switch (options.purpose) {
@@ -132,6 +163,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     if (!options.residual_edit.empty() && architecture != models::Architecture::Inkling2) {
         throw std::invalid_argument("--residual-edit applies to Inkling-2-Mini artifacts only");
     }
+    resolve_component_devices(options, architecture);
     // Only Inkling-2-Mini can put its vision tower off the device; the Qwen families keep theirs.
     if (architecture == models::Architecture::Inkling2) {
         options.vision_idle_timeout_ms =

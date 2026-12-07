@@ -1,7 +1,7 @@
 import json, hashlib
 from transformers import AutoTokenizer
-tok = AutoTokenizer.from_pretrained('<path>')
-src = '<path>'
+tok = AutoTokenizer.from_pretrained('<donor>/models/inkling2/hf')
+src = '<data>/data/calib/wikitext-2-raw.txt'
 with open(src, 'r', encoding='utf-8', errors='replace') as f:
     text = f.read()
 print('source chars', len(text))

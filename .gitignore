@@ -68,3 +68,7 @@ profiles/
 .vcpkg/
 dist/
 port/basalt-reference/
+
+# Evaluation corpora are kept local, not in the repository.
+/eval/corpora/
+/port/m0/parity/corpus.jsonl

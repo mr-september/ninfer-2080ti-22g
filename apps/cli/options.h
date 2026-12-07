@@ -41,6 +41,9 @@ struct Options {
     std::filesystem::path residual_edit; // --residual-edit FILE (Inkling-2-Mini)
     bool speculative_explicit = false; // --spec, --draft-tokens or --lm-head-draft was given
     bool enable_vision  = false;
+    std::optional<int> vision_device; // --vision-device N (Inkling-2-Mini; needs --vision)
+    std::optional<int> dspark_device; // --dspark-device N (Inkling-2-Mini)
+    DeviceLinkMode device_link = DeviceLinkMode::Auto; // --device-link auto|host|peer (needs --dspark-device)
     std::uint32_t vision_max_item_tokens = kMaximumVisionItemTokens;
     bool use_cuda_graph = true;
 

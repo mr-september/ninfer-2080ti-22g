@@ -424,8 +424,9 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
                              " MiB of host memory";
         if (info == cudaSuccess) {
             prefix += " (device has " + std::to_string(free_device >> 20) + " MiB of " +
-                      std::to_string(total_device >> 20) + " MiB free; on Windows a pinned host "
-                      "allocation is mapped into the GPU address space and competes with it)";
+                      std::to_string(total_device >> 20) + " MiB free; under Windows WDDM a pinned host "
+                      "allocation is mapped into the GPU address space and competes with it, under "
+                      "Linux it does not and the shortfall is system RAM)";
         } else {
             prefix += " (system RAM, pinned)";
         }

@@ -9,13 +9,13 @@
       "gguf_q8_0"
     ],
     "name": "Inkling-2-Mini-Unbound-v2-Q4_K_M",
-    "path": "<path>",
+    "path": "<donor>/models\\Inkling-2-Mini-Unbound-v2-Q4_K_M-ninfer-v3.ninfer",
     "prefill_signature": "inkling2"
   },
   "corpus": {
     "id": "custom-corpus60k.txt",
     "mode": "custom",
-    "source": "<path>",
+    "source": "<repo>\\.agent-tmp\\corpus60k.txt",
     "stream_count": 1
   },
   "domains": [
@@ -59,7 +59,7 @@
       "id": "corpus60k.txt",
       "input_tokens": 59989,
       "mean_nll": 1.8946915900090002,
-      "path": "<path>",
+      "path": "<repo>\\.agent-tmp\\corpus60k.txt",
       "perplexity": 6.650497008591051,
       "scored_tokens": 59988,
       "seconds": 169.9695332,

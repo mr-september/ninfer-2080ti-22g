@@ -1,6 +1,6 @@
 # Inkling-2-Mini — loop controller + depth-residual mixing (from basalt reference)
 
-Reference clone (read-only): `<path>`
+Reference clone (read-only): `<repo>/port/basalt-reference`
 Primary source: `src/models/inkling2/kernels/glue.cu`; secondary: `src/models/inkling2/kernels/ops.cu`.
 EXTRACTION PROVENANCE: transcribed by the parent from a subagent's verified reading of glue.cu (the subagent failed before writing this file; line numbers are approximate `~` unless marked exact). ops.cu's `attnres_mix_kernel` (ops.cu:82) and `ctrl_blend_kernel` (ops.cu:187) were NOT read in full — see UNRESOLVED. Constants from `port/m0/geometry.json`.
 

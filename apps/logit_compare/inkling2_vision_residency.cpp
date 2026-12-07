@@ -1,7 +1,11 @@
 // inkling2_vision_residency: the vision tower's load, idle release and failure behavior through the
 // public Engine on Inkling-2-Mini.
 //
-//   ninfer-inkling2-vision-residency ARTIFACT IMAGE... [--idle-ms N] [--max-context N] [--out FILE]
+//   ninfer-inkling2-vision-residency ARTIFACT IMAGE... [--idle-ms N] [--max-context N]
+//                                    [--vision-device N] [--out FILE]
+//
+// --vision-device N puts the tower on device N (the process must see it: CUDA_VISIBLE_DEVICES), and
+// the memory scenario's ballast on that device.
 //
 // Each IMAGE is a file the product's media acquisition reads. The scenarios run in one Engine whose
 // idle timeout is --idle-ms (default 1500), greedy and with the DSpark drafter off:
@@ -49,6 +53,23 @@ struct Args {
     std::vector<std::string> images;
     std::uint32_t idle_ms     = 1500;
     std::uint32_t max_context = 4096;
+    std::optional<int> vision_device;
+};
+
+// The device the memory scenario's ballast and free-memory readings are on (-1: the thread's own).
+int g_ballast_device = -1;
+
+// Selects g_ballast_device for the scope's duration.
+struct BallastDevice {
+    int previous = -1;
+    BallastDevice() {
+        if (g_ballast_device < 0) { return; }
+        (void)cudaGetDevice(&previous);
+        (void)cudaSetDevice(g_ballast_device);
+    }
+    ~BallastDevice() {
+        if (previous >= 0) { (void)cudaSetDevice(previous); }
+    }
 };
 
 int failures = 0;
@@ -76,6 +97,7 @@ public:
         options.enable_vision           = true;
         options.vision_idle_timeout_ms  = args.idle_ms;
         options.speculative             = {};
+        options.vision_device           = args.vision_device;
         engine_ = std::make_unique<ninfer::Engine>(options);
     }
 
@@ -152,6 +174,7 @@ Json counters(const ninfer::VisionResidencySummary& r) {
 class Ballast {
 public:
     explicit Ballast(std::size_t leave) {
+        const BallastDevice scope;
         constexpr std::size_t kChunk = std::size_t(32) << 20;
         for (;;) {
             void* chunk = nullptr;
@@ -167,6 +190,7 @@ public:
         }
     }
     ~Ballast() {
+        const BallastDevice scope;
         for (void* chunk : chunks_) { (void)cudaFree(chunk); }
     }
     Ballast(const Ballast&)            = delete;
@@ -178,6 +202,7 @@ private:
 };
 
 std::size_t free_bytes() {
+    const BallastDevice scope;
     std::size_t free = 0, total = 0;
     (void)cudaMemGetInfo(&free, &total);
     return free;
@@ -362,6 +387,10 @@ int main(int argc, char** argv) {
             };
             if (option == "--idle-ms") { args.idle_ms = std::uint32_t(std::stoul(value())); }
             else if (option == "--max-context") { args.max_context = std::uint32_t(std::stoul(value())); }
+            else if (option == "--vision-device") {
+                args.vision_device = std::stoi(value());
+                g_ballast_device   = *args.vision_device;
+            }
             else if (option == "--out") { args.output = value(); }
             else if (option.rfind("--", 0) == 0) { throw std::invalid_argument("unknown option " + option); }
             else { args.images.push_back(option); }

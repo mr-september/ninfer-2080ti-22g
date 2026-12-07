@@ -11,6 +11,7 @@ The goal, measured results, decisions and the remaining work are in the [roadmap
 | Bridge build recipe and dispatch map of the vendored reader (M5) | [m4/backend-port.md](m4/backend-port.md) |
 | Refusal-direction edit prior art | [m4/strata-lut-research.md](m4/strata-lut-research.md) |
 | Donor perplexity reference and the pinned corpus ids | [m4/ppl_donor_reference_20261128.json](m4/ppl_donor_reference_20261128.json), [m4/ppl_port/](m4/ppl_port/) |
+| Second-GPU sidecars (vision, DSpark) behind a device link, 256k context planning and prefill at depth, measurements | [m7/multi-device.md](m7/multi-device.md) |
 | Mathematical specs (attention and convolutions, loop residual, MoE routing) | [specs/](specs/) |
 | Reference server and per-op references, M2 evidence | [reference/](reference/README.md) |
 | Geometry, memory ledger, kernel inventories, parity harness against the donor server | [m0/](m0/) |

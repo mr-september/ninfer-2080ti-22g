@@ -13,6 +13,7 @@
 // x + messages.
 
 #include "core/device.h"
+#include "core/device_link.h"
 #include "models/inkling2/load/bindings.h"
 #include "models/inkling2/port_config.h"
 #include "models/inkling2/residual_edit.h"
@@ -32,7 +33,20 @@
 
 namespace ninfer::models::inkling2::execution {
 
-class Session;    // owns KV planes, conv histories; one per sequence
+class Session;       // owns KV planes, conv histories; one per sequence
+class DraftSession;  // the drafter's per-sequence state, owned by a Session of a model with the drafter
+
+// The DSpark drafter on another device than the executor's: that device's context (its stream and
+// execution view), the objects the drafter reads there (its own, and the target's embedding table,
+// embedding norm and LM head, loaded on that device: the drafter embeds the anchor and scores its rows
+// with them) and the link backend its inputs travel over. The Program loads the weights and owns them
+// for the executor's life; the thread keeps its device, and every call into the drafter selects the
+// drafter's device for its duration.
+struct RemoteDrafter {
+    DeviceContext* device = nullptr;
+    std::span<const BoundWeight> weights;
+    DeviceLinkBackend backend = DeviceLinkBackend::HostStaged;
+};
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
 // (BF16 [rows][hidden] in host memory, a slice of the span encode_image() wrote). They take the place
@@ -63,7 +77,9 @@ public:
              std::uint32_t max_context, bool mxfp8_kv = false,
              std::uint32_t max_rows = kVerifyRows,
              std::shared_ptr<const ResidualEdit> residual_edit = {},
-             std::uint32_t vision_max_patches                  = 0);
+             std::uint32_t vision_max_patches                  = 0,
+             DeviceContext* vision_device                      = nullptr,
+             const RemoteDrafter* remote_drafter               = nullptr);
     ~Executor();
 
     [[nodiscard]] std::unique_ptr<Session> make_session() const;
@@ -85,7 +101,10 @@ public:
                  std::size_t logits_from = kLastRow, const LogitSink& sink = {},
                  std::span<const ImageRows> images = {});
 
-    // Images (the constructor's vision_max_patches > 0, the config carrying the tower): `vision()` is
+    // Images (the constructor's vision_max_patches > 0, the config carrying the tower): `vision_device`,
+    // when not null, is the context of the device that holds the tower, its scratch and its stream (the
+    // calling thread keeps its device; every call that touches them selects that device for its
+    // duration); the staging of image rows stays on the executor's device. `vision()` is
     // whether the executor takes images at all, in which case it holds the staging of the rows of an
     // image on their way into a prompt chunk. The tower itself is the caller's to supply and take
     // back, so that it can sit outside the device while unused:
@@ -150,6 +169,15 @@ public:
     // the drafter's block less its anchor row; 0 without the drafter.
     [[nodiscard]] std::uint32_t draft_width() const noexcept;
 
+    // With a RemoteDrafter: a call's taps are exported into a slot of the executor's device, copied over
+    // the link and injected on the drafter's device, after the call's kernels and on the link's and the
+    // drafter's streams, so that the call's own graph holds only the export copies. Throws DeviceLinkError
+    // or std::runtime_error naming the device when the link or the drafter's device fails.
+    [[nodiscard]] bool drafter_remote() const noexcept;
+    // The host waits for the drafter's device and the link to finish what is enqueued (nothing
+    // without a RemoteDrafter).
+    void synchronize_drafter();
+
     // Proposes drafts.size() tokens (1..draft_width()) after `anchor`, the token at position
     // session.length() that no call has run yet, with each draft's probability under the drafter's
     // corrected head logits. Needs the session's committed tokens run through prefill and decode_step
@@ -166,13 +194,17 @@ private:
 // Owns the cross-token state of one sequence.
 class Session {
 public:
+    // `drafter_local` false: the DraftSession is not allocated here (Executor::make_session puts it on the
+    // drafter's device) and device_bytes() leaves it out.
     Session(const Config&, Device, std::size_t visits, std::uint32_t max_context,
-            bool mxfp8_kv, std::uint32_t max_rows);
+            bool mxfp8_kv, std::uint32_t max_rows, bool drafter_local = true);
     ~Session();
     [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
     [[nodiscard]] std::uint64_t id() const noexcept { return id_; }  // unique per Session
     void advance(std::uint32_t steps) noexcept { length_ += steps; }
-    [[nodiscard]] std::size_t device_bytes() const noexcept;  // planes, histories, MXFP8 planes
+    [[nodiscard]] std::size_t device_bytes() const noexcept;  // planes, histories, MXFP8 planes (and a local drafter's caches)
+    // The drafter's caches wherever they live (0 without a drafter).
+    [[nodiscard]] std::size_t draft_bytes() const noexcept;
 
 private:
     friend struct Executor::Impl;
@@ -181,6 +213,8 @@ private:
     std::uint64_t id_;
     struct Storage;
     std::unique_ptr<Storage> store;   // KV planes + conv histories (site-addressed)
+    std::unique_ptr<DraftSession> draft_;  // the DSpark drafter's context K/V (Config::dspark)
+    bool draft_local_ = true;              // draft_ is on this Session's device
 };
 
 // Device bytes of the vision scratch (workspace, patches, the rows the tower makes) for images of up
@@ -190,6 +224,30 @@ private:
 
 // Device bytes a Session of these parameters allocates (equal to Session::device_bytes()).
 [[nodiscard]] std::size_t session_device_bytes(const Config&, std::uint32_t max_context,
-                                               bool mxfp8_kv, std::uint32_t max_rows);
+                                               bool mxfp8_kv, std::uint32_t max_rows,
+                                               bool with_drafter = true);
+
+// What the drafter on another device holds there besides its weights, and what its inputs take on
+// the executor's device, for calls of up to `chunk` rows: sums of the allocations the Executor makes,
+// computed from the config alone (the workspace and projection are bounds: Q8_0 drafter matrices, the
+// largest key split count).
+struct RemoteDrafterPlan {
+    std::size_t tables    = 0;   // the folded head: M [vocab][rank] BF16 and c [vocab] FP32
+    std::size_t session   = 0;   // the drafter's context K/V and head context rows for max_context
+    std::size_t workspace = 0;   // the drafter's arena
+    std::size_t receive   = 0;   // the landing slots of the taps
+    std::size_t other     = 0;   // row ids, positions and the draft block's staging
+    std::size_t slot_bytes = 0;  // one slot: the taps of `chunk` rows
+    std::size_t export_bytes = 0; // the executor's device: the slots the taps are exported into
+    [[nodiscard]] std::size_t drafter_device_bytes() const noexcept {
+        return tables + session + workspace + receive + other;
+    }
+};
+inline constexpr int kTapSlots = 2;
+[[nodiscard]] RemoteDrafterPlan remote_drafter_plan(const Config&, std::uint32_t max_context,
+                                                    std::uint32_t chunk);
+// The scratch a Program of a drafter on another device no longer holds on the executor's device: the
+// drafter's injection and draft workspace (a lower bound, for the least key split count).
+[[nodiscard]] std::size_t local_drafter_workspace_bytes(const Config&, std::uint32_t chunk);
 
 } // namespace ninfer::models::inkling2::execution

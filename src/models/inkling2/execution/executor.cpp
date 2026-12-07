@@ -5,6 +5,8 @@
 // authoritative transcription); GGUF-side storage plumbing is replaced by per-session planes.
 #include "models/inkling2/execution/executor.h"
 
+#include "models/inkling2/execution/common.h"
+#include "models/inkling2/execution/drafter.h"
 #include "models/inkling2/execution/vision.h"
 
 #include "models/inkling2/kernels.h"  // vendored (vendor/ is first on this target's include path)
@@ -40,21 +42,10 @@ namespace kv128 = ops::kv128;
 
 namespace {
 
-constexpr int kHistory = int(kVerifyRows) + 3;  // conv-history slots per site (see executor.h)
-constexpr int kHead    = 128;
 constexpr int kTaps    = 4;
 constexpr int kSplitsSliding = 16;  // a sliding visit's key splits (donor decode_splits_sliding)
 constexpr int kConvBack      = 3;   // positions before a row that a short convolution reads
-constexpr int kSparkSplits   = 4;   // a drafter sliding layer's key splits (donor)
 constexpr int kHeadRows      = 64;  // LM-head columns per FP32 plane pass of a prefill call
-
-[[nodiscard]] std::size_t round_up(std::size_t value, std::size_t to) { return (value + to - 1) / to * to; }
-
-// Bytes of one row of a GGUF block weight.
-[[nodiscard]] std::int64_t block_row_bytes(const Weight& w) {
-    const auto blk = gguf_block_shape(w.qtype);
-    return std::int64_t(w.k / blk.elements) * blk.bytes;
-}
 
 [[nodiscard]] kv128::KvPlaneView f16_plane(const __half* base, std::int64_t head_stride) {
     kv128::KvPlaneView p;
@@ -64,44 +55,6 @@ constexpr int kHeadRows      = 64;  // LM-head columns per FP32 plane pass of a 
     p.coding    = kv128::KvCoding::F16;
     return p;
 }
-
-// One prepared matrix: a donor-shaped Weight over a GGUF block-format parent, read through the
-// vendored ggml vector kernels. Fill recipe mirrors the donor's calibration/device_calibration.cu
-// (block geometry from gguf_block_shape).
-struct Mat {
-    Weight block{};
-
-    Mat() = default;
-    explicit Mat(const ops::WeightInput& input) {
-        const auto& wv = input.weight;
-        if (wv.parts.size() != 1 ||
-            wv.parts[0].parent->geometry.layout != QuantLayout::GgufBlocks) {
-            throw std::invalid_argument("inkling2: a matrix must be one GGUF block weight");
-        }
-        const auto& g   = wv.parts[0].parent->geometry;
-        const auto  blk = gguf_block_shape(g.format);
-        block.device          = wv.parts[0].parent->device;
-        block.qtype           = g.format;
-        block.shape[0]        = static_cast<std::int32_t>(wv.shape[0]);
-        block.shape[1]        = static_cast<std::int32_t>(wv.shape[1]);
-        block.padded_shape[0] = block.shape[0];
-        block.padded_shape[1] = block.shape[1];
-        block.ndim            = 2;
-        // Part ranges are logical element spans; block bytes scale linearly with whole
-        // blocks, so the device byte offset is (elements / block.elements) * block.bytes.
-        // Row-aligned expert slices (1152 rows = 72 q4_k blocks) are exact.
-        if (wv.parts[0].begin % blk.elements || wv.parts[0].end % blk.elements) {
-            throw std::invalid_argument("GgufBlocks part is not block-aligned");
-        }
-        block.qdata = wv.parts[0].parent->data +
-                      (wv.parts[0].begin / blk.elements) * std::uint64_t(blk.bytes);
-        block.n               = block.shape[0];
-        block.k               = block.shape[1];
-        block.group           = static_cast<std::int32_t>(blk.elements);
-        block.layout          = QuantLayout::GgufBlocks;
-        block.scale_dtype     = DType::FP16;
-    }
-};
 
 struct LPlan {
     bool full = false, loops = false;
@@ -134,36 +87,6 @@ struct VPlan {
     bool save_prelude = false, restart = false, control = false, start = false;
 };
 
-// A DSpark drafter block: its matrices (GGUF blocks, one object each) and vectors.
-struct SparkLayer {
-    Mat query, key, value, output, context_key, context_value, gate, up, down;
-    const float *context_norm = nullptr, *attention_norm = nullptr, *ffn_norm = nullptr,
-                *query_norm = nullptr, *key_norm = nullptr, *context_key_norm = nullptr;
-    bool full = false;
-};
-
-// A drafter layer's cache slots: a full layer holds every position, a sliding one its window and the
-// kHistory positions past it (a block's eight rows are written while its keys, the last row's
-// window + block, are still read).
-[[nodiscard]] int spark_slots(const DSparkConfig& dc, std::size_t layer, std::uint32_t max_context) {
-    return dc.full_attention[layer] ? int(max_context)
-                                    : int(round_up(dc.sliding_window + kHistory, 16));
-}
-
-[[nodiscard]] std::size_t spark_cache_elems(const Config& cfg, std::uint32_t max_context) {
-    std::size_t elems = 0;
-    for (std::size_t l = 0; l < cfg.dspark->num_hidden_layers; ++l) {
-        elems += 2 * std::size_t(cfg.dspark->num_key_value_heads) *
-                 spark_slots(*cfg.dspark, l, max_context) * kHead;
-    }
-    return elems;
-}
-
-// The recurrent head's context rows: kHistory FP32 rows of the last positions.
-[[nodiscard]] std::size_t spark_context_floats(const Config& cfg) {
-    return std::size_t(kHistory) * cfg.hidden_size;
-}
-
 } // namespace
 
 // ---- Session -------------------------------------------------------------------------------
@@ -179,12 +102,6 @@ struct Session::Storage {
     // planes (kp/vp null); sliding visits stay F16 (donor kv_format.h).
     DeviceBuffer kv_quant;
     std::vector<kv128::KvPlaneView> kq, vq;  // coding Mxfp8 on a full visit of an mxfp8 run
-    // The DSpark drafter's state (Config::dspark): per layer K then V halves [kv heads][slots][128]
-    // and the recurrent head's context rows.
-    DeviceBuffer spark_kv, spark_contexts;
-    std::vector<__half*> spark_k, spark_v;
-    std::vector<int> spark_ring;            // 0 full, else the slots of a sliding layer
-    std::vector<std::int64_t> spark_head_stride;
 };
 
 std::vector<std::uint32_t> visit_layers(const Config& cfg) {
@@ -210,9 +127,10 @@ std::vector<std::uint32_t> visit_layers(const Config& cfg) {
 }
 
 Session::Session(const Config& cfg, Device device, std::size_t visit_count,
-                 std::uint32_t max_context, bool mxfp8_kv, std::uint32_t max_rows)
+                 std::uint32_t max_context, bool mxfp8_kv, std::uint32_t max_rows,
+                 bool drafter_local)
     : id_([] { static std::uint64_t next = 0; return ++next; }()),
-      store(std::make_unique<Storage>()) {
+      store(std::make_unique<Storage>()), draft_local_(drafter_local) {
     const auto layers = visit_layers(cfg);
     const int kvd = int(cfg.key_width()), hidden = int(cfg.hidden_size);
     const int ring_slots = int(cfg.sliding_window) + int(max_rows);  // a sliding visit's ring
@@ -247,22 +165,8 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
         store->site[v] = hi;
         hi += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
     }
-    if (cfg.dspark) {
-        const DSparkConfig& dc = *cfg.dspark;
-        store->spark_kv       = DeviceBuffer(device, spark_cache_elems(cfg, max_context) * sizeof(__half));
-        store->spark_contexts = DeviceBuffer(device, spark_context_floats(cfg) * sizeof(float));
-        cudaMemset(store->spark_kv.data(), 0, store->spark_kv.size());
-        cudaMemset(store->spark_contexts.data(), 0, store->spark_contexts.size());
-        auto* cache = static_cast<__half*>(store->spark_kv.data());
-        for (std::size_t l = 0; l < dc.num_hidden_layers; ++l) {
-            const int slots = spark_slots(dc, l, max_context);
-            const std::size_t plane = std::size_t(dc.num_key_value_heads) * slots * kHead;
-            store->spark_k.push_back(cache);
-            store->spark_v.push_back(cache + plane);
-            store->spark_ring.push_back(dc.full_attention[l] ? 0 : slots);
-            store->spark_head_stride.push_back(std::int64_t(slots) * kHead);
-            cache += 2 * plane;
-        }
+    if (cfg.dspark && drafter_local) {
+        draft_ = std::make_unique<DraftSession>(cfg, device, max_context);
     }
     if (!mxfp8_kv) { return; }
     constexpr auto kCoding = kv128::KvCoding::Mxfp8;
@@ -301,8 +205,10 @@ Session::~Session() = default;
 
 std::size_t Session::device_bytes() const noexcept {
     return store->kv_planes.size() + store->history.size() + store->kv_quant.size() +
-           store->spark_kv.size() + store->spark_contexts.size();
+           (draft_ && draft_local_ ? draft_->device_bytes() : 0);
 }
+
+std::size_t Session::draft_bytes() const noexcept { return draft_ ? draft_->device_bytes() : 0; }
 
 std::size_t vision_scratch_bytes(const VisionConfig& vc, std::uint32_t max_patches) {
     const std::size_t cells = std::size_t(max_patches) / (vc.merge_size * vc.merge_size);
@@ -317,7 +223,7 @@ std::size_t vision_stage_bytes(const VisionConfig& vc, std::uint32_t max_rows) {
 }
 
 std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, bool mxfp8_kv,
-                                 std::uint32_t max_rows) {
+                                 std::uint32_t max_rows, bool with_drafter) {
     const auto layers = visit_layers(cfg);
     const std::size_t kvd = cfg.key_width(), hidden = cfg.hidden_size;
     const std::size_t ring_slots = std::size_t(cfg.sliding_window) + max_rows;
@@ -334,22 +240,45 @@ std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, b
                      (kv128::kv_code_bytes(kCoding) + kv128::kv_scale_bytes(kCoding));
         }
     }
-    std::size_t spark = 0;
-    if (cfg.dspark) {
-        spark = spark_cache_elems(cfg, max_context) * sizeof(__half) +
-                spark_context_floats(cfg) * sizeof(float);
-    }
+    const std::size_t spark = cfg.dspark && with_drafter ? DraftSession::bytes_for(cfg, max_context) : 0;
     return kv_elems * sizeof(__half) + hist_floats * sizeof(float) + quant + spark;
+}
+
+RemoteDrafterPlan remote_drafter_plan(const Config& cfg, std::uint32_t max_context, std::uint32_t chunk) {
+    if (!cfg.dspark) { throw std::invalid_argument("inkling2: a remote drafter needs the DSpark component"); }
+    const DSparkConfig& dc   = *cfg.dspark;
+    const std::size_t vocab  = cfg.unpadded_vocab_size, rank = dc.markov_rank, block = dc.block_size;
+    RemoteDrafterPlan out;
+    out.tables     = vocab * rank * 2 + vocab * 4;
+    out.session    = DraftSession::bytes_for(cfg, max_context);
+    // splits: a full visit's key splits are at most 512 (the combine's capacity)
+    out.workspace  = drafter_workspace_bytes(cfg, chunk, 512) +
+                     round_up(drafter_projection_estimate(cfg, chunk), 256) + 256;
+    out.slot_bytes = dc.target_visits.size() * std::size_t(chunk) * cfg.hidden_size * 4;
+    out.receive    = std::size_t(kTapSlots) * out.slot_bytes;
+    out.export_bytes = std::size_t(kTapSlots) * out.slot_bytes;
+    out.other      = std::max<std::size_t>(8, chunk) * 4 * 2 + 3 * block * 4 + rank * 4 + 4 +
+                     2 * block * 4;
+    return out;
+}
+
+std::size_t local_drafter_workspace_bytes(const Config& cfg, std::uint32_t chunk) {
+    return cfg.dspark ? drafter_workspace_bytes(cfg, chunk, 1) : 0;
 }
 
 // ---- Executor ------------------------------------------------------------------------------
 
 struct Executor::Impl {
     const Config&                config;
-    std::span<const BoundWeight> bound;
+    WeightTable                  table;
     cudaStream_t                 stream;
     Device                       dev;
     CudaExecutionView            view;
+    // The vision tower's device context when it is not this executor's device (null: the same), its
+    // device and the stream its work is ordered on.
+    DeviceContext*               vctx;
+    Device                       vdev;
+    cudaStream_t                 vstream;
     std::int64_t in_q_stride = 0;
     int hidden, q_heads, head_dim, kv_heads, kvd, rel, window, vocab, unpadded, experts, top_k, width;
     float eps, softcap, scale;
@@ -399,24 +328,32 @@ struct Executor::Impl {
     Weight head_tiles;                      // head_mat over whole 128-row tiles (the matrix kernel's)
     bool moe_matrix_ok = true;              // every layer's expert banks have a matrix kernel
 
-    // The DSpark drafter (Config::dspark). The drafter's per-session caches live in the Session.
-    struct Spark {
-        const DSparkConfig* dc = nullptr;
-        std::vector<SparkLayer> layers;
-        const float *fuse = nullptr, *context_norm = nullptr, *final_norm = nullptr,
-                    *mask_embedding = nullptr, *joint = nullptr, *joint_bias = nullptr,
-                    *hidden_out = nullptr, *hidden_out_bias = nullptr;
-        const __nv_bfloat16* markov_embed = nullptr;   // [unpadded][rank]
-        std::vector<int> tap_after;  // per visit: the stored tap its output is, or -1
-        int taps = 0, block = 0;     // taps incl. the final hidden; rows of a draft block
-        // The target head folded through the drafter's output: M = head hidden_out (BF16
-        // [unpadded][rank]) and c = head hidden_out_bias (FP32 [unpadded]), computed once.
-        DeviceBuffer table_m, table_c;
-        DeviceBuffer stage;          // a draft call's i32 tokens | positions | sequences [block]
-        DeviceBuffer state, prev, drafts, confidence;
-        std::vector<std::int32_t> host;  // staging of stage
+    // The drafter's side when it runs on another device (RemoteDrafter): that device and stream, the
+    // weights it reads there, its arena, the row ids and positions it needs, and the link its taps
+    // travel over, with the slots they are exported into (this device) and land in (that one).
+    struct Remote {
+        DeviceContext* ctx = nullptr;
+        Device dev;
+        cudaStream_t stream = nullptr;
+        WeightTable table;
+        Weight embed_table;
+        Mat head_mat;
+        const float* embed_norm = nullptr;
+        DeviceBuffer identity, positions;     // drafter device: row ids, the injected rows' positions
+        DeviceBuffer backing;                 // the drafter's arena
+        std::optional<DeviceArena> ws;
+        std::array<DeviceBuffer, kTapSlots> exported;  // this device: [taps][plane] f32 of a call
+        std::array<DeviceBuffer, kTapSlots> received;  // drafter device: the same, after the link
+        std::unique_ptr<DeviceLink> link;
+        int slot = 0;                          // the slot the call being built exports into
+        int prefill_slot = 0;                  // the slot the next prompt chunk takes
     };
-    std::unique_ptr<Spark> spark;
+    std::unique_ptr<Remote> remote;
+
+    // The DSpark drafter (Config::dspark): local, on this device and stream, taking its scratch from
+    // chunk_ws, or on the remote device (`remote`) with its own arena. Its per-session caches live in
+    // the Session (DraftSession), on the drafter's device.
+    std::unique_ptr<Drafter> drafter;
 
     // Images (vision_capacity > 0, the most patches one image may have): the staging of an image
     // piece on its way into a chunk's states lives as long as the executor; the tower (over weights
@@ -457,9 +394,12 @@ struct Executor::Impl {
 
     Impl(const Config& cfg, std::span<const BoundWeight> weights, DeviceContext& device,
          cudaStream_t s, std::uint32_t max_context, bool mxfp8, std::uint32_t rows,
-         std::shared_ptr<const ResidualEdit> residual_edit, std::uint32_t vision_max_patches)
-        : config(cfg), bound(weights), stream(s), dev(device.device()),
-          view(device.execution_view()),
+         std::shared_ptr<const ResidualEdit> residual_edit, std::uint32_t vision_max_patches,
+         DeviceContext* vision_device, const RemoteDrafter* remote_drafter)
+        : config(cfg), table{weights}, stream(s), dev(device.device()),
+          view(device.execution_view()), vctx(vision_device),
+          vdev(vision_device ? vision_device->device() : device.device()),
+          vstream(vision_device ? vision_device->stream() : s),
           hidden(int(cfg.hidden_size)), q_heads(int(cfg.num_attention_heads)),
           head_dim(int(cfg.head_dim)), kv_heads(int(cfg.num_key_value_heads)),
           rel(int(cfg.attention.relative_taps)), window(int(cfg.sliding_window)),
@@ -536,9 +476,9 @@ struct Executor::Impl {
         f_final_query = f32("text/final_residual_query");
         f_final_norm  = f32("text/final_norm");
         st.cur = 0;  // the embedding lands in buffer 0 (reference embed)
-        if (config.dspark) { plan_spark(); }
+        if (config.dspark) { make_drafter(remote_drafter); }
         plan_chunk_space();
-        if (spark) { fold_head_into_table(); }
+        if (drafter && !remote) { drafter->attach(*chunk_ws); }
         if (vision_max_patches > 0) {
             if (!config.vision) {
                 throw std::invalid_argument("inkling2 executor: images need the model's vision tower");
@@ -548,19 +488,42 @@ struct Executor::Impl {
         }
     }
 
+    ~Impl() {
+        if (!remote) { return; }
+        try {
+            cudaStreamSynchronize(stream);
+            CudaDeviceScope scope(remote->dev);
+            cudaStreamSynchronize(remote->stream);
+            if (remote->link) { remote->link->synchronize(); }
+        } catch (...) {}
+    }
+
     // ---- The vision tower: bound over lent weights, scratch acquired per request ----------------
+
+    // Selects the vision device for the scope's duration when it is not the thread's.
+    [[nodiscard]] std::optional<CudaDeviceScope> vision_scope() const {
+        if (vctx == nullptr) { return std::nullopt; }
+        return std::optional<CudaDeviceScope>(std::in_place, vdev);
+    }
 
     void bind_vision(std::span<const BoundWeight> weights) {
         if (vision_capacity == 0) { throw std::logic_error("inkling2 executor: no vision capacity"); }
         if (tower) { throw std::logic_error("inkling2 executor: the vision tower is bound"); }
+        const auto scope = vision_scope();
         tower = std::make_unique<VisionTower>(*config.vision, weights, vision_capacity);
     }
 
     // The caller has finished every call that uses the tower's weights; the scratch goes first.
     void unbind_vision() noexcept {
-        if (tower || vision_scratch) { cudaStreamSynchronize(stream); }
-        vision_scratch.reset();
-        tower.reset();
+        try {
+            const auto scope = vision_scope();
+            if (tower || vision_scratch) { cudaStreamSynchronize(vstream); }
+            vision_scratch.reset();
+            tower.reset();
+        } catch (...) {
+            vision_scratch.reset();
+            tower.reset();
+        }
     }
 
     void acquire_vision_scratch(std::uint32_t patches) {
@@ -568,13 +531,14 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 vision scratch: patches outside the capacity");
         }
         if (vision_scratch) { throw std::logic_error("inkling2 executor: vision scratch is held"); }
+        const auto scope = vision_scope();
         const VisionConfig& vc = *config.vision;
         const std::size_t cells = std::size_t(patches) / (vc.merge_size * vc.merge_size);
         try {
             auto& s = vision_scratch.emplace();
-            s.backing  = DeviceBuffer(dev, VisionTower::workspace_bytes(vc, patches));
-            s.patches  = DeviceBuffer(dev, std::size_t(patches) * vc.patch_features() * 2);
-            s.rows     = DeviceBuffer(dev, cells * vc.text_hidden_size * 2);
+            s.backing  = DeviceBuffer(vdev, VisionTower::workspace_bytes(vc, patches));
+            s.patches  = DeviceBuffer(vdev, std::size_t(patches) * vc.patch_features() * 2);
+            s.rows     = DeviceBuffer(vdev, cells * vc.text_hidden_size * 2);
             s.capacity = patches;
             s.workspace.emplace(DeviceSpan{s.backing.data(), s.backing.size()});
         } catch (...) {
@@ -584,8 +548,13 @@ struct Executor::Impl {
     }
 
     void release_vision_scratch() noexcept {
-        if (vision_scratch) { cudaStreamSynchronize(stream); }
-        vision_scratch.reset();
+        try {
+            const auto scope = vision_scope();
+            if (vision_scratch) { cudaStreamSynchronize(vstream); }
+            vision_scratch.reset();
+        } catch (...) {
+            vision_scratch.reset();
+        }
     }
 
     std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
@@ -600,15 +569,16 @@ struct Executor::Impl {
             span > vc.max_image_tokens || rows.size() < std::size_t(span) * hidden) {
             throw std::invalid_argument("inkling2 encode_image: invalid image");
         }
+        const auto scope = vision_scope();
         VisionScratch& s = *vision_scratch;
         CUDA_CHECK(cudaMemcpyAsync(s.patches.data(), patches.data(), patches.size() * 2,
-                                   cudaMemcpyHostToDevice, stream));
+                                   cudaMemcpyHostToDevice, vstream));
         s.workspace->reset();
         tower->encode(static_cast<const __nv_bfloat16*>(s.patches.data()), grid_w, grid_h,
-                      static_cast<__nv_bfloat16*>(s.rows.data()), *s.workspace, stream);
+                      static_cast<__nv_bfloat16*>(s.rows.data()), *s.workspace, vstream);
         CUDA_CHECK(cudaMemcpyAsync(rows.data(), s.rows.data(), std::size_t(span) * hidden * 2,
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+                                   cudaMemcpyDeviceToHost, vstream));
+        CUDA_CHECK(cudaStreamSynchronize(vstream));
         return span;
     }
 
@@ -666,26 +636,7 @@ struct Executor::Impl {
         add(kern::attention_workspace_floats(int(vt), q_heads, std::max(splits_full, kSplitsSliding)) * 4);
         add(ops::gguf::vector_activation_bytes(width, int(vt * top_k)));
         add(vt * hidden * 8);
-        if (spark) {
-            // a call's drafter injection: the stored taps, the context mixes, their K/V rows
-            const DSparkConfig& dc = *spark->dc;
-            const std::size_t taps = std::size_t(spark->taps), layer_count = dc.num_hidden_layers;
-            add((taps - 1) * plane * 4);
-            add(layer_count * plane * 2);
-            add(T * 2 * kvd * 4);
-            // a draft block's pass over b rows
-            const std::size_t b = std::size_t(spark->block), dq = std::size_t(q_heads) * head_dim,
-                              w = dc.intermediate_size;
-            add(b * hidden * 4); add(ops::gguf::vector_activation_bytes(hidden, int(b)));
-            add(b * dq * 4); add(b * 2 * kvd * 4); add(ops::gguf::vector_activation_bytes(int(dq), int(b)));
-            add(b * hidden * 4); add(b * 2 * w * 4); add(b * w * 2);
-            add(ops::gguf::vector_activation_bytes(int(w), int(b)));
-            add(kern::attention_workspace_floats(int(b), q_heads, std::max(splits_full, kSparkSplits)) * 4);
-            add(b * hidden * 4); add(b * unpadded * 4);
-            add(ops::gguf::vector_activation_bytes(hidden, int(b) - 1));
-            add(kern::spark_step_floats(unpadded) * 4);
-            add(hidden * 2);
-        }
+        if (drafter && !remote) { sum += drafter->workspace_bytes(T); }
         // the widest projection call (products sharing one activation) and the head batch
         std::size_t project = 0;
         const auto shape = [](const Mat& m) {
@@ -702,11 +653,7 @@ struct Executor::Impl {
             widest({shape(p.output)}, int(T));
         }
         widest({head_shape}, int(hb));
-        if (spark) {
-            for (const SparkLayer& l : spark->layers) {
-                widest({shape(l.context_key), shape(l.context_value)}, int(T));
-            }
-        }
+        if (drafter && !remote) { project = std::max(project, drafter->projection_bytes(T)); }
         add(project);
         add(hb * head_n * 4);
         chunk_backing = DeviceBuffer(dev, sum);
@@ -722,36 +669,24 @@ struct Executor::Impl {
         }
     }
 
-    [[nodiscard]] const BoundWeight& find(std::string_view name) const {
-        for (const auto& bw : bound) { if (bw.name == name) { return bw; } }
-        throw std::invalid_argument(std::string("inkling2: missing weight ") + std::string(name));
-    }
+    [[nodiscard]] const BoundWeight& find(std::string_view name) const { return table.find(name); }
 
-    // The binder records one mathematical use per binding; adopt its policy verbatim.
     [[nodiscard]] static ops::WeightInput winput(const BoundWeight& bw) {
-        const auto& use = bw.uses.at(0);
-        return {bw.view, use.policy, use.activation_input_divisor};
+        return WeightTable::winput(bw);
     }
 
     // Optional direct FP32 tensor: per-stream QKV input norms exist only on full-attention
     // layers (measured: artifact ships them for layers 5/11/17/23 only); sliding layers
     // fall back to input_norm at use sites.
     [[nodiscard]] const float* f32_opt(std::string_view name) const {
-        for (const auto& bw : bound) { if (bw.name == name) { return f32(name); } }
+        for (const auto& bw : table.bound) { if (bw.name == name) { return f32(name); } }
         return nullptr;
     }
 
     // Direct FP32 tensor payload (norms, biases, small f32 tensors).
-    [[nodiscard]] const float* f32(std::string_view name) const {
-        const Tensor t = parameter_tensor(find(name));
-        if (t.dtype != DType::FP32) {
-            throw std::invalid_argument(std::string("inkling2: not fp32: ") + std::string(name));
-        }
-        return static_cast<const float*>(t.data);
-    }
+    [[nodiscard]] const float* f32(std::string_view name) const { return table.f32(name); }
 
-    Mat mat(std::string_view name) { return Mat{winput(find(name))}; }
-
+    Mat mat(std::string_view name) { return table.mat(name); }
     // The layer's routed experts for the fused decode path: every expert's gate rows are followed
     // by its up rows in one block run, so a single table entry per expert addresses both.
     void build_experts(LPlan& p, const std::string& mp) {
@@ -993,7 +928,7 @@ struct Executor::Impl {
         kern::MixArgs m = mix_args(c, f_final_query, 1);
         m.norm[0] = f_final_norm;
         Forms f   = ffn_forms(c);
-        if (!spark) { f.f32 = nullptr; }  // the drafter's last tap
+        if (!drafter) { f.f32 = nullptr; }  // the drafter's last tap
         apply(f, m.out, m.out_q, m.q8_stride, m.f32);
         return m;
     }
@@ -1046,12 +981,6 @@ struct Executor::Impl {
         kern::control_apply(ca, stream);
     }
 
-    [[nodiscard]] static kern::Q8Rows q8_columns(void* base, int k, int columns) {
-        auto* b = static_cast<std::uint8_t*>(base);
-        return {reinterpret_cast<std::int8_t*>(b),
-                reinterpret_cast<half2*>(b + ops::gguf::vector_activation_scales_offset(k, columns))};
-    }
-
     // One product: the matrix `mat` of the activation into FP32 rows `stride` apart from column `row`.
     struct Product {
         const Mat* mat;
@@ -1083,338 +1012,124 @@ struct Executor::Impl {
     }
 
 
-    // ---- The DSpark drafter --------------------------------------------------------------------
-
     // out[:, c] = W x_c for `columns` (at most eight) q8_1 columns x: FP32 columns `column_stride`
     // apart from row `row`; `rows` rows of the matrix (0: all).
     void vector_f32(const Mat& m, const void* xq, int columns, float* out, int column_stride,
                     int row = 0, int rows = 0) {
-        ops::gguf::VectorOutput o;
-        o.f32           = out + row;
-        o.column_stride = column_stride;
-        ops::gguf::vector_product(ops::detail::gguf_type(m.block.qtype), m.block.qdata,
-                                  block_row_bytes(m.block), rows != 0 ? rows : m.block.n,
-                                  m.block.k, xq, columns, o, stream);
+        vector_product_f32(m, xq, columns, out, column_stride, stream, row, rows);
     }
 
-    void plan_spark() {
-        const DSparkConfig& dc = *config.dspark;
-        if (int(dc.num_key_value_heads) != kv_heads || int(dc.head_dim) != head_dim ||
-            int(dc.num_attention_heads) != q_heads ||
-            dc.target_visits.size() > std::size_t(kern::kMaxSparkTaps) ||
-            dc.num_hidden_layers + 1 > std::uint32_t(kern::kMaxSparkMixes) ||
-            dc.block_size > kVerifyRows) {
+    // ---- The DSpark drafter: local, on this device and stream ----------------------------------
+
+    void make_drafter(const RemoteDrafter* spec) {
+        DrafterTarget target;
+        target.embed_table = &embed_table;
+        target.head_mat    = &head_mat;
+        target.embed_norm  = f_embed_norm;
+        target.visits      = visits.size();
+        for (const VPlan& vp : visits) { target.visit_restarts.push_back(vp.restart); }
+        target.hidden      = hidden;
+        target.q_heads     = q_heads;
+        target.head_dim    = head_dim;
+        target.kv_heads    = kv_heads;
+        target.unpadded    = unpadded;
+        target.eps         = eps;
+        target.softcap     = softcap;
+        target.splits_full = splits_full;
+        target.max_context = max_ctx;
+        if (spec != nullptr) {
+            make_remote_drafter(*spec, std::move(target));
+            return;
+        }
+        drafter = std::make_unique<Drafter>(
+            config, table, std::move(target),
+            DrafterRuntime{dev, view, stream, static_cast<const std::int32_t*>(identity.data())});
+    }
+
+    // The drafter on its own device: weights lent by the Program, its own arena, row ids and
+    // positions, and the link with the slots the taps cross it in. Runs under the drafter's device
+    // scope; everything allocated there is owned by `remote` or the Drafter.
+    void make_remote_drafter(const RemoteDrafter& spec, DrafterTarget target) {
+        if (spec.device == nullptr || spec.weights.empty()) {
+            throw std::invalid_argument("inkling2 executor: a remote drafter needs its device and weights");
+        }
+        if (spec.device->stream() == stream) {
             throw std::invalid_argument(
-                "inkling2: a drafter geometry outside the target's caches and kernels");
+                "inkling2 executor: a remote drafter has its own context and stream");
         }
-        auto d   = std::make_unique<Spark>();
-        d->dc    = &dc;
-        d->block = int(dc.block_size);
-        d->taps  = int(dc.target_visits.size());
-        d->tap_after.assign(visits.size(), -1);
-        for (int j = 0; j + 1 < d->taps; ++j) {
-            const std::uint32_t v = dc.target_visits[std::size_t(j)];
-            // A visit's input is the state the visit before it leaves, unless the visit restarts the
-            // core from the prelude's output.
-            if (v == 0 || v >= visits.size() || visits[v].restart) {
-                throw std::invalid_argument("inkling2: a drafter tap outside the implemented visits");
-            }
-            d->tap_after[v - 1] = j;
+        remote = std::make_unique<Remote>();
+        Remote& r  = *remote;
+        r.ctx      = spec.device;
+        r.dev      = spec.device->device();
+        r.stream   = spec.device->stream();
+        CudaDeviceScope scope(r.dev);
+        r.table       = WeightTable{spec.weights};
+        r.embed_table = native_weight(r.table.find("text/token_embedding").view);
+        r.head_mat    = r.table.mat("text/output_head");
+        r.embed_norm  = r.table.f32("text/embedding_norm");
+        std::vector<std::int32_t> id(std::max<std::size_t>(8, max_rows));
+        for (std::size_t i = 0; i < id.size(); ++i) { id[i] = std::int32_t(i); }
+        r.identity  = DeviceBuffer(r.dev, id.size() * 4);
+        r.positions = DeviceBuffer(r.dev, std::max<std::size_t>(8, max_rows) * 4);
+        cudaMemcpy(r.identity.data(), id.data(), id.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemset(r.positions.data(), 0, r.positions.size());
+        target.embed_table = &r.embed_table;
+        target.head_mat    = &r.head_mat;
+        target.embed_norm  = r.embed_norm;
+        drafter = std::make_unique<Drafter>(
+            config, r.table, std::move(target),
+            DrafterRuntime{r.dev, r.ctx->execution_view(), r.stream,
+                           static_cast<const std::int32_t*>(r.identity.data())});
+        // The drafter's arena: the sum of its pieces, as the primary's sums them for a local drafter.
+        std::size_t arena = drafter->workspace_bytes(max_rows);
+        arena += round_up(drafter->projection_bytes(max_rows), 256) + 256;
+        r.backing = DeviceBuffer(r.dev, arena);
+        cudaMemset(r.backing.data(), 0, r.backing.size());
+        r.ws.emplace(DeviceSpan{r.backing.data(), r.backing.size()});
+        drafter->attach(*r.ws);
+        const std::size_t slot_bytes = std::size_t(drafter->taps()) * max_rows * hidden * 4;
+        for (int s = 0; s < kTapSlots; ++s) {
+            r.received[std::size_t(s)] = DeviceBuffer(r.dev, slot_bytes);
         }
-        d->fuse            = f32("dspark/fuse");
-        d->context_norm    = f32("dspark/context_norm");
-        d->final_norm      = f32("dspark/final_norm");
-        d->mask_embedding  = f32("dspark/mask_embedding");
-        d->joint           = f32("dspark/joint");
-        d->joint_bias      = f32("dspark/joint_bias");
-        d->hidden_out      = f32("dspark/hidden_out");
-        d->hidden_out_bias = f32("dspark/hidden_out_bias");
-        const Tensor embed = parameter_tensor(find("dspark/markov_embed"));
-        if (embed.dtype != DType::BF16) {
-            throw std::invalid_argument("inkling2: the drafter's Markov embedding must be BF16");
+        for (int s = 0; s < kTapSlots; ++s) {
+            r.exported[std::size_t(s)] = DeviceBuffer(dev, slot_bytes);
+            r.exported[std::size_t(s)].fill(0);  // this device's memory: not memset under the drafter's device scope
         }
-        d->markov_embed = static_cast<const __nv_bfloat16*>(embed.data);
-        for (std::uint32_t i = 0; i < dc.num_hidden_layers; ++i) {
-            const std::string p = "dspark/layers/" + std::to_string(i) + "/", a = p + "attention/";
-            SparkLayer l;
-            l.query         = mat(a + "query");
-            l.key           = mat(a + "key");
-            l.value         = mat(a + "value");
-            l.output        = mat(a + "output");
-            l.context_key   = mat(a + "context_key");
-            l.context_value = mat(a + "context_value");
-            l.gate          = mat(p + "mlp/gate");
-            l.up            = mat(p + "mlp/up");
-            l.down          = mat(p + "mlp/down");
-            l.context_norm     = f32(p + "context_norm");
-            l.attention_norm   = f32(p + "attention_norm");
-            l.ffn_norm         = f32(p + "ffn_norm");
-            l.query_norm       = f32(a + "query_norm");
-            l.key_norm         = f32(a + "key_norm");
-            l.context_key_norm = f32(a + "context_key_norm");
-            l.full             = dc.full_attention[i];
-            d->layers.push_back(std::move(l));
-        }
-        const std::size_t rank = dc.markov_rank;
-        d->table_m    = DeviceBuffer(dev, std::size_t(unpadded) * rank * 2);
-        d->table_c    = DeviceBuffer(dev, std::size_t(unpadded) * 4);
-        d->stage      = DeviceBuffer(dev, std::size_t(3) * d->block * 4);
-        d->state      = DeviceBuffer(dev, rank * 4);
-        d->prev       = DeviceBuffer(dev, 4);
-        d->drafts     = DeviceBuffer(dev, std::size_t(d->block) * 4);
-        d->confidence = DeviceBuffer(dev, std::size_t(d->block) * 4);
-        d->host.resize(std::size_t(3) * d->block);
-        for (DeviceBuffer* b : {&d->table_m, &d->table_c, &d->stage,
-                                &d->state, &d->prev, &d->drafts, &d->confidence}) {
-            cudaMemset(b->data(), 0, b->size());
-        }
-        spark = std::move(d);
+        r.link = std::make_unique<DeviceLink>(spec.backend, DeviceLink::Endpoint{dev, stream},
+                                              DeviceLink::Endpoint{r.dev, r.stream}, slot_bytes,
+                                              kTapSlots);
     }
 
-    // The head's products of the recurrent correction, once: M = head hidden_out and c = head
-    // hidden_out_bias, from the head's rows decoded to FP32, in chunks of 1024 rows through
-    // transient buffers.
-    void fold_head_into_table() {
-        Spark& d       = *spark;
-        const int rank = int(d.dc->markov_rank), cols = rank + 1, chunk = 1024;
-        DeviceBuffer inputs(dev, std::size_t(cols) * hidden * 4), ids(dev, std::size_t(chunk) * 4),
-            rows(dev, std::size_t(chunk) * hidden * 4), out(dev, std::size_t(chunk) * cols * 4);
-        kern::spark_head_inputs(d.hidden_out, d.hidden_out_bias, hidden, rank,
-                                static_cast<float*>(inputs.data()), stream);
-        std::vector<std::int32_t> host(chunk);
-        for (int first = 0; first < unpadded; first += chunk) {
-            const int n = std::min(chunk, unpadded - first);
-            for (int i = 0; i < n; ++i) { host[i] = first + i; }
-            cudaMemcpyAsync(ids.data(), host.data(), std::size_t(n) * 4, cudaMemcpyHostToDevice, stream);
-            ops::gguf::dequantize_rows(ops::detail::gguf_type(head_mat.block.qtype),
-                                       head_mat.block.qdata, block_row_bytes(head_mat.block),
-                                       head_mat.block.k, static_cast<const std::int32_t*>(ids.data()), n,
-                                       static_cast<float*>(rows.data()), hidden, stream);
-            kern::gemm_f32(cols, n, hidden, static_cast<const float*>(inputs.data()),
-                           static_cast<const float*>(rows.data()), static_cast<float*>(out.data()),
-                           stream);
-            kern::spark_table(static_cast<const float*>(out.data()), n,
-                              static_cast<__nv_bfloat16*>(d.table_m.data()) + std::int64_t(first) * rank,
-                              static_cast<float*>(d.table_c.data()) + first, stream);
-            cudaStreamSynchronize(stream);  // before the host staging and the transient buffers go
-        }
+    // Before a call whose taps are exported: the slot it exports into, once the slot's previous send
+    // has read it. Outside any graph capture.
+    void remote_begin(int slot) {
+        remote->slot = slot;
+        remote->link->acquire(slot);
     }
 
-    // The mixes of a call's rows [0, n): taps -> the drafter's context mixes (BF16 rows `out` or q8_1
-    // rows `out_q`, layer by layer) and the recurrent head's context rows, into the session.
-    void spark_mix_taps(Session& session, const kern::Rows& rows, int n, const float* const* taps,
-                        const float* final_tap, __nv_bfloat16* out, kern::Q8Rows out_q,
-                        std::int64_t q8_stride) {
-        const Spark& d   = *spark;
-        const int layers = int(d.layers.size());
-        kern::SparkMixArgs ma;
-        ma.rows = rows;
-        for (int j = 0; j + 1 < d.taps; ++j) { ma.taps[j] = taps[j]; }
-        ma.taps[d.taps - 1] = final_tap;
-        ma.tap_count        = d.taps;
-        ma.fuse             = d.fuse;
-        for (int l = 0; l < layers; ++l) { ma.norm[l] = d.layers[l].context_norm; }
-        ma.norm[layers]  = d.context_norm;
-        ma.context_count = layers;
-        ma.hidden        = hidden;
-        ma.begin         = 0;
-        ma.end           = n;
-        ma.ring_begin    = std::max(0, n - kHistory);
-        ma.eps           = d.dc->rms_norm_eps;
-        ma.out           = out;
-        ma.out_q         = out_q;
-        ma.q8_stride     = q8_stride;
-        ma.ring          = static_cast<float*>(session.store->spark_contexts.data());
-        ma.seq_stride    = std::int64_t(kHistory) * hidden;
-        ma.slots         = kHistory;
-        kern::spark_mix(ma, stream);
-    }
-
-    // Layer `l`'s context keys and values of rows [0, n) (FP32 rows `kv`, [K; V] 2 * kvd wide) normed,
-    // rotated and stored at the rows' positions in the session's cache.
-    void spark_store_context(Session& session, std::size_t l, const kern::Rows& rows, int n, float* kv) {
-        const Spark& d = *spark;
-        kern::SparkRotateArgs ra;
-        ra.rows        = rows;
-        ra.x           = kv;
-        ra.stride      = 2 * kvd;
-        ra.heads       = kv_heads;
-        ra.begin       = d.layers[l].full ? 0 : std::max(0, n - int(d.dc->sliding_window));
-        ra.end         = n;
-        ra.norm        = d.layers[l].context_key_norm;
-        ra.eps         = d.dc->rms_norm_eps;
-        ra.theta       = d.dc->rope_theta;
-        ra.k_cache     = session.store->spark_k[l];
-        ra.v_cache     = session.store->spark_v[l];
-        ra.head_stride = session.store->spark_head_stride[l];
-        ra.seq_stride  = ra.head_stride * kv_heads;
-        ra.ring        = session.store->spark_ring[l];
-        kern::spark_rotate(ra, stream);
-    }
-
-    // After a call: its rows' taps (the stored ones in `taps`, planes apart; the final hidden in
-    // c.ffn_f32) into the drafter's context keys and values at the rows' positions and the head's
-    // context rows. Position-indexed writes: rows a later call over the same positions rewrites
-    // (a verification's rejected rows) leave nothing to undo.
-    void spark_inject(Session& session, const Call& c, const float* taps) {
-        const Spark& d   = *spark;
-        const int n      = c.t, layers = int(d.layers.size());
-        auto scope       = chunk_ws->scope();
-        const std::size_t q8_bytes = ops::gguf::vector_activation_bytes(hidden, n);
-        __nv_bfloat16* xb = c.chunk ? ws_bf16(std::size_t(layers) * c.plane) : nullptr;
-        auto* xq = c.chunk ? nullptr
-                           : static_cast<std::uint8_t*>(
-                                 chunk_ws->alloc_bytes(std::size_t(layers) * q8_bytes).data);
-        const float* rows_of_tap[kern::kMaxSparkTaps] = {};
-        for (int j = 0; j + 1 < d.taps; ++j) { rows_of_tap[j] = taps + std::size_t(j) * c.plane; }
-        spark_mix_taps(session, c.rows, n, rows_of_tap, c.ffn_f32, xb,
-                       c.chunk ? kern::Q8Rows{} : q8_columns(xq, hidden, n),
-                       c.chunk ? 0 : std::int64_t(q8_bytes));
-        float* kv = ws_f32(std::size_t(n) * 2 * kvd);
-        for (int l = 0; l < layers; ++l) {
-            const void* x = c.chunk ? static_cast<const void*>(xb + std::size_t(l) * c.plane)
-                                    : static_cast<const void*>(xq + std::size_t(l) * q8_bytes);
-            project(c, x, hidden,
-                    {{&d.layers[l].context_key, kv, 2 * kvd, 0},
-                     {&d.layers[l].context_value, kv, 2 * kvd, kvd}});
-            spark_store_context(session, std::size_t(l), c.rows, n, kv);
-        }
-    }
-
-    // One draft block over the staged rows (the anchor, then masks, at the next positions): the
-    // drafter's layers over the context and the block (every row seeing the anchor's window and the
-    // whole block), the final norm, the head's products of rows 1..k, then k steps of the recurrent
-    // head.
-    void spark_pass(Session& session, int k) {
-        Spark& d               = *spark;
-        const DSparkConfig& dc = *d.dc;
-        const int b = d.block, q = q_heads * head_dim, w = int(dc.intermediate_size);
-        const float deps = dc.rms_norm_eps;
-        auto scope       = chunk_ws->scope();
-        auto* tokens     = static_cast<std::int32_t*>(d.stage.data());
-        auto* positions  = tokens + b;
-        auto* sequences  = positions + b;
-        float* h         = ws_f32(std::size_t(b) * hidden);
+    // After a call's work is enqueued on the stream (outside any capture): its positions to the
+    // drafter's device, its taps over the link, and the injection on the drafter's stream.
+    void remote_send(Session& session, int t, bool chunk, int first) {
+        Remote& r = *remote;
+        const std::size_t plane = std::size_t(t) * hidden;
+        const int taps          = drafter->taps();
         {
-            const Tensor ids(tokens, dev, DType::I32, {1});
-            __nv_bfloat16* emb_data = ws_bf16(hidden);
-            Tensor emb(emb_data, dev, DType::BF16, {hidden, 1});
-            ops::embedding(ids, embed_table, emb, view);
-            row_to_f32(emb_data, hidden, h, hidden);
-            kern::rms_norm(h, f_embed_norm, hidden, 1, eps, nullptr, stream, {}, h);
+            CudaDeviceScope scope(r.dev);
+            CUDA_CHECK(cudaMemcpyAsync(r.positions.data(), host_rows.data() + max_rows,
+                                       std::size_t(t) * 4, cudaMemcpyHostToDevice, r.stream));
         }
-        for (int i = 1; i < b; ++i) {
-            cudaMemcpyAsync(h + std::int64_t(i) * hidden, d.mask_embedding, std::size_t(hidden) * 4,
-                            cudaMemcpyDeviceToDevice, stream);
-        }
+        r.link->send(r.slot, r.exported[std::size_t(r.slot)].data(),
+                     r.received[std::size_t(r.slot)].data(), std::size_t(taps) * plane * 4);
+        CudaDeviceScope scope(r.dev);
         kern::Rows rows;
-        rows.positions = positions;
-        rows.sequences = sequences;
-        rows.tokens    = b;
-        void* x_base          = chunk_ws->alloc_bytes(ops::gguf::vector_activation_bytes(hidden, b)).data;
-        const kern::Q8Rows x  = q8_columns(x_base, hidden, b);
-        float* qv             = ws_f32(std::size_t(b) * q);
-        float* kv             = ws_f32(std::size_t(b) * 2 * kvd);
-        void* attn_base       = chunk_ws->alloc_bytes(ops::gguf::vector_activation_bytes(q, b)).data;
-        const kern::Q8Rows attn = q8_columns(attn_base, q, b);
-        float* y              = ws_f32(std::size_t(b) * hidden);
-        float* gu             = ws_f32(std::size_t(b) * 2 * w);
-        __nv_bfloat16* mid    = ws_bf16(std::size_t(b) * w);
-        void* act             = chunk_ws->alloc_bytes(ops::gguf::vector_activation_bytes(w, b)).data;
-        float* partial        = ws_f32(kern::attention_workspace_floats(
-            b, q_heads, std::max(splits_full, kSparkSplits)));
-        for (std::size_t l = 0; l < d.layers.size(); ++l) {
-            const SparkLayer& sl = d.layers[l];
-            kern::rms_norm(h, sl.attention_norm, hidden, b, deps, nullptr, stream, x);
-            vector_f32(sl.query, x_base, b, qv, q);
-            vector_f32(sl.key, x_base, b, kv, 2 * kvd, 0);
-            vector_f32(sl.value, x_base, b, kv, 2 * kvd, kvd);
-            kern::SparkRotateArgs ra;
-            ra.rows   = rows;
-            ra.x      = qv;
-            ra.stride = q;
-            ra.heads  = q_heads;
-            ra.end    = b;
-            ra.norm   = sl.query_norm;
-            ra.eps    = deps;
-            ra.theta  = dc.rope_theta;
-            kern::spark_rotate(ra, stream);
-            ra.x           = kv;
-            ra.stride      = 2 * kvd;
-            ra.heads       = kv_heads;
-            ra.norm        = sl.key_norm;
-            ra.k_cache     = session.store->spark_k[l];
-            ra.v_cache     = session.store->spark_v[l];
-            ra.head_stride = session.store->spark_head_stride[l];
-            ra.seq_stride  = ra.head_stride * kv_heads;
-            ra.ring        = session.store->spark_ring[l];
-            kern::spark_rotate(ra, stream);
-            kern::AttentionArgs aa;
-            aa.rows        = rows;
-            aa.q           = qv;
-            aa.k_cache     = session.store->spark_k[l];
-            aa.v_cache     = session.store->spark_v[l];
-            aa.head_stride = session.store->spark_head_stride[l];
-            aa.seq_stride  = aa.head_stride * kv_heads;
-            aa.ring        = session.store->spark_ring[l];
-            aa.window      = sl.full ? 0 : int(dc.sliding_window) + b;
-            aa.query_heads = q_heads;
-            aa.kv_heads    = kv_heads;
-            aa.scale       = scale;
-            aa.splits      = sl.full ? splits_full : kSparkSplits;
-            aa.uniform     = true;
-            aa.partial     = partial;
-            aa.out_q       = attn;
-            kern::attention(aa, stream);
-            vector_f32(sl.output, attn_base, b, y, hidden);
-            kern::add_rows(h, y, hidden, hidden, b, stream);
-            kern::rms_norm(h, sl.ffn_norm, hidden, b, deps, nullptr, stream, x);
-            vector_f32(sl.gate, x_base, b, gu, 2 * w, 0);
-            vector_f32(sl.up, x_base, b, gu, 2 * w, w);
-            kern::silu_mul(gu, w, b, mid, stream);
-            ops::gguf::quantize_vector_activation(mid, w, b, nullptr, act, stream);
-            vector_f32(sl.down, act, b, y, hidden);
-            kern::add_rows(h, y, hidden, hidden, b, stream);
-        }
-        float* final_rows = ws_f32(std::size_t(b) * hidden);
-        kern::rms_norm(h, d.final_norm, hidden, b, deps, nullptr, stream, {}, final_rows);
-        // The head's products of the rows the k steps read (1..k), into their rows of `base`.
-        float* base        = ws_f32(std::size_t(b) * unpadded);
-        void* head_in_base = chunk_ws->alloc_bytes(ops::gguf::vector_activation_bytes(hidden, b - 1)).data;
-        kern::rms_norm(h + hidden, d.final_norm, hidden, k, deps, nullptr, stream,
-                       q8_columns(head_in_base, hidden, k));
-        vector_f32(head_mat, head_in_base, k, base + unpadded, unpadded, 0, unpadded);
-        float* scratch = ws_f32(kern::spark_step_floats(unpadded));
-        cudaMemsetAsync(d.state.data(), 0, d.state.size(), stream);
-        cudaMemcpyAsync(d.prev.data(), tokens, 4, cudaMemcpyDeviceToDevice, stream);
-        kern::SparkStepArgs sa;
-        sa.weight       = d.joint;
-        sa.bias         = d.joint_bias;
-        sa.embed        = d.markov_embed;
-        sa.hidden       = final_rows;
-        sa.ring         = static_cast<const float*>(session.store->spark_contexts.data());
-        sa.seq_stride   = std::int64_t(kHistory) * hidden;
-        sa.slots        = kHistory;
-        sa.positions    = positions;
-        sa.sequences    = sequences;
-        sa.base         = base;
-        sa.vocab_stride = unpadded;
-        sa.m            = static_cast<const __nv_bfloat16*>(d.table_m.data());
-        sa.c            = static_cast<const float*>(d.table_c.data());
-        sa.vocab        = unpadded;
-        sa.hidden_size  = hidden;
-        sa.cap          = softcap;
-        sa.state        = static_cast<float*>(d.state.data());
-        sa.prev         = static_cast<std::int32_t*>(d.prev.data());
-        sa.drafts       = static_cast<std::int32_t*>(d.drafts.data());
-        sa.confidence   = static_cast<float*>(d.confidence.data());
-        sa.joint        = scratch;
-        sa.logits       = scratch + 3 * dc.markov_rank;
-        sa.partials     = sa.logits + unpadded;
-        for (int i = 1; i <= k; ++i) {
-            sa.row = i;
-            kern::spark_step(sa, stream);
-        }
+        rows.positions = static_cast<const std::int32_t*>(r.positions.data());
+        rows.tokens    = t;
+        rows.chunk     = chunk;
+        rows.first     = first;
+        const auto* received = static_cast<const float*>(r.received[std::size_t(r.slot)].data());
+        drafter->inject(*session.draft_,
+                        {&rows, t, chunk, std::int64_t(plane), received,
+                         received + std::size_t(taps - 1) * plane});
     }
 
     [[nodiscard]] float* ws_f32(std::size_t n) {
@@ -1430,15 +1145,6 @@ struct Executor::Impl {
         const std::vector<ops::detail::GgufProduct> list(products);
         ops::detail::gguf_project(Tensor(const_cast<__nv_bfloat16*>(x), dev, DType::BF16, {k, t}),
                                   list, *chunk_ws, stream);
-    }
-    [[nodiscard]] static ops::detail::GgufProduct plane_product(const Weight& w, float* out,
-                                                                int plane_rows, int row = 0) {
-        ops::detail::GgufProduct p;
-        p.weight   = &w;
-        p.f32      = out;
-        p.f32_rows = plane_rows;
-        p.row      = row;
-        return p;
     }
 
     void visit(Session& session, std::size_t v, Call& c);
@@ -1952,20 +1658,30 @@ void Executor::Impl::run_call(Session& session, Call& c, std::span<const ImageRo
                              c.state[0] + std::int64_t(piece.row) * hidden, stream);
         }
     }
-    float* taps = spark ? ws_f32(std::size_t(spark->taps - 1) * std::size_t(c.plane)) : nullptr;
+    // A drafter's taps: workspace for a local one, the call's export slot for a remote one.
+    float* taps = nullptr;
+    if (drafter) {
+        taps = remote ? static_cast<float*>(remote->exported[std::size_t(remote->slot)].data())
+                      : ws_f32(std::size_t(drafter->taps() - 1) * std::size_t(c.plane));
+    }
     for (std::size_t v = 0; v < visits.size(); ++v) {
         visit(session, v, c);
         if (state_probe) {
             cudaStreamSynchronize(stream);
             state_probe(EditSite::Residual, v, c.state[st.cur], std::size_t(t));
         }
-        if (spark && spark->tap_after[v] >= 0) {  // the state this visit leaves, a drafter tap
-            cudaMemcpyAsync(taps + std::size_t(spark->tap_after[v]) * std::size_t(c.plane),
+        if (drafter && drafter->tap_after(v) >= 0) {  // the state this visit leaves, a drafter tap
+            cudaMemcpyAsync(taps + std::size_t(drafter->tap_after(v)) * std::size_t(c.plane),
                             c.state[st.cur], std::size_t(c.plane) * 4, cudaMemcpyDeviceToDevice,
                             stream);
         }
     }
-    if (spark) { spark_inject(session, c, taps); }
+    if (drafter && remote) {  // the final hidden state, the last tap, after the stored ones
+        cudaMemcpyAsync(taps + std::size_t(drafter->taps() - 1) * std::size_t(c.plane), c.ffn_f32,
+                        std::size_t(c.plane) * 4, cudaMemcpyDeviceToDevice, stream);
+    } else if (drafter) {
+        drafter->inject(*session.draft_, {&c.rows, c.t, c.chunk, c.plane, taps, c.ffn_f32});
+    }
 }
 
 void Executor::Impl::run_chunk(Session& session, std::span<const std::uint32_t> tokens,
@@ -1977,7 +1693,12 @@ void Executor::Impl::run_chunk(Session& session, std::span<const std::uint32_t> 
     stage_rows(tokens, first);
     Call c;
     begin_call(c, t, true, int(first));
+    if (remote) {
+        remote_begin(remote->prefill_slot);
+        remote->prefill_slot = (remote->prefill_slot + 1) % kTapSlots;
+    }
     run_call(session, c, images);
+    if (remote) { remote_send(session, t, true, int(first)); }
     if (logits_from < std::size_t(t) + base_row) {
         head_chunk(c, int(std::max<std::size_t>(logits_from, base_row) - base_row), base_row,
                    last_chunk, sink);
@@ -2003,9 +1724,12 @@ void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> t
     stage_rows(tokens, first);
     Graph& graph = graphs[std::size_t(t - 1) + (with_argmax ? kVerifyRows : 0)];
     ++graph.calls;
+    // A remote drafter's taps are exported into slot 0 (baked into a captured graph) and sent after it.
+    if (remote) { remote_begin(0); }
     if (graph.ready && graph.session != session.id()) { graph.ready = false; }
     if (graph.ready) {
         graph.executable.launch(stream);
+        if (remote) { remote_send(session, t, false, 0); }
         return;
     }
     if (graphs_enabled && graph.calls >= 2) {
@@ -2018,9 +1742,11 @@ void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> t
         graph.ready   = true;
         graph.session = session.id();
         graph.executable.launch(stream);
+        if (remote) { remote_send(session, t, false, 0); }
         return;
     }
     decode_body(session, t, with_argmax);
+    if (remote) { remote_send(session, t, false, 0); }
 }
 
 // ---- public API ------------------------------------------------------------------------------
@@ -2029,26 +1755,39 @@ Executor::Executor(const Config& cfg, std::span<const BoundWeight> weights,
                    DeviceContext& device, cudaStream_t stream, std::uint32_t max_context,
                    bool mxfp8_kv, std::uint32_t max_rows,
                    std::shared_ptr<const ResidualEdit> residual_edit,
-                   std::uint32_t vision_max_patches)
+                   std::uint32_t vision_max_patches, DeviceContext* vision_device,
+                   const RemoteDrafter* remote_drafter)
     : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, mxfp8_kv, max_rows,
-                                  std::move(residual_edit), vision_max_patches)) {}
+                                  std::move(residual_edit), vision_max_patches, vision_device,
+                                  remote_drafter)) {}
 
 Executor::~Executor() = default;
 
 std::unique_ptr<Session> Executor::make_session() const {
-    return std::make_unique<Session>(impl->config, impl->dev, impl->visits.size(), impl->max_ctx,
-                                     impl->mxfp8_kv, impl->max_rows);
+    Impl& im     = *impl;
+    auto session = std::make_unique<Session>(im.config, im.dev, im.visits.size(), im.max_ctx,
+                                             im.mxfp8_kv, im.max_rows, !im.remote);
+    if (im.remote) {
+        CudaDeviceScope scope(im.remote->dev);
+        session->draft_ = std::make_unique<DraftSession>(im.config, im.remote->dev, im.max_ctx);
+    }
+    return session;
 }
 
 void Executor::reset(Session& session) {
     Session::Storage& store = *session.store;
     // The state a new Session starts from: every plane and history zero. The planes, and so the
     // captured decode graph that addresses them, stay.
-    for (DeviceBuffer* buffer : {&store.kv_planes, &store.history, &store.kv_quant, &store.spark_kv,
-                                 &store.spark_contexts}) {
+    for (DeviceBuffer* buffer : {&store.kv_planes, &store.history, &store.kv_quant}) {
         if (buffer->size() != 0) {
             cudaMemsetAsync(buffer->data(), 0, buffer->size(), impl->stream);
         }
+    }
+    if (session.draft_ && impl->remote) {
+        CudaDeviceScope scope(impl->remote->dev);
+        session.draft_->reset(impl->remote->stream);
+    } else if (session.draft_) {
+        session.draft_->reset(impl->stream);
     }
     session.length_ = 0;
     impl->verified_rows = 0;
@@ -2186,39 +1925,35 @@ std::uint32_t Executor::visit_layer(std::size_t visit) const { return impl->visi
 std::size_t Executor::visit_count() const noexcept { return impl->visits.size(); }
 
 std::uint32_t Executor::draft_width() const noexcept {
-    return impl->spark ? std::uint32_t(impl->spark->block - 1) : 0;
+    return impl->drafter ? impl->drafter->draft_width() : 0;
 }
 
 void Executor::draft(Session& session, std::int32_t anchor, std::span<std::int32_t> drafts,
                      std::span<float> confidence) {
     Impl& im = *impl;
-    if (!im.spark) { throw std::logic_error("inkling2: an executor without the DSpark drafter"); }
-    Impl::Spark& d = *im.spark;
-    const int b = d.block, k = int(drafts.size());
-    if (k < 1 || k > b - 1 || confidence.size() != drafts.size()) {
-        throw std::invalid_argument("inkling2 draft: 1 to block - 1 drafts and their confidences");
+    if (!im.drafter) { throw std::logic_error("inkling2: an executor without the DSpark drafter"); }
+    if (im.remote) {
+        CudaDeviceScope scope(im.remote->dev);
+        im.drafter->draft(*session.draft_, anchor, session.length(), drafts, confidence);
+        return;
     }
-    if (anchor < 0 || anchor >= im.unpadded) {
-        throw std::invalid_argument("inkling2 draft: the anchor is outside the vocabulary");
+    im.drafter->draft(*session.draft_, anchor, session.length(), drafts, confidence);
+}
+
+bool Executor::drafter_remote() const noexcept { return impl->remote != nullptr; }
+
+void Executor::synchronize_drafter() {
+    Impl& im = *impl;
+    if (!im.remote) { return; }
+    im.remote->link->synchronize();
+    CudaDeviceScope scope(im.remote->dev);
+    const cudaError_t error = cudaStreamSynchronize(im.remote->stream);
+    if (error != cudaSuccess) {
+        (void)cudaGetLastError();
+        throw std::runtime_error("the DSpark drafter failed on device " +
+                                 std::to_string(im.remote->dev.index()) + ": " + cudaGetErrorName(error) +
+                                 ": " + cudaGetErrorString(error));
     }
-    const std::uint32_t first = session.length();
-    if (first == 0 || first + std::uint32_t(b) > im.max_ctx) {
-        throw std::invalid_argument(
-            "inkling2 draft: a block needs a committed token before it and room in the context");
-    }
-    for (int i = 0; i < b; ++i) {
-        d.host[std::size_t(i)]         = i == 0 ? anchor : 0;
-        d.host[std::size_t(b + i)]     = std::int32_t(first) + i;
-        d.host[std::size_t(2 * b + i)] = 0;
-    }
-    cudaMemcpyAsync(d.stage.data(), d.host.data(), d.host.size() * 4, cudaMemcpyHostToDevice,
-                    im.stream);
-    im.spark_pass(session, k);
-    cudaMemcpyAsync(drafts.data(), d.drafts.data(), std::size_t(k) * 4, cudaMemcpyDeviceToHost,
-                    im.stream);
-    cudaMemcpyAsync(confidence.data(), d.confidence.data(), std::size_t(k) * 4,
-                    cudaMemcpyDeviceToHost, im.stream);
-    cudaStreamSynchronize(im.stream);
 }
 
 } // namespace ninfer::models::inkling2::execution

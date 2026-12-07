@@ -71,7 +71,7 @@ https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)
    best-quantized-official weights**, which is exactly the Strata method's win — and SC117's
    published ΔPPL (+0.70 %) is a sane prior for what the edit costs.
 3. Decision input for when the engine line is clean: choose between (i) Unbound-bf16 → our ladder
-   (owner's Option 1), and (ii) official-bf16 → our ladder + rank-1 uncensor (built-time or
+   (the owner's Option 1), and (ii) official-bf16 → our ladder + rank-1 uncensor (built-time or
    runtime). A cheap discriminator first: diff nokeep Unbound v2 vs official bf16 and check
    whether Unbound is also rank-1-on-wo_ud-shaped (then (i) and (ii) converge) or a wider edit
    (then (ii) needs SC117's method re-derived, and the Unbound-vs-SC117 behavioral A/B becomes

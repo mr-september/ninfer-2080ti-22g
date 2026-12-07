@@ -106,3 +106,7 @@ if(NOT WIN32)
     cudaEventRecord cudaMemcpyAsync cudaMemcpyBatchAsync cudaStreamSynchronize cudaStreamWaitEvent
     cudaFree cudaFreeHost)
 endif()
+
+ninfer_add_test(ninfer_device_link_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_link.cu"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_device_link_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

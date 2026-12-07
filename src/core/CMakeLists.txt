@@ -20,6 +20,7 @@ add_library(ninfer_core ${NINFER_LIBRARY_TYPE}
   transfer.cpp
   transfer.cu
   device.cu
+  device_link.cpp
   device_memory.cpp
   dtype.cpp
   nf4.cpp

@@ -6,6 +6,9 @@
 #include "models/inkling2/program/internal.h"
 #include "runtime/engine/kv_capacity.h"
 
+#include "ninfer/memory_errors.h"
+
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -23,7 +26,8 @@ Startup::Startup(const artifact::Reader& reader, const EngineOptions& options, D
         throw std::invalid_argument("Inkling-2 drafts with its DSpark drafter only (--spec dspark)");
     if (speculative.backend == SpeculativeBackend::None && speculative.draft_tokens != 0)
         throw std::invalid_argument("draft_tokens requires the DSpark drafter");
-    source_.emplace(plan_load(reader_, selection_));
+    drafter_off_device_ = detail::drafter_off_device(options);
+    source_.emplace(plan_load(reader_, selection_, drafter_off_device_));
     profile = execution::describe_model(*source_);
     if (speculative.backend == SpeculativeBackend::DSpark) {
         const std::uint32_t chunk = options.prefill_chunk ? options.prefill_chunk : execution::kPrefillChunk;
@@ -36,16 +40,106 @@ Startup::Startup(const artifact::Reader& reader, const EngineOptions& options, D
         if (chunk < speculative.draft_tokens + 1)
             throw std::invalid_argument("prefill_chunk must hold the anchor and the drafts");
     }
+    const std::size_t headroom =
+        std::max(kDefaultKvCapacityHeadroomBytes, options.kv_capacity.automatic_headroom_bytes);
+    if (detail::vision_off_device(options)) {
+        sidecar_for(*options.vision_device, "--vision-device", headroom);
+    }
+    if (drafter_off_device_) { sidecar_for(*options.dspark_device, "--dspark-device", headroom); }
     placements_.push_back(
         {WeightPlacement::Resident, source_->placement(device).device_capacity_bytes});
 }
 
-std::optional<Startup::ExecutionPlan> Startup::plan(DeviceContext&, const EngineOptions& options,
+Startup::Sidecar& Startup::sidecar_for(int ordinal, const char* role, std::size_t headroom) {
+    auto& slot = sidecars_[ordinal];
+    if (slot) { return *slot; }
+    const DeviceDescription description = describe_device(ordinal, role);
+    // The context first: its scheduling flags can be set only before anything touches the device.
+    auto context = std::make_shared<SidecarDevice>(ordinal);
+    slot.reset(new Sidecar{description, std::move(context),
+                           runtime::sidecar_budget(Device::cuda(ordinal), headroom)});
+    return *slot;
+}
+
+std::vector<detail::SidecarPlan> Startup::sidecar_plans(DeviceContext& primary,
+                                                        const EngineOptions& options,
+                                                        std::uint32_t chunk) const {
+    std::map<int, detail::SidecarPlan> plans;
+    const auto plan_for = [&](int ordinal) -> detail::SidecarPlan& {
+        auto it = plans.find(ordinal);
+        if (it != plans.end()) { return it->second; }
+        const Sidecar& side = *sidecars_.at(ordinal);
+        detail::SidecarPlan p;
+        p.device         = side.description;
+        p.context        = side.context;
+        p.initial        = device_memory_snapshot(Device::cuda(ordinal));
+        p.budget_bytes   = side.budget.limit();
+        p.headroom_bytes = side.budget.headroom();
+        return plans.emplace(ordinal, std::move(p)).first->second;
+    };
+    std::map<int, std::string> detail_text;
+    if (detail::vision_off_device(options)) {
+        detail::SidecarPlan& p = plan_for(*options.vision_device);
+        const detail::VisionPlanBytes bytes = detail::vision_plan_bytes(*profile, options, chunk);
+        p.vision = true;
+        p.on_demand_bytes += bytes.weights + bytes.scratch;
+        if (bytes.pinned) { p.reserved_bytes += bytes.weights + bytes.scratch; }
+        detail_text[p.device.ordinal] += (detail_text[p.device.ordinal].empty() ? "" : ", ") +
+                                         std::string("the pinned vision tower needs ") +
+                                         std::to_string(bytes.pinned ? bytes.weights + bytes.scratch : 0);
+    }
+    if (drafter_off_device_) {
+        detail::SidecarPlan& p = plan_for(*options.dspark_device);
+        const std::uint32_t kv = detail::kv_page_groups(options.max_context) * kKvPageTokens;
+        const auto remote = execution::remote_drafter_plan(profile->config, kv, chunk);
+        const std::size_t drafter = profile->drafter_component_bytes + remote.drafter_device_bytes();
+        p.drafter = true;
+        p.reserved_bytes += drafter;
+        detail_text[p.device.ordinal] += (detail_text[p.device.ordinal].empty() ? "" : ", ") +
+            std::string("the drafter needs ") + std::to_string(drafter) + " bytes (weights, embedding and head " +
+            std::to_string(profile->drafter_component_bytes) + ", folded head " + std::to_string(remote.tables) +
+            ", context K/V " + std::to_string(remote.session) + ", workspace " + std::to_string(remote.workspace) +
+            ", tap slots " + std::to_string(remote.receive) + ", other " + std::to_string(remote.other) + ")";
+    }
+    std::vector<detail::SidecarPlan> out;
+    for (auto& [ordinal, p] : plans) {
+        p.components = std::string(p.drafter ? "dspark" : "") + (p.drafter && p.vision ? ", " : "") +
+                       (p.vision ? "vision" : "");
+        const std::size_t available = sidecars_.at(ordinal)->budget.available(
+            device_memory_snapshot(Device::cuda(ordinal)));
+        if (p.reserved_bytes > available) {
+            const char* flag = p.drafter && p.vision ? "--dspark-device and --vision-device"
+                               : p.drafter           ? "--dspark-device"
+                                                     : "--vision-device";
+            throw DeviceMemoryError(
+                std::string(flag) + " " + std::to_string(ordinal) + " (" + p.device.name + ", " +
+                p.device.pci_bus_id + "): " + std::to_string(p.reserved_bytes) +
+                " bytes are needed at startup (" + detail_text[ordinal] + "), the device budget of " +
+                std::to_string(p.budget_bytes) + " bytes leaves " + std::to_string(available) +
+                " after " + std::to_string(p.headroom_bytes) + " bytes of headroom");
+        }
+        p.planned_slack_bytes = p.budget_bytes - p.headroom_bytes - p.reserved_bytes;
+        out.push_back(std::move(p));
+    }
+    if (drafter_off_device_ && !link_probe_) {
+        const Sidecar& side = *sidecars_.at(*options.dspark_device);
+        link_probe_ = probe_device_link({primary.device(), primary.stream()},
+                                        {side.context->context().device(), side.context->context().stream()},
+                                        options.device_link);
+    }
+    return out;
+}
+
+std::optional<Startup::ExecutionPlan> Startup::plan(DeviceContext& primary, const EngineOptions& options,
                                                     WeightPlacement placement,
                                                     std::size_t available) const {
     if (placement != WeightPlacement::Resident) return {};
     const std::uint32_t chunk = options.prefill_chunk ? options.prefill_chunk : execution::kPrefillChunk;
     auto planner              = make_sequence_planner(profile, options, chunk);
+    if (!sidecars_.empty()) {
+        auto plans = sidecar_plans(primary, options, chunk);
+        planner.place_sidecars(std::move(plans), link_probe_);
+    }
     const auto curve          = planner.capacity_curve();
     auto policy                     = options.kv_capacity;
     policy.automatic_headroom_bytes = 0;
@@ -66,7 +160,7 @@ std::unique_ptr<Model> Startup::materialize(DeviceContext& device, WeightPlaceme
                                             const StartupObserver& observer) {
     if (placement != WeightPlacement::Resident)
         throw std::invalid_argument("Inkling-2 weights are resident only");
-    if (!source_) source_.emplace(plan_load(reader_, selection_));
+    if (!source_) source_.emplace(plan_load(reader_, selection_, drafter_off_device_));
     auto resolved = resolve_load(std::move(*source_), device.device());
     source_.reset();
     return materialize_model(std::move(resolved), device, &observer);

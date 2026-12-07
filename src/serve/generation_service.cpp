@@ -360,6 +360,9 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.kv_cache                 = options_.kv_cache;
     engine_options.residual_edit            = options_.residual_edit;
     engine_options.enable_vision            = options_.enable_vision;
+    engine_options.vision_device            = options_.vision_device;
+    engine_options.dspark_device            = options_.dspark_device;
+    engine_options.device_link              = options_.device_link;
     engine_options.vision_max_item_tokens   = options_.vision_max_item_tokens;
     engine_options.vision_idle_timeout_ms   = options_.vision_idle_timeout_ms;
     engine_options.use_cuda_graph           = options_.use_cuda_graph;

@@ -3,7 +3,7 @@ from transformers import AutoTokenizer
 
 BASE = 'http://127.0.0.1:8191/v1'
 MODEL = 'inkling-2-mini'
-tok = AutoTokenizer.from_pretrained('<path>')
+tok = AutoTokenizer.from_pretrained('<donor>/models/inkling2/hf')
 prompts = json.load(open('prompts.json'))
 
 def post(path, payload):

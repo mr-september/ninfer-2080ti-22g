@@ -30,10 +30,16 @@
 // --decode-prompt runs the oracle's prompt through decode steps rather than a prefill.
 // --no-dspark loads the artifact without the drafter (the decode timing of --bench only).
 // --residual-edit FILE runs the executor with that rank-1 residual edit.
+// --remote-drafter N runs the drafter on device N (the same device as the executor is allowed: a second
+//                    context and stream of it, so everything but the cross-device pieces is exercised),
+//                    its inputs travelling over --link host (default) or peer.
+// --drafts-out FILE  writes every draft the --verify-check pass computes (position, ids, confidence
+//                    bits) to FILE: a local and a remote run of the same seed must give identical files.
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "models/inkling2/execution/executor.h"
 #include "models/inkling2/load.h"
+#include "models/inkling2/load/bindings.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -44,6 +50,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
+#include <optional>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -115,6 +123,9 @@ int main(int argc, char** argv) {
         std::string oracle, acceptance, bench, verify_check, verify_bench;
         std::filesystem::path edit_path;
         bool dspark = true, decode_prompt = false, poison = false;
+        int remote_device = -1;
+        DeviceLinkBackend link_backend = DeviceLinkBackend::HostStaged;
+        std::string drafts_out_path;
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
             const auto value         = [&] {
@@ -135,6 +146,9 @@ int main(int argc, char** argv) {
             else if (option == "--tokens") { tokens_limit = std::stoul(value()); }
             else if (option == "--prompt-round") { prompt_round = std::stoul(value()); }
             else if (option == "--residual-edit") { edit_path = value(); }
+            else if (option == "--remote-drafter") { remote_device = std::stoi(value()); }
+            else if (option == "--link") { link_backend = value() == "peer" ? DeviceLinkBackend::Peer : DeviceLinkBackend::HostStaged; }
+            else if (option == "--drafts-out") { drafts_out_path = value(); }
             else if (option == "--no-dspark") { dspark = false; }
             else if (option == "--poison") { poison = true; }
             else if (option == "--decode-prompt") { decode_prompt = true; }
@@ -146,17 +160,28 @@ int main(int argc, char** argv) {
         artifact::Reader reader(artifact);
         models::LoadOptions load;
         if (dspark) { load.speculative = SpeculativeBackend::DSpark; }
-        auto plan = models::inkling2::plan_load(reader, load);
+        auto plan = models::inkling2::plan_load(reader, load, remote_device >= 0);
         const models::inkling2::Config config = plan.config();
         const auto model = models::inkling2::materialize_model(
             models::inkling2::resolve_load(std::move(plan), device.device()), device);
+        std::unique_ptr<SidecarDevice> side;
+        std::optional<models::ComponentWeights> drafter_weights;
+        std::optional<exec::RemoteDrafter> remote;
+        if (remote_device >= 0) {
+            side = std::make_unique<SidecarDevice>(remote_device);
+            drafter_weights.emplace(*model->drafter_source(),
+                                    models::inkling2::loading::drafter_binder(config, *config.dspark),
+                                    models::inkling2::loading::drafter_tail(config));
+            drafter_weights->load(side->context());
+            remote = exec::RemoteDrafter{&side->context(), drafter_weights->weights(), link_backend};
+        }
         std::shared_ptr<const models::inkling2::ResidualEdit> edit;
         if (!edit_path.empty()) {
             edit = std::make_shared<const models::inkling2::ResidualEdit>(
                 models::inkling2::read_residual_edit(edit_path, config));
         }
         exec::Executor executor(config, model->weight_data(), device, device.stream(), context,
-                                true, rows, edit);
+                                true, rows, edit, 0, nullptr, remote ? &*remote : nullptr);
         const std::size_t vocab = config.unpadded_vocab_size;
         std::vector<__nv_bfloat16> logits(vocab);
         const auto greedy = [&] {
@@ -358,10 +383,21 @@ int main(int argc, char** argv) {
                 std::vector<float> confidence;
             };
             std::vector<Reference> ref(n + 1);
+            std::optional<std::ofstream> drafts_out;
+            if (!drafts_out_path.empty()) { drafts_out.emplace(drafts_out_path); }
             const auto draft_at = [&](exec::Session& session, std::size_t at, Reference& out) {
                 out.drafts.assign(width, 0);
                 out.confidence.assign(width, 0.0f);
                 executor.draft(session, std::int32_t(ids[at]), out.drafts, out.confidence);
+                if (drafts_out) {
+                    *drafts_out << at;
+                    for (std::uint32_t i = 0; i < width; ++i) {
+                        std::uint32_t bits = 0;
+                        std::memcpy(&bits, &out.confidence[i], 4);
+                        *drafts_out << ' ' << out.drafts[i] << ':' << std::hex << bits << std::dec;
+                    }
+                    *drafts_out << '\n';
+                }
             };
             {   // the reference: one decode step per position, the drafts at every length
                 auto session = executor.make_session();

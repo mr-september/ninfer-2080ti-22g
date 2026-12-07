@@ -1,7 +1,7 @@
 # Inkling-2-Mini sm_75 port — memory ledger
 
-Source: `<path>` (17,782,517,280 bytes, GGUF v3, 704 tensors, 63 kv).
-Adapter under inspection: `<local path>`.
+Source: `<models>/Inkling-2-Mini-Unbound-v2-Q4_K_M.gguf` (17,782,517,280 bytes, GGUF v3, 704 tensors, 63 kv).
+Adapter under inspection: `<scratch>/basalt/src/models/inkling2/meta.hpp`.
 
 ## Key-prefix mismatch (measured, not assumed)
 
@@ -9,7 +9,7 @@ Adapter under inspection: `<local path>`.
 - The file stores keys with prefix `inkling2_loop.*` (e.g. `inkling2_loop.block_count`) and `general.architecture == "inkling2_loop"`.
 - Consequence: `validate_meta()` as written returns `"architecture is 'inkling2_loop', this adapter requires 'inkling2'"` — it never reaches the per-key checks. UNVERIFIED by execution (no C++ build run in this session); the string mismatch is directly read from both files.
 - `describe_meta()` would return all-zero `n_layers`/`n_embd`/`n_expert`/`n_ff_exp`/`context_length` (all keys missing under `inkling2.*`).
-- Conversion JSON `<path>` confirms `model_type: "inkling2"` for the ninfer artifact (different namespace than the GGUF's `inkling2_loop`).
+- Conversion JSON `<donor>/models/Inkling-2-Mini-Unbound-v2-Q4_K_M-ninfer-v3.ninfer.conversion.json` confirms `model_type: "inkling2"` for the ninfer artifact (different namespace than the GGUF's `inkling2_loop`).
 
 ## Measured geometry (from GGUF, not assumed)
 
@@ -125,9 +125,9 @@ Assumed (not in file, marked):
 
 ## Not in GGUF (separate files)
 
-- Vision encoder (`Inkling2VisionModel`, hidden 1024, 23 layers, 16 heads, patch 20, adapter_merge 2, projection_hidden_dim 4096, posemb_grid 32, text_hidden 2304, intermediate 4096, rope_theta 10000, max_image_tokens 4096, image_token_id 200054): in conversion JSON + `<path>` (345,910,944 bytes). NOT in the main GGUF (no vision tensors).
-- DSpark (`Inkling2DSpark`, 3 layers, 24 heads, 8 kv heads, head_dim 128, intermediate 9216, block_size 8, markov_rank 256, sliding_window 1024, rope_theta 1e6, layer_types sliding/full/sliding, target_layer_ids 5/23/41/48, mask_token_id 0): in conversion JSON + `<path>` (402,278,560 bytes). NOT in the main GGUF.
-- `<path>` — not examined (not needed for text-only geometry).
+- Vision encoder (`Inkling2VisionModel`, hidden 1024, 23 layers, 16 heads, patch 20, adapter_merge 2, projection_hidden_dim 4096, posemb_grid 32, text_hidden 2304, intermediate 4096, rope_theta 10000, max_image_tokens 4096, image_token_id 200054): in conversion JSON + `<donor>/models/inkling2/mmproj-Inkling-2-Mini-Q8_0.gguf` (345,910,944 bytes). NOT in the main GGUF (no vision tensors).
+- DSpark (`Inkling2DSpark`, 3 layers, 24 heads, 8 kv heads, head_dim 128, intermediate 9216, block_size 8, markov_rank 256, sliding_window 1024, rope_theta 1e6, layer_types sliding/full/sliding, target_layer_ids 5/23/41/48, mask_token_id 0): in conversion JSON + `<donor>/models/inkling2/dspark-Inkling-2-Mini-Q8_0.gguf` (402,278,560 bytes). NOT in the main GGUF.
+- `<donor>/models/inkling2/hf/` — not examined (not needed for text-only geometry).
 
 ---
 

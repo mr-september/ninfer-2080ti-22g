@@ -14,7 +14,6 @@ namespace {
 // Zero bytes after every GGUF block weight: the integer matrix kernels read whole 256-value steps,
 // so rows whose width is not one (the experts' 1152-wide down rows) read up to 128 values past
 // their end; the last row of an object reads into this tail instead of its neighbour.
-constexpr std::size_t kRowTail = 512;
 } // namespace
 
 struct LoadPlan::Impl {
@@ -27,6 +26,7 @@ struct LoadPlan::Impl {
     qwen::FrontendResources resources;
     InstanceInfo info;
     std::optional<ComponentSource> vision;
+    std::optional<ComponentSource> drafter; // the drafter off the main device: not in the Model's backing
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -45,7 +45,9 @@ const qwen::FrontendResources& LoadPlan::resources() const { return impl_->resou
 
 const std::optional<ComponentSource>& LoadPlan::vision_source() const { return impl_->vision; }
 
-LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
+const std::optional<ComponentSource>& LoadPlan::drafter_source() const { return impl_->drafter; }
+
+LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options, bool drafter_off_device) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->reader  = &reader;
     out->options = options;
@@ -60,8 +62,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         }
         out->config.dspark =
             dspark_config_from_directory(reader.directory(), out->config);
-        out->weights.dspark =
-            loading::bind_dspark(bindings, out->config, *out->config.dspark);
+        if (drafter_off_device) {
+            // The drafter, with the embedding table and head it reads, is a component of the
+            // device it runs on: the Program loads it there, so only its size is planned here.
+            out->drafter = describe_component(
+                reader, loading::drafter_binder(out->config, *out->config.dspark),
+                loading::drafter_tail(out->config));
+        } else {
+            out->weights.dspark =
+                loading::bind_dspark(bindings, out->config, *out->config.dspark);
+        }
     } else if (options.speculative != SpeculativeBackend::None) {
         throw std::invalid_argument("Inkling-2 drafts with its DSpark drafter only");
     }
@@ -91,7 +101,7 @@ artifact::MaterializationPlan LoadPlan::placement(Device cuda) const {
     for (std::size_t i = 0; i < impl_->pending.size(); ++i) {
         for (const auto& part : impl_->pending[i].reference.binding.parts) {
             const auto format = impl_->reader->geometry(part.object).format;
-            std::size_t tail  = is_gguf(format) ? kRowTail : 0;
+            std::size_t tail  = is_gguf(format) ? loading::kGgufRowTailBytes : 0;
             if (i == impl_->weights.text.output_head.index && is_gguf(format)) {
                 // The head's rows are not a whole number of 128-row tiles: the matrix kernel's
                 // last tile reads up to 127 rows past the object.
@@ -128,7 +138,7 @@ std::unique_ptr<Model> materialize_model(ResolvedLoadPlan&& plan, DeviceContext&
     return std::unique_ptr<Model>(new Model(std::move(data->config), data->options,
                                             std::move(data->info),
                                             std::move(data->weights), std::move(bound),
-                                            std::move(data->resources), std::move(data->vision),
+                                            std::move(data->resources), std::move(data->vision), std::move(data->drafter),
                                             std::move(backing)));
 }
 

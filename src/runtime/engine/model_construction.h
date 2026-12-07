@@ -2,6 +2,7 @@
 
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/context_cache/context_cost.h"
+#include "models/registry.h"
 #include "models/inkling2/program/runtime_types.h"
 #include "models/qwen3_5/program/runtime_types.h"
 #include "models/qwen4_exp/program/runtime_types.h"
@@ -56,5 +57,11 @@ struct ConstructedModel {
 };
 
 [[nodiscard]] ConstructedModel construct_model(EngineOptions&, DeviceContext&);
+
+// Checks `vision_device` and `dspark_device` against the architecture and the other options and
+// against the visible devices (they must exist and be sm_75), and clears one that names the main
+// device (local placement). Throws std::invalid_argument; the drafter on another device is refused
+// as not implemented.
+void resolve_component_devices(EngineOptions&, models::Architecture);
 
 } // namespace ninfer::runtime

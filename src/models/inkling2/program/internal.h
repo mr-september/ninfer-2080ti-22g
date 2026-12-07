@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/device.h"
+#include "core/device_link.h"
 #include "models/inkling2/execution/profile.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/program/program.h"
@@ -10,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace ninfer::models::inkling2::detail {
@@ -28,6 +32,53 @@ inline constexpr std::size_t kExecutorScratchPerRowBytes = std::size_t(640) << 1
     return kExecutorScratchBaseBytes + std::size_t(chunk) * kExecutorScratchPerRowBytes;
 }
 
+// A device besides the main one that holds the vision tower, the DSpark drafter or both, with its own
+// budget. Numbers are those of the plan: `reserved_bytes` is held from startup (the drafter, a pinned
+// tower), `on_demand_bytes` is what the first request with an image loads (weights and the largest
+// image's scratch).
+struct SidecarPlan {
+    DeviceDescription device;
+    std::string components;   // "vision", "dspark" or "dspark, vision"
+    bool vision  = false;
+    bool drafter = false;
+    DeviceMemorySnapshot initial; // the device's memory when its budget was taken
+    // The device's context, created at startup before anything else touches the device (its
+    // scheduling flags can be set only then) and shared with the Program that runs on it.
+    std::shared_ptr<SidecarDevice> context;
+    std::size_t budget_bytes        = 0;
+    std::size_t headroom_bytes      = 0;
+    std::size_t reserved_bytes      = 0;
+    std::size_t on_demand_bytes     = 0;
+    std::size_t planned_slack_bytes = 0;
+};
+
+// What the vision tower takes on the device that holds it: the weights, the scratch of an image of
+// `max_patches` patches, and the staging of image rows into a prefill chunk, which always stays on
+// the main device.
+struct VisionPlanBytes {
+    std::uint32_t max_patches = 0;
+    bool pinned               = false;
+    std::size_t weights       = 0;
+    std::size_t scratch       = 0;
+    std::size_t stage         = 0;
+};
+
+// Requires `options.enable_vision` and a model with the tower.
+[[nodiscard]] VisionPlanBytes vision_plan_bytes(const execution::ModelProfile&,
+                                                const EngineOptions&, std::uint32_t chunk);
+
+// Whether the options put the DSpark drafter on a device other than the main one.
+[[nodiscard]] inline bool drafter_off_device(const EngineOptions& options) noexcept {
+    return options.speculative.backend == SpeculativeBackend::DSpark && options.dspark_device &&
+           *options.dspark_device != options.device;
+}
+
+// Whether the options put the vision tower on a device other than the main one.
+[[nodiscard]] inline bool vision_off_device(const EngineOptions& options) noexcept {
+    return options.enable_vision && options.vision_device &&
+           *options.vision_device != options.device;
+}
+
 struct SequencePlanImpl {
     std::shared_ptr<const execution::ModelProfile> profile;
     runtime::SequenceCapacityCurve curve;
@@ -40,6 +91,17 @@ struct SequencePlanImpl {
     std::size_t vision_weight_bytes  = 0; // the tower's weights, loaded by the Program
     std::size_t vision_scratch_bytes = 0; // for an image of vision_max_patches patches
     std::size_t vision_stage_bytes   = 0; // always held while the engine takes images
+    // The tower's weights and scratch are on a sidecar (never on the main device), whose plan Startup
+    // supplies through SequencePlanner::place_sidecars; otherwise they are the main device's.
+    bool vision_off_device = false;
+    // The drafter's weights, caches and scratch are on a sidecar, its taps cross `link`: the main
+    // device's session and scratch leave out what the drafter held and gain the tap export slots.
+    bool drafter_off_device = false;
+    std::size_t export_bytes    = 0; // the tap export slots on the main device
+    std::size_t drafter_slot_bytes = 0; // one tap slot of the link
+    std::size_t link_host_bytes = 0; // pinned host memory of the link (host-staged)
+    std::optional<DeviceLinkProbe> link;
+    std::vector<SidecarPlan> sidecars;
     std::shared_ptr<const ResidualEdit> residual_edit; // null: no edit
     std::size_t session_bytes = 0;
     std::size_t scratch_bytes = 0;

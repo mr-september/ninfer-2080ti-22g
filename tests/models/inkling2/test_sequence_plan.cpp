@@ -152,6 +152,94 @@ int main() {
                "a pinned tower reserves its weights and the scratch of the widest image");
         expect(scratch > (std::size_t(100) << 20) && stage == std::size_t(512) * 2304 * 2,
                "the scratch of a 4096-cell image is hundreds of MiB, the staging one chunk of rows");
+
+        // A vision device other than the main one moves the pinned tower's weights and scratch off
+        // the main device's plan; the staging stays. A device equal to the main one changes nothing.
+        const auto reserved_on = [&](int vision_device, std::optional<std::uint32_t> timeout_ms) {
+            auto o                   = vision_options;
+            o.device                 = 0;
+            o.vision_device          = vision_device;
+            o.vision_idle_timeout_ms = timeout_ms;
+            return ink::make_sequence_planner(vision_profile, o, 512)
+                .capacity_curve()
+                .minimum_device_reservation_bytes;
+        };
+        expect(reserved_on(1, 0) == text_only + stage && reserved_on(1, 600'000) == text_only + stage,
+               "a tower on another device reserves only the image-row staging on the main device");
+        expect(reserved_on(0, 0) == reserved(0) && reserved_on(0, 600'000) == reserved(600'000),
+               "a vision device equal to the main one is local placement");
+        const auto planned = ink::detail::vision_plan_bytes(*vision_profile, vision_options, 512);
+        expect(planned.weights == weights && planned.scratch == scratch && planned.stage == stage &&
+                   planned.max_patches == patches && !planned.pinned,
+               "the vision plan bytes are the tower's weights, scratch and staging");
+        auto off_options           = vision_options;
+        off_options.vision_device  = 1;
+        auto local_planner = ink::make_sequence_planner(vision_profile, vision_options, 512);
+        bool refused       = false;
+        try {
+            local_planner.place_sidecars({{.vision = true}});
+        } catch (const std::logic_error&) { refused = true; }
+        expect(refused, "a plan that keeps the tower on the main device takes no sidecar");
+        auto no_link = ink::make_sequence_planner(vision_profile, off_options, 512);
+        refused      = false;
+        try {
+            no_link.place_sidecars({{.drafter = true}});
+        } catch (const std::logic_error&) { refused = true; }
+        expect(refused, "a sidecar for a drafter the plan keeps on the main device is refused");
+        auto off_planner = ink::make_sequence_planner(vision_profile, off_options, 512);
+        off_planner.place_sidecars({{.vision = true}});
+        expect(true, "a plan that places the tower elsewhere takes its sidecar");
+    }
+
+    // The drafter: placed on another device it leaves the main device's Session and scratch and
+    // takes tap export slots there; the pieces on its own device are exact sums.
+    {
+        auto with_drafter = config();
+        with_drafter.dspark.emplace();
+        auto& d               = *with_drafter.dspark;
+        d.num_hidden_layers   = 3;
+        d.num_attention_heads = 24;
+        d.num_key_value_heads = 8;
+        d.head_dim            = 128;
+        d.intermediate_size   = 6144;
+        d.block_size          = 8;
+        d.markov_rank         = 64;
+        d.sliding_window      = 1024;
+        d.full_attention      = {false, false, true};
+        d.target_visits       = {4, 22, 40, 47};
+        const auto drafter_profile = std::make_shared<const exec::ModelProfile>(
+            exec::ModelProfile{with_drafter, {}, with_drafter.unpadded_vocab_size, 0,
+                               std::size_t(400) << 20});
+        auto drafted                = options;
+        drafted.speculative.backend = ninfer::SpeculativeBackend::DSpark;
+        drafted.speculative.draft_tokens = 2;
+        drafted.device              = 0;
+        const std::uint32_t kv      = pages * ink::kKvPageTokens;
+        const auto reserved_with    = [&](std::optional<int> device) {
+            auto o         = drafted;
+            o.dspark_device = device;
+            return ink::make_sequence_planner(drafter_profile, o, 512);
+        };
+        const std::size_t local  = reserved_with({}).capacity_curve().minimum_device_reservation_bytes;
+        expect(reserved_with(0).capacity_curve().minimum_device_reservation_bytes == local,
+               "a drafter device equal to the main one is local placement");
+        const std::size_t remote = reserved_with(1).capacity_curve().minimum_device_reservation_bytes;
+        const auto parts         = exec::remote_drafter_plan(with_drafter, kv, 512);
+        const std::size_t kept =
+            exec::session_device_bytes(with_drafter, kv, ink::kMxfp8Kv, 512, true) -
+            exec::session_device_bytes(with_drafter, kv, ink::kMxfp8Kv, 512, false);
+        expect(kept > 0 && kept == parts.session,
+               "the main device's Session leaves out exactly the drafter's caches");
+        expect(local - remote == kept + exec::local_drafter_workspace_bytes(with_drafter, 512) -
+                                     parts.export_bytes,
+               "the main device sheds the drafter's caches and workspace and gains the export slots");
+        expect(parts.slot_bytes == std::size_t(4) * 512 * 2304 * 4 &&
+                   parts.export_bytes == exec::kTapSlots * parts.slot_bytes &&
+                   parts.receive == parts.export_bytes,
+               "a tap slot holds the four taps of a chunk's rows in FP32");
+        expect(parts.tables == std::size_t(200058) * 64 * 2 + 200058 * 4 &&
+                   parts.workspace > exec::local_drafter_workspace_bytes(with_drafter, 512),
+               "the drafter's device holds its caches, the folded head and a workspace bound");
     }
     return failures == 0 ? 0 : 1;
 }

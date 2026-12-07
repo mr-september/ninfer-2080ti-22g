@@ -1,3 +1,4 @@
+#include "core/qtype.h"
 #include "models/inkling2/load/bindings.h"
 
 namespace ninfer::models::inkling2::loading {
@@ -43,6 +44,35 @@ DSparkWeights bind_dspark(Bindings& b, const Config& cfg, const DSparkConfig& dc
         w.layers.push_back(l);
     }
     return w;
+}
+
+} // namespace ninfer::models::inkling2::loading
+
+namespace ninfer::models::inkling2::loading {
+
+ComponentBinder drafter_binder(const Config& config, const DSparkConfig& dspark) {
+    return [config, dspark](Bindings& b) {
+        const auto h = std::uint64_t(config.hidden_size);
+        (void)b.parameter("text/token_embedding", {config.vocab_size, h});
+        (void)b.direct("text/embedding_norm", {h}, QType::FP32);
+        (void)b.parameter("text/output_head", {config.vocab_size, h}, {"text/final_hidden"});
+        (void)bind_dspark(b, config, dspark);
+    };
+}
+
+ComponentTail drafter_tail(const Config& config) {
+    const std::size_t hidden = config.hidden_size;
+    return [hidden](const std::string& name, QType format) -> std::size_t {
+        if (!is_gguf(format)) { return 0; }
+        std::size_t tail = kGgufRowTailBytes;
+        if (name == "text/output_head") {
+            // The head's rows are not a whole number of 128-row tiles: the matrix kernel's last tile
+            // reads up to 127 rows past the object.
+            const auto block = gguf_block_shape(format);
+            tail += 127 * (hidden / block.elements) * block.bytes;
+        }
+        return tail;
+    };
 }
 
 } // namespace ninfer::models::inkling2::loading

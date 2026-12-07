@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <optional>
 #include <cstring>
 #include <new>
@@ -58,6 +59,18 @@ struct ProgramImpl {
     const std::uint32_t logit_rows;
     const SamplingLayout layout;
     const CudaExecutionView view;
+
+    // The devices besides the main one that hold the vision tower or the drafter: their plans (with
+    // their contexts) and the free memory on each once startup was through. Declared before the
+    // executor, which uses the contexts, and so destroyed after it.
+    const std::vector<SidecarPlan> sidecars;
+    const bool vision_off_device;
+    const bool drafter_off_device;
+    const std::optional<DeviceLinkProbe> link;
+    std::vector<std::size_t> sidecar_free_after_startup;
+    // The drafter's weights on its device, loaded before the executor binds them.
+    std::optional<models::ComponentWeights> drafter_weights;
+    std::optional<execution::RemoteDrafter> remote_drafter;
 
     execution::Executor executor;
     std::unique_ptr<execution::Session> session;
@@ -109,9 +122,14 @@ struct ProgramImpl {
           draft_tokens(plan.draft_tokens), token_domain(source.model.resources().public_token_count),
           logit_rows(source.model.config().unpadded_vocab_size),
           layout(sampling_layout(token_domain)), view(device_context.execution_view()),
+          sidecars(plan.sidecars), vision_off_device(plan.vision_off_device),
+          drafter_off_device(plan.drafter_off_device), link(plan.link),
+          drafter_weights(load_drafter(source, plan)),
+          remote_drafter(make_remote_drafter(plan, drafter_weights)),
           executor(source.model.config(), source.model.weight_data(), device_context,
                    device_context.stream(), plan.kv_capacity, kMxfp8Kv, plan.chunk,
-                   plan.residual_edit, plan.vision_max_patches),
+                   plan.residual_edit, plan.vision_max_patches,
+                   sidecar_context(plan, true), remote_drafter ? &*remote_drafter : nullptr),
           sampling_backing(device_context.device(), layout.total_bytes),
           sampling_workspace(MemorySpan{static_cast<char*>(sampling_backing.data()) +
                                             layout.workspace_offset,
@@ -137,18 +155,88 @@ struct ProgramImpl {
         }
         session = executor.make_session();
         device.synchronize();
+        executor.synchronize_drafter();
+        for (const SidecarPlan& side : sidecars) {
+            const DeviceMemorySnapshot now = device_memory_snapshot(side.context->context().device());
+            sidecar_free_after_startup.push_back(now.free_bytes);
+            // What this device has taken since its budget was drawn, against the budget: the plan's
+            // drafter scratch is a bound, so the check is on the real allocation.
+            if (device_memory_growth(side.initial, now) > std::int64_t(side.budget_bytes)) {
+                throw DeviceMemoryError(
+                    "device " + std::to_string(side.device.ordinal) + " (" + side.device.name + ", " +
+                    side.device.pci_bus_id + "): " + side.components + " took more than the device budget of " +
+                    std::to_string(side.budget_bytes) + " bytes at startup");
+            }
+        }
         session_bytes = session->device_bytes();
         if (session_bytes != execution::session_device_bytes(source.model.config(), kv_capacity,
-                                                             kMxfp8Kv, chunk)) {
+                                                             kMxfp8Kv, chunk, !drafter_off_device)) {
             throw std::logic_error("Session allocation differs from its planned bytes");
+        }
+        if (drafter_off_device &&
+            session->draft_bytes() != execution::remote_drafter_plan(source.model.config(), kv_capacity, chunk).session) {
+            throw std::logic_error("the drafter's Session allocation differs from its planned bytes");
         }
     }
 
     ~ProgramImpl() {
+        try {
+            executor.synchronize_drafter();
+        } catch (...) {}
         if (vision.weights) {
             executor.unbind_vision();
             vision.weights->release();
         }
+    }
+
+    // The context of the device that holds the vision tower.
+    [[nodiscard]] DeviceContext& vision_context() noexcept {
+        DeviceContext* other = sidecar_context(sidecars, true);
+        return other != nullptr ? *other : device;
+    }
+
+    // The context of the sidecar that holds the vision tower (`vision`) or the drafter, or null.
+    [[nodiscard]] static DeviceContext* sidecar_context(const std::vector<SidecarPlan>& plans,
+                                                        bool vision) {
+        for (const SidecarPlan& side : plans) {
+            if (vision ? side.vision : side.drafter) { return &side.context->context(); }
+        }
+        return nullptr;
+    }
+    [[nodiscard]] static DeviceContext* sidecar_context(const SequencePlanImpl& plan, bool vision) {
+        if (vision ? !plan.vision_off_device : !plan.drafter_off_device) { return nullptr; }
+        DeviceContext* context = sidecar_context(plan.sidecars, vision);
+        if (context == nullptr) {
+            throw std::logic_error("the plan places a component off the main device without naming "
+                                   "the device");
+        }
+        return context;
+    }
+
+    // The drafter's weights, with the embedding table and head it reads, loaded on its device.
+    [[nodiscard]] static std::optional<models::ComponentWeights>
+    load_drafter(const execution::Parameters& source, const SequencePlanImpl& plan) {
+        std::optional<models::ComponentWeights> out;
+        DeviceContext* context = sidecar_context(plan, false);
+        if (context == nullptr) { return out; }
+        const auto& drafter = source.model.drafter_source();
+        const Config& config = source.model.config();
+        if (!drafter || !config.dspark) {
+            throw std::logic_error("the plan places the drafter off the main device but the model "
+                                   "has no drafter component");
+        }
+        out.emplace(*drafter, loading::drafter_binder(config, *config.dspark),
+                    loading::drafter_tail(config));
+        out->load(*context);
+        return out;
+    }
+
+    [[nodiscard]] static std::optional<execution::RemoteDrafter>
+    make_remote_drafter(const SequencePlanImpl& plan,
+                        const std::optional<models::ComponentWeights>& weights) {
+        if (!weights) { return std::nullopt; }
+        if (!plan.link) { throw std::logic_error("the drafter is off the main device without a link"); }
+        return execution::RemoteDrafter{sidecar_context(plan, false), weights->weights(), plan.link->backend};
     }
     ProgramImpl(const ProgramImpl&)            = delete;
     ProgramImpl& operator=(const ProgramImpl&) = delete;
@@ -387,7 +475,7 @@ struct ProgramImpl {
     // load throws and leaves nothing loaded.
     void load_vision() {
         const auto started = Clock::now();
-        vision.weights->load(device);
+        vision.weights->load(vision_context());
         try {
             executor.bind_vision(vision.weights->weights());
         } catch (...) {
@@ -742,6 +830,7 @@ struct ProgramImpl {
         out.speculative = lane.speculative;
         try {
             device.synchronize();
+            executor.synchronize_drafter();
         } catch (...) { return out; }
         release();
         out.status = runtime::ConsumeStatus::Consumed;
@@ -751,6 +840,7 @@ struct ProgramImpl {
     void fail_all_cleanup() noexcept {
         try {
             device.synchronize();
+            executor.synchronize_drafter();
         } catch (...) {}
         release();
     }
@@ -770,7 +860,7 @@ struct ProgramImpl {
         out.kv_capacity   = kv_capacity;
         // A pinned tower is part of the startup weights; a releasable one is reported on its own.
         const std::size_t weights =
-            stats.device_capacity_bytes + (vision.pinned ? vision.weight_bytes : 0);
+            stats.device_capacity_bytes + (vision.pinned && !vision_off_device ? vision.weight_bytes : 0);
         out.weights       = ArenaMemorySummary{weights, weights, weights};
         out.sequence      = ArenaMemorySummary{session_bytes, session_bytes, session_bytes};
         const std::size_t scratch = executor_bytes + layout.total_bytes;
@@ -785,10 +875,50 @@ struct ProgramImpl {
                 .weights_bytes   = vision.weight_bytes,
                 .scratch_bytes   = vision.scratch_bytes,
                 .reserved_bytes  = execution::vision_stage_bytes(config, chunk) +
-                                  (vision.pinned ? vision.weight_bytes + vision.scratch_bytes : 0),
+                                  (vision.pinned && !vision_off_device ? vision.weight_bytes + vision.scratch_bytes : 0),
                 .loads           = vision.loads,
                 .unloads         = vision.unloads,
                 .last_load_seconds = vision.last_load_seconds};
+        }
+        if (!sidecars.empty()) {
+            const auto main = describe_device(device.device().index(), "device");
+            out.main_device_name       = main.name;
+            out.main_device_pci_bus_id = main.pci_bus_id;
+            for (std::size_t i = 0; i < sidecars.size(); ++i) {
+                const SidecarPlan& side = sidecars[i];
+                out.sidecar_devices.push_back(SidecarDeviceSummary{
+                    .device                      = side.device.ordinal,
+                    .name                        = side.device.name,
+                    .pci_bus_id                  = side.device.pci_bus_id,
+                    .components                  = side.components,
+                    .device_budget_bytes         = side.budget_bytes,
+                    .reserved_bytes              = side.reserved_bytes,
+                    .on_demand_bytes             = side.on_demand_bytes,
+                    .kv_capacity_headroom_bytes  = side.headroom_bytes,
+                    .planned_slack_bytes         = side.planned_slack_bytes,
+                    .available_after_startup_bytes =
+                        i < sidecar_free_after_startup.size() ? sidecar_free_after_startup[i] : 0});
+            }
+        }
+        if (drafter_off_device && link) {
+            const int taps = int(parameters.model.config().dspark->target_visits.size());
+            const std::size_t rows = std::size_t(draft_tokens) + 1;
+            const SidecarPlan* side = nullptr;
+            for (const SidecarPlan& s : sidecars) { if (s.drafter) { side = &s; } }
+            DeviceLinkSummary summary;
+            summary.from_device        = device.device().index();
+            summary.to_device          = side ? side->device.ordinal : 0;
+            summary.requested          = device_link_mode_name(link->requested);
+            summary.backend            = device_link_backend_name(link->backend);
+            summary.reason             = link->reason;
+            summary.host_round_trip_us = link->host_round_trip_us;
+            summary.peer_round_trip_us = link->peer_round_trip_us;
+            summary.probe_bytes        = link->round_trip_bytes;
+            summary.bytes_per_round    = rows * (std::size_t(taps) * parameters.model.config().hidden_size * 4 + 4);
+            summary.export_bytes       = execution::remote_drafter_plan(parameters.model.config(), kv_capacity, chunk).export_bytes;
+            summary.pinned_host_bytes  = DeviceLink::host_bytes_for(
+                link->backend, summary.export_bytes / execution::kTapSlots, execution::kTapSlots);
+            out.device_link = std::move(summary);
         }
         return out;
     }
@@ -891,7 +1021,7 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
     const auto grown        = static_cast<std::size_t>(std::max<std::int64_t>(0, growth));
     // A pinned tower's weights are accounted as weights, not as the executor's growth.
     const auto accounted = impl->session_bytes + impl->layout.total_bytes +
-                           (impl->vision.pinned ? impl->vision.weight_bytes : 0);
+                           (impl->vision.pinned && !impl->vision_off_device ? impl->vision.weight_bytes : 0);
     impl->executor_bytes    = grown > accounted ? grown - accounted : 0;
     plan.impl_.reset();
     return std::unique_ptr<Program>(new Program(std::move(impl)));

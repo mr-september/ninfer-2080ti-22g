@@ -7,6 +7,7 @@
 // (one token, or with the DSpark drafter the accepted drafts and one more), commit or abort, finish. There is no checkpoint, reclaim, pause, capture or
 // replay, and a unit never fails to reserve (the Session holds every context position).
 
+#include "core/device_link.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "ninfer/types.h"
 #include "runtime/contract/execution.h"
@@ -20,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace ninfer {
 struct DeviceContext;
@@ -39,6 +41,7 @@ namespace detail {
 struct ProgramImpl;
 struct RequestBasePlanImpl;
 struct SequencePlanImpl;
+struct SidecarPlan;
 } // namespace detail
 
 class Program;
@@ -68,7 +71,8 @@ public:
     // Explicit Device bytes of the Session plus the executor's scratch estimate.
     [[nodiscard]] std::size_t device_reservation_bytes() const noexcept;
     [[nodiscard]] std::size_t workspace_capacity_bytes() const noexcept;
-    [[nodiscard]] std::size_t host_capacity_bytes() const noexcept { return 0; }
+    // Pinned host memory of the drafter link (zero unless the drafter is on another device).
+    [[nodiscard]] std::size_t host_capacity_bytes() const noexcept;
 
 private:
     explicit SequencePlan(std::unique_ptr<detail::SequencePlanImpl> impl) noexcept;
@@ -89,6 +93,13 @@ public:
 
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
     [[nodiscard]] SequencePlan finalize(std::uint32_t page_groups) &&;
+
+    // The devices besides the main one that hold the vision tower or the drafter (the options placed
+    // them there), with their plans; `link` is the probe that chose how the drafter's taps reach
+    // its device. The plan then keeps those components off the main device and the Program runs
+    // them on the plans' contexts. Throws std::logic_error when the plans do not match the
+    // components the options placed off the main device.
+    void place_sidecars(std::vector<detail::SidecarPlan>, std::optional<DeviceLinkProbe> link = {});
 
 private:
     explicit SequencePlanner(std::unique_ptr<detail::SequencePlanImpl> impl) noexcept;

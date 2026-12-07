@@ -1,6 +1,6 @@
 # Basalt Inkling-2-Mini — kernel inventory for sm_75 port
 
-Source: `<local path>` (MIT, jesdga95/basalt, depth-1 clone).
+Source: `<scratch>/basalt` (MIT, jesdga95/basalt, depth-1 clone).
 Model geometry (from docs/models/inkling2.md + include/basalt/models/inkling2/kernels.hpp):
 24 physical layers (prelude 0-5, core 6-17 x3 passes, coda 18-23); width 2304; 24 query heads, 8 KV heads x 128 head dim (3 query heads per KV head); no rotary; short conv 4 taps (kConv=4), ring 16 positions; relative bias 16 states (kRel=16), window 1024, full attention on layers 5/11/17/23; MoE 128 experts top-8 sigmoid, expert FFN 1152 wide, softcap SwiGLU; 8 full-attention visits/token; DSpark drafter (BF16); vision ViT 23-layer (BF16, separate).
 General: decode kernels are fp32/fp16/e4m3; prompt kernels use NVFP4/Q8_0/MMQ. cp.async.bulk.prefetch.L2 and clusters appear in decode kernels (sm_90 features).

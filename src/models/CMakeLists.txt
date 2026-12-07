@@ -51,7 +51,9 @@ include(qwen3_5/program_sources.cmake)
 # the executor and kernels compile in their own target.
 add_library(ninfer_inkling2_execution STATIC)
 target_sources(ninfer_inkling2_execution PRIVATE
+  inkling2/execution/drafter.cpp
   inkling2/execution/executor.cpp
+  inkling2/execution/mirror_layout_check.cpp
   inkling2/execution/vision.cpp
   inkling2/execution/vision_kernels.cu
   inkling2/execution/vendor/models/inkling2/kernels.cu)
@@ -97,3 +99,7 @@ target_include_directories(ninfer_inkling2_ggml PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src
   ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 ninfer_internal_includes(ninfer_inkling2_ggml)
+# The archive calls engine symbols (Tensor, device checks, Op surface) and the CUDA driver API
+# (cuCtxGetCurrent); name them so a shared-library build resolves them without relying on the
+# consumer's link line.
+target_link_libraries(ninfer_inkling2_ggml PUBLIC ninfer_core ninfer_ops CUDA::cudart CUDA::cuda_driver)

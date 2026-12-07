@@ -45,6 +45,6 @@ GET /v1/models -> {"data":[{"id":"inkling-2-mini","architecture":{...},"context_
 ```
 
 ## Summary
-- Tokenization must use the HF tokenizer (`<path>`), not the server.
+- Tokenization must use the HF tokenizer (`<donor>/models/inkling2/hf`), not the server.
 - Echo on /v1/completions returns prompt+continuation as text; token IDs are derived by re-tokenizing with the HF tokenizer.
 - No per-token logprobs anywhere; `logprobs` in baseline entries is null.

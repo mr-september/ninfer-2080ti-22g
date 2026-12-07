@@ -62,6 +62,41 @@ DeviceAllocationError::DeviceAllocationError(const char* operation, std::size_t 
     : std::runtime_error(std::string(operation) + ": insufficient Device memory"),
       requested_bytes_(requested_bytes) {}
 
+DeviceDescription describe_device(int ordinal, std::string_view role) {
+    int count         = 0;
+    cudaError_t error = cudaGetDeviceCount(&count);
+    if (error != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaGetDeviceCount failed", error));
+    }
+    if (ordinal < 0 || ordinal >= count) {
+        const char* visible = std::getenv("CUDA_VISIBLE_DEVICES");
+        throw std::invalid_argument(
+            std::string(role) + " " + std::to_string(ordinal) + ": this process sees " +
+            std::to_string(count) + " CUDA device" + (count == 1 ? "" : "s") +
+            " (valid indices 0.." + std::to_string(count - 1) + "); CUDA_VISIBLE_DEVICES is " +
+            (visible != nullptr ? "'" + std::string(visible) + "'" : std::string("not set")) +
+            " and decides which devices are visible, so unset it or list the devices the process should see");
+    }
+    cudaDeviceProp props{};
+    error = cudaGetDeviceProperties(&props, ordinal);
+    if (error != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaGetDeviceProperties failed", error));
+    }
+    char bus[32] = {};
+    error        = cudaDeviceGetPCIBusId(bus, int(sizeof bus), ordinal);
+    if (error != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaDeviceGetPCIBusId failed", error));
+    }
+    DeviceDescription out;
+    out.ordinal       = ordinal;
+    out.name          = props.name;
+    out.pci_bus_id    = bus;
+    out.compute_major = props.major;
+    out.compute_minor = props.minor;
+    out.total_bytes   = props.totalGlobalMem;
+    return out;
+}
+
 void cuda_check(cudaError_t err, const char* expr, const char* file, int line) {
     if (err == cudaSuccess) { return; }
     std::fprintf(stderr, "%s:%d: CUDA_CHECK(%s) failed: %s: %s\n", file, line, expr,
@@ -192,6 +227,20 @@ CudaDeviceScope::CudaDeviceScope(Device device) {
 
 CudaDeviceScope::~CudaDeviceScope() {
     if (changed_) { log_cuda_error("restore CUDA device", cudaSetDevice(previous_)); }
+}
+
+SidecarDevice::SidecarDevice(int ordinal) {
+    CudaDeviceScope scope(Device::cuda(ordinal));
+    context_ = std::make_unique<DeviceContext>(ordinal);
+}
+
+SidecarDevice::~SidecarDevice() {
+    try {
+        CudaDeviceScope scope(context_->device());
+        context_.reset();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "CUDA device cleanup failed: %s\n", error.what());
+    }
 }
 
 CudaStream::CudaStream(const DeviceContext& device) : device_(device.device()) {

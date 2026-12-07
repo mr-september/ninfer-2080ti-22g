@@ -45,3 +45,8 @@ add_library(ninfer_engine_core_contract_check OBJECT
   "${CMAKE_CURRENT_LIST_DIR}/../runtime/engine_core_contract_check.cpp")
 ninfer_test_includes(ninfer_engine_core_contract_check)
 target_link_libraries(ninfer_engine_core_contract_check PRIVATE ninfer_engine ninfer_core ninfer::json)
+
+ninfer_add_test(ninfer_component_devices_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_component_devices.cpp"
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+set_tests_properties(ninfer_component_devices_test PROPERTIES SKIP_RETURN_CODE 77)

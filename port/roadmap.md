@@ -26,6 +26,7 @@ Per prompt the donor is faster on the code and reasoning prompts under DSpark, o
 - Decode speed review: MoE column chunk 2 and a Q8_0 word-load decode landed (decode step 14.16 to 13.97 ms, verification of 5 to 8 rows 4 to 6 ms faster).
 - Prefill chunk cap lifted from 512 to 2048 and made the default (+29 percent prefill against 512, +1.2 GiB planned).
 - Vision tower as an optional artifact component, loaded on demand and released when idle (`--vision-idle-seconds`).
+- Vision tower and DSpark drafter on a second device (`--vision-device`, `--dspark-device`, `--device-link auto|host|peer`): taps cross a host-staged or peer link, peer unavailable without a bridge ([m7/multi-device.md](m7/multi-device.md)).
 - Runtime residual edit (`--residual-edit`, file `I2REDIT2`) at the residual stream or the attention output; the shipped companion file carries Unbound v1's published directions.
 - Cohesion pass: donor-executor graft, probes and dead donor files deleted; ggml headers vendored under `third_party/ggml-quants`; `NOTICE` credits the donor and llama.cpp.
 - Greedy battery against the donor: twelve prompts diverge within 256 tokens (first at position 4 to 141, median 36) on wording of the thinking, not on answers; plain and DSpark are identical on all twelve (speed-review: Greedy battery). No logit margin was taken.
