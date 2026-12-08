@@ -78,7 +78,8 @@ int main() {
     auto plan = std::move(planner).finalize(pages);
     expect(plan.capacity() == 5000 && plan.kv_capacity() == pages * ink::kKvPageTokens &&
                plan.prefill_chunk() == 512 && plan.max_concurrency() == 1 &&
-               plan.host_capacity_bytes() == 0 &&
+               plan.host_capacity_bytes() == exec::kCheckpointSlots * exec::checkpoint_host_bytes(config(), 512) +
+                                                 ink::detail::spill_capacity(options) &&
                plan.device_reservation_bytes() == curve.minimum_device_reservation_bytes,
            "the finalized plan reports the curve's point");
     auto again = ink::make_sequence_planner(profile, options, 512);
@@ -93,7 +94,7 @@ int main() {
                exec::session_device_bytes(config(), pages * ink::kKvPageTokens, exec::KvEncoding::Mxfp8,
                                           exec::kPrefillChunk) -
                    exec::session_device_bytes(config(), pages * ink::kKvPageTokens, exec::KvEncoding::Mxfp8, 512) +
-                   std::size_t(exec::kPrefillChunk - 512) * ink::detail::kExecutorScratchPerRowBytes,
+                                      std::size_t(exec::kPrefillChunk - 512) * ink::detail::kExecutorScratchPerRowBytes,
            "the reservation of the widest chunk adds the Session's rings and the workspace rows");
     auto beyond = options;
     beyond.max_context = config().max_position_embeddings + 1;
@@ -112,6 +113,24 @@ int main() {
                           exec::session_device_bytes(config(), 4096, exec::KvEncoding::Mxfp8, 512);
     expect(mx_delta == std::size_t(8) * 2 * 8 * (128 + 4) * (8192 - 4096),
            "MXFP8 Session bytes grow by the quantized full-attention rows alone");
+
+    // Prefix reuse (history on) takes no device memory: the checkpoints are pinned host memory, counted with the
+    // spill capacity in the plan's host bytes.
+    {
+        auto off                  = options;
+        off.context_cache.enabled = false;
+        auto without              = ink::make_sequence_planner(profile, off, 512);
+        auto with                 = ink::make_sequence_planner(profile, options, 512);
+        expect(with.capacity_curve().minimum_device_reservation_bytes ==
+                   without.capacity_curve().minimum_device_reservation_bytes,
+               "history on reserves no device memory");
+        const auto host_with    = std::move(with).finalize(pages).host_capacity_bytes();
+        const auto host_without = std::move(without).finalize(pages).host_capacity_bytes();
+        expect(host_without == 0 &&
+                   host_with == exec::kCheckpointSlots * exec::checkpoint_host_bytes(config(), 512) +
+                                    ink::detail::spill_capacity(options),
+               "history on counts the checkpoints and the spill capacity as host bytes");
+    }
 
     // INT8 rows are as wide as MXFP8 ones (128 code bytes, two FP16 scales), so the memory plan of
     // the two options is the same.
@@ -240,8 +259,7 @@ int main() {
             exec::session_device_bytes(with_drafter, kv, exec::KvEncoding::Mxfp8, 512, false);
         expect(kept > 0 && kept == parts.session,
                "the main device's Session leaves out exactly the drafter's caches");
-        expect(local - remote == kept + exec::local_drafter_workspace_bytes(with_drafter, 512) -
-                                     parts.export_bytes,
+        expect(local - remote == kept + exec::local_drafter_workspace_bytes(with_drafter, 512) - parts.export_bytes,
                "the main device sheds the drafter's caches and workspace and gains the export slots");
         expect(parts.slot_bytes == std::size_t(4) * 512 * 2304 * 4 &&
                    parts.export_bytes == exec::kTapSlots * parts.slot_bytes &&

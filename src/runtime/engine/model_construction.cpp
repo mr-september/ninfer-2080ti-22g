@@ -187,10 +187,14 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     }
     case models::Architecture::Inkling2: {
         // The family has no context cache: its Program binds one sequence synchronously and keeps
-        // no history, snapshot or Host context. The cache capacities normalized above are for
-        // families that own one, so they are cleared here, before anything is sized from them.
-        options.context_cache =
-            ContextCacheOptions{.enabled = false, .device_state_slots = 0, .host_capacity_bytes = 0};
+        // no Host context, snapshot or extra state. The cache capacities normalized above are for
+        // families that own one, so they are cleared here, before anything is sized from them. What
+        // `enabled` selects is the Program's own prefix checkpoint (the sequence that last ran, which a
+        // prompt that starts with it continues from). The host capacity, when given,
+        // sizes the host memory it spills prefixes into (unset: 8 GiB reduced to fit the machine).
+        options.context_cache = ContextCacheOptions{.enabled             = options.context_cache.enabled,
+                                                    .device_state_slots  = 0,
+                                                    .host_capacity_bytes = options.context_cache.host_capacity_bytes};
         // Full-attention visits store KV as MXFP8 (the default) or INT8 (--kv-dtype int8), and the
         // decode graph is the executor's own (off only under its INK2_NO_GRAPHS): the normalized
         // options state what runs.

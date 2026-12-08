@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -251,6 +252,84 @@ std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, K
     }
     const std::size_t spark = cfg.dspark && with_drafter ? DraftSession::bytes_for(cfg, max_context) : 0;
     return kv_elems * sizeof(__half) + hist_floats * sizeof(float) + quant + spark;
+}
+
+// ---- SessionCheckpoint ---------------------------------------------------------------------
+
+namespace {
+
+constexpr std::size_t kCheckpointAlign = 256;
+
+[[nodiscard]] std::size_t aligned(std::size_t bytes) { return round_up(bytes, kCheckpointAlign); }
+
+// The positions of a sliding visit's ring that a checkpoint keeps. A row at position q sees the keys of
+// [q - window + 1, q] (kernels.cu: distance < window), so after a checkpoint at p only [p - window + 1, p)
+// is read; kVerifyRows more are kept as a margin. The ring holds window + max_rows slots, position p in
+// slot p % slots, so the copy is about half of it at the server's chunk.
+[[nodiscard]] std::size_t kept_ring_positions(const Config& cfg, std::uint32_t max_rows) {
+    return std::min<std::size_t>(std::size_t(cfg.sliding_window) + kVerifyRows,
+                                 std::size_t(cfg.sliding_window) + max_rows);
+}
+
+// The target's regions a checkpoint copies, as Session::Storage holds them: the convolution histories,
+// then K and V of every sliding visit's ring, kept positions only (packed [kv head][kept][128] halves).
+// Offsets in the checkpoint's buffer follow this order.
+std::vector<std::size_t> target_checkpoint_sizes(const Config& cfg, std::uint32_t max_rows) {
+    const auto layers          = visit_layers(cfg);
+    const std::size_t kvd      = cfg.key_width(), hidden = cfg.hidden_size;
+    const std::size_t ring_bytes = std::size_t(cfg.num_key_value_heads) *
+                                   kept_ring_positions(cfg, max_rows) * kHead * sizeof(__half);
+    std::vector<std::size_t> sizes{layers.size() * (2 * std::size_t(kHistory) * kvd +
+                                                    2 * std::size_t(kHistory) * hidden) * sizeof(float)};
+    for (const std::uint32_t layer : layers) {
+        if (!cfg.is_full_attention(layer)) {
+            sizes.push_back(ring_bytes);
+            sizes.push_back(ring_bytes);
+        }
+    }
+    return sizes;
+}
+
+// The drafter's regions: the head's context rows, then K and V of every sliding layer's ring.
+std::vector<std::size_t> draft_checkpoint_sizes(const Config& cfg) {
+    const DSparkConfig& dc = *cfg.dspark;
+    std::vector<std::size_t> sizes{std::size_t(kHistory) * cfg.hidden_size * sizeof(float)};
+    for (std::size_t l = 0; l < dc.num_hidden_layers; ++l) {
+        if (dc.full_attention[l]) { continue; }
+        const std::size_t ring = std::size_t(dc.num_key_value_heads) *
+                                 std::size_t(draft_slots(dc, l, 0)) * kHead * sizeof(__half);
+        sizes.push_back(ring);
+        sizes.push_back(ring);
+    }
+    return sizes;
+}
+
+[[nodiscard]] std::size_t aligned_total(const std::vector<std::size_t>& sizes) {
+    std::size_t total = 0;
+    for (const std::size_t bytes : sizes) { total += aligned(bytes); }
+    return total;
+}
+
+} // namespace
+
+std::size_t checkpoint_host_bytes(const Config& cfg, std::uint32_t max_rows) {
+    return aligned_total(target_checkpoint_sizes(cfg, max_rows)) + draft_checkpoint_bytes(cfg);
+}
+
+std::size_t draft_checkpoint_bytes(const Config& cfg) {
+    return cfg.dspark ? aligned_total(draft_checkpoint_sizes(cfg)) : 0;
+}
+
+struct SessionCheckpoint::Storage {
+    PinnedHostBuffer target;   // the executor's part
+    PinnedHostBuffer drafter;  // the drafter's part
+};
+
+SessionCheckpoint::SessionCheckpoint() : store(std::make_unique<Storage>()) {}
+SessionCheckpoint::~SessionCheckpoint() = default;
+
+std::size_t SessionCheckpoint::host_bytes() const noexcept {
+    return store->target.size() + store->drafter.size();
 }
 
 RemoteDrafterPlan remote_drafter_plan(const Config& cfg, std::uint32_t max_context, std::uint32_t chunk) {
@@ -1800,6 +1879,326 @@ void Executor::reset(Session& session) {
     }
     session.length_ = 0;
     impl->verified_rows = 0;
+}
+
+namespace {
+
+struct Region {
+    void* ptr         = nullptr;
+    std::size_t bytes = 0;
+};
+
+} // namespace
+
+// Copies the last `kept` positions before `position` of one ring plane ([heads][slots][128] halves, position p
+// in slot p % slots) into (to_buffer) or out of `packed` ([heads][kept][128]), as one or two runs of slots.
+static void copy_ring(__half* plane, int slots, std::int64_t head_stride, std::size_t heads, std::size_t kept,
+               std::uint32_t position, char* packed, bool to_buffer, cudaStream_t stream) {
+    const std::size_t count = std::min<std::size_t>(position, kept);
+    if (count == 0) { return; }
+    const std::size_t first     = (position - count) % std::size_t(slots);
+    const std::size_t head_run  = std::min<std::size_t>(count, std::size_t(slots) - first);
+    const std::size_t row_bytes = kHead * sizeof(__half);
+    const std::size_t pack_pitch = kept * row_bytes, plane_pitch = std::size_t(head_stride) * sizeof(__half);
+    const auto copy = [&](std::size_t slot, std::size_t index, std::size_t run) {
+        char* in_plane = reinterpret_cast<char*>(plane + slot * kHead);
+        char* in_pack  = packed + index * row_bytes;
+        CUDA_CHECK(to_buffer ? cudaMemcpy2DAsync(in_pack, pack_pitch, in_plane, plane_pitch, run * row_bytes, heads,
+                                                 cudaMemcpyDeviceToHost, stream)
+                             : cudaMemcpy2DAsync(in_plane, plane_pitch, in_pack, pack_pitch, run * row_bytes, heads,
+                                                 cudaMemcpyHostToDevice, stream));
+    };
+    copy(first, 0, head_run);
+    if (head_run < count) { copy(0, head_run, count - head_run); }
+}
+
+// The access the checkpoint has to a Session's and a DraftSession's storage.
+struct CheckpointRegions {
+    // Copies the target's part of the Session into (to_buffer) or out of `buffer`, laid out as
+    // target_checkpoint_sizes(): the histories whole, each sliding ring's kept positions packed.
+    static void copy_target(const Config& cfg, const Session& session, PinnedHostBuffer& buffer, std::uint32_t position,
+                            std::uint32_t max_rows, bool to_buffer, cudaStream_t stream) {
+        Session::Storage& store = *session.store;
+        const auto sizes        = target_checkpoint_sizes(cfg, max_rows);
+        char* const base        = static_cast<char*>(buffer.data());
+        char* at                = base;
+        std::size_t next        = 0;
+        const auto take         = [&] {
+            char* out = at;
+            at += aligned(sizes[next++]);
+            return out;
+        };
+        char* const history = take();
+        CUDA_CHECK(cudaMemcpyAsync(to_buffer ? history : static_cast<char*>(store.history.data()),
+                                   to_buffer ? static_cast<char*>(store.history.data()) : history, sizes[0],
+                                   to_buffer ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream));
+        const std::size_t kept  = kept_ring_positions(cfg, max_rows);
+        const std::size_t heads = cfg.num_key_value_heads;
+        for (std::size_t v = 0; v < store.ring.size(); ++v) {
+            if (store.ring[v] == 0) { continue; }
+            for (__half* plane : {store.kp[v], store.vp[v]}) {
+                copy_ring(plane, store.ring[v], store.head_stride[v], heads, kept, position, take(), to_buffer, stream);
+            }
+        }
+        if (next != sizes.size() || std::size_t(at - base) != buffer.size()) {
+            throw std::logic_error("inkling2 checkpoint: target regions differ from their plan");
+        }
+    }
+
+    static std::vector<Region> draft(const Config& cfg, DraftSession& draft) {
+        const auto sizes = draft_checkpoint_sizes(cfg);
+        std::vector<Region> out{{draft.contexts_.data(), sizes[0]}};
+        std::size_t next = 1;
+        for (std::size_t l = 0; l < draft.ring_.size(); ++l) {
+            if (draft.ring_[l] == 0) { continue; }
+            out.push_back({draft.k_[l], sizes[next++]});
+            out.push_back({draft.v_[l], sizes[next++]});
+        }
+        if (next != sizes.size()) { throw std::logic_error("inkling2 checkpoint: drafter regions differ from their plan"); }
+        return out;
+    }
+};
+
+namespace {
+
+// Copies the regions into (to_buffer) or out of (!to_buffer) `buffer` in their order, on `stream`.
+void copy_regions(const std::vector<Region>& regions, PinnedHostBuffer& buffer, bool to_buffer,
+                  cudaStream_t stream) {
+    std::size_t offset = 0;
+    for (const Region& r : regions) {
+        void* inside = static_cast<char*>(buffer.data()) + offset;
+        CUDA_CHECK(cudaMemcpyAsync(to_buffer ? inside : r.ptr, to_buffer ? r.ptr : inside, r.bytes,
+                                   to_buffer ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, stream));
+        offset += aligned(r.bytes);
+    }
+    if (offset != buffer.size()) { throw std::logic_error("inkling2 checkpoint: buffer differs from its regions"); }
+}
+
+} // namespace
+
+std::unique_ptr<SessionCheckpoint> Executor::make_checkpoint(const Session& session) const {
+    Impl& im = *impl;
+    if (session.store->kv_quant.size() == 0) {
+        throw std::logic_error("inkling2 checkpoint: needs a quantized KV encoding");
+    }
+    std::unique_ptr<SessionCheckpoint> out(new SessionCheckpoint());
+    out->store->target = PinnedHostBuffer(aligned_total(target_checkpoint_sizes(im.config, im.max_rows)));
+    if (session.draft_) { out->store->drafter = PinnedHostBuffer(draft_checkpoint_bytes(im.config)); }
+    return out;
+}
+
+void Executor::save(const Session& session, SessionCheckpoint& checkpoint) {
+    Impl& im = *impl;
+    synchronize_drafter();
+    CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    CheckpointRegions::copy_target(im.config, session, checkpoint.store->target, session.length(),
+                                   im.max_rows, true, im.stream);
+    CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    if (session.draft_) {
+        if (im.remote) {
+            CudaDeviceScope scope(im.remote->dev);
+            copy_regions(CheckpointRegions::draft(im.config, *session.draft_), checkpoint.store->drafter, true,
+                         im.remote->stream);
+            CUDA_CHECK(cudaStreamSynchronize(im.remote->stream));
+        } else {
+            copy_regions(CheckpointRegions::draft(im.config, *session.draft_), checkpoint.store->drafter, true, im.stream);
+            CUDA_CHECK(cudaStreamSynchronize(im.stream));
+        }
+    }
+    checkpoint.position_ = session.length();
+}
+
+void Executor::restore(Session& session, const SessionCheckpoint& checkpoint) {
+    Impl& im                 = *impl;
+    const std::uint32_t at   = checkpoint.position_;
+    if (at == 0 || at > im.max_ctx) { throw std::invalid_argument("inkling2 restore: checkpoint position is outside the context"); }
+    synchronize_drafter();
+    CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    Session::Storage& store = *session.store;
+    CheckpointRegions::copy_target(im.config, session, checkpoint.store->target, at, im.max_rows, false, im.stream);
+    // The full visits' planes hold every position: keep [0, at), zero the rest, as reset() leaves them.
+    const std::size_t heads = im.config.num_key_value_heads;
+    const std::size_t rest  = std::size_t(im.max_ctx - at);
+    for (std::size_t v = 0; v < im.visits.size(); ++v) {
+        if (store.ring[v] != 0 || rest == 0) { continue; }
+        for (const kv128::KvPlaneView* plane : {&store.kq[v], &store.vq[v]}) {
+            CUDA_CHECK(cudaMemset2DAsync(plane->codes + std::size_t(at) * std::size_t(plane->code_row),
+                                         std::size_t(plane->code_head), 0, rest * std::size_t(plane->code_row),
+                                         heads, im.stream));
+            CUDA_CHECK(cudaMemset2DAsync(plane->scales + std::size_t(at) * std::size_t(plane->scale_row),
+                                         std::size_t(plane->scale_head), 0, rest * std::size_t(plane->scale_row),
+                                         heads, im.stream));
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    if (session.draft_) {
+        const auto restore_draft = [&](cudaStream_t stream) {
+            DraftSession& draft = *session.draft_;
+            copy_regions(CheckpointRegions::draft(im.config, draft), checkpoint.store->drafter,
+                         false, stream);
+            for (std::size_t l = 0; l < draft.ring_.size(); ++l) {
+                if (draft.ring_[l] != 0 || rest == 0) { continue; }
+                for (__half* plane : {draft.k_[l], draft.v_[l]}) {
+                    CUDA_CHECK(cudaMemset2DAsync(plane + std::size_t(at) * kHead,
+                                                 std::size_t(draft.head_stride_[l]) * sizeof(__half), 0,
+                                                 rest * kHead * sizeof(__half),
+                                                 im.config.dspark->num_key_value_heads, stream));
+                }
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+        if (im.remote) {
+            CudaDeviceScope scope(im.remote->dev);
+            restore_draft(im.remote->stream);
+        } else {
+            restore_draft(im.stream);
+        }
+    }
+    session.length_     = at;
+    im.verified_rows    = 0;
+}
+
+// ---- Host copies of a prefix ---------------------------------------------------------------
+
+namespace {
+
+// One strided piece of a full visit's plane (or of a drafter layer's): `heads` rows of `width` bytes at
+// `device` pitch `pitch`, stored packed at `offset` in the host copy.
+struct PlanePiece {
+    char* device        = nullptr;
+    std::size_t pitch   = 0;
+    std::size_t width   = 0;
+    std::size_t heads   = 0;
+    std::size_t offset  = 0;
+    bool drafter        = false;
+};
+
+} // namespace
+
+struct PrefixPieces {
+    // The pieces after `offset` bytes of checkpoint buffers, in the order prefix_host_bytes() counts them.
+    static std::vector<PlanePiece> of(const Config& cfg, KvEncoding encoding, const Session& session,
+                                      std::uint32_t end, std::size_t offset) {
+        std::vector<PlanePiece> out;
+        const auto add = [&](char* device, std::size_t pitch, std::size_t row, std::size_t heads, bool drafter) {
+            PlanePiece piece{device, pitch, std::size_t(end) * row, heads, offset, drafter};
+            offset += aligned(piece.width * heads);
+            out.push_back(piece);
+        };
+        Session::Storage& store = *session.store;
+        const std::size_t heads = cfg.num_key_value_heads;
+        for (std::size_t v = 0; v < store.ring.size(); ++v) {
+            if (store.ring[v] != 0) { continue; }
+            for (const kv128::KvPlaneView* plane : {&store.kq[v], &store.vq[v]}) {
+                add(reinterpret_cast<char*>(plane->codes), std::size_t(plane->code_head), std::size_t(plane->code_row), heads, false);
+                add(reinterpret_cast<char*>(plane->scales), std::size_t(plane->scale_head), std::size_t(plane->scale_row), heads, false);
+            }
+        }
+        if (session.draft_) {
+            DraftSession& draft = *session.draft_;
+            for (std::size_t l = 0; l < draft.ring_.size(); ++l) {
+                if (draft.ring_[l] != 0) { continue; }
+                for (__half* plane : {draft.k_[l], draft.v_[l]}) {
+                    add(reinterpret_cast<char*>(plane), std::size_t(draft.head_stride_[l]) * sizeof(__half),
+                        kHead * sizeof(__half), cfg.dspark->num_key_value_heads, true);
+                }
+            }
+        }
+        (void)encoding;
+        return out;
+    }
+};
+
+std::size_t Executor::prefix_host_bytes(std::size_t slots, std::uint32_t end) const {
+    const Impl& im = *impl;
+    const Config& cfg = im.config;
+    std::size_t total = slots * (aligned_total(target_checkpoint_sizes(cfg, im.max_rows)) +
+                                 (cfg.dspark ? draft_checkpoint_bytes(cfg) : 0));
+    const auto coding = coding_of(im.kv_encoding);
+    const std::size_t code_row = kv128::kv_code_bytes(coding), scale_row = kv128::kv_scale_bytes(coding);
+    const std::size_t heads = cfg.num_key_value_heads;
+    for (const std::uint32_t layer : visit_layers(cfg)) {
+        if (!cfg.is_full_attention(layer)) { continue; }
+        total += 2 * (aligned(heads * end * code_row) + aligned(heads * end * scale_row));
+    }
+    if (cfg.dspark) {
+        for (std::size_t l = 0; l < cfg.dspark->num_hidden_layers; ++l) {
+            if (!cfg.dspark->full_attention[l]) { continue; }
+            total += 2 * aligned(std::size_t(cfg.dspark->num_key_value_heads) * end * kHead * sizeof(__half));
+        }
+    }
+    return total;
+}
+
+void Executor::spill(const Session& session, std::span<SessionCheckpoint* const> slots, std::uint32_t end,
+                     std::byte* host, std::size_t host_bytes) {
+    Impl& im = *impl;
+    if (host_bytes != prefix_host_bytes(slots.size(), end) || end > im.max_ctx) {
+        throw std::invalid_argument("inkling2 spill: host copy size does not match the prefix");
+    }
+    synchronize_drafter();
+    CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    std::size_t offset = 0;
+    const auto drafter_stream = [&]() { return im.remote ? im.remote->stream : im.stream; };
+    for (SessionCheckpoint* slot : slots) {
+        std::memcpy(host + offset, slot->store->target.data(), slot->store->target.size());
+        offset += aligned(slot->store->target.size());
+        if (slot->store->drafter.size() != 0) {
+            std::memcpy(host + offset, slot->store->drafter.data(), slot->store->drafter.size());
+            offset += aligned(slot->store->drafter.size());
+        }
+    }
+    const auto pieces = PrefixPieces::of(im.config, im.kv_encoding, session, end, offset);
+    for (const PlanePiece& piece : pieces) {
+        if (piece.width == 0) { continue; }
+        std::optional<CudaDeviceScope> scope;
+        if (piece.drafter && im.remote) { scope.emplace(im.remote->dev); }
+        CUDA_CHECK(cudaMemcpy2DAsync(host + piece.offset, piece.width, piece.device, piece.pitch, piece.width,
+                                     piece.heads, cudaMemcpyDeviceToHost,
+                                     piece.drafter ? drafter_stream() : im.stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    if (im.remote) {
+        CudaDeviceScope scope(im.remote->dev);
+        CUDA_CHECK(cudaStreamSynchronize(im.remote->stream));
+    }
+}
+
+void Executor::unspill(Session& session, std::span<SessionCheckpoint* const> slots,
+                       std::span<const std::uint32_t> positions, std::uint32_t end, const std::byte* host,
+                       std::size_t host_bytes) {
+    Impl& im = *impl;
+    if (host_bytes != prefix_host_bytes(slots.size(), end) || end > im.max_ctx || positions.size() != slots.size()) {
+        throw std::invalid_argument("inkling2 unspill: host copy size does not match the prefix");
+    }
+    synchronize_drafter();
+    CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    std::size_t offset = 0;
+    const auto drafter_stream = [&]() { return im.remote ? im.remote->stream : im.stream; };
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        SessionCheckpoint* slot = slots[i];
+        std::memcpy(slot->store->target.data(), host + offset, slot->store->target.size());
+        offset += aligned(slot->store->target.size());
+        if (slot->store->drafter.size() != 0) {
+            std::memcpy(slot->store->drafter.data(), host + offset, slot->store->drafter.size());
+            offset += aligned(slot->store->drafter.size());
+        }
+        slot->position_ = positions[i];
+    }
+    const auto pieces = PrefixPieces::of(im.config, im.kv_encoding, session, end, offset);
+    for (const PlanePiece& piece : pieces) {
+        if (piece.width == 0) { continue; }
+        std::optional<CudaDeviceScope> scope;
+        if (piece.drafter && im.remote) { scope.emplace(im.remote->dev); }
+        CUDA_CHECK(cudaMemcpy2DAsync(piece.device, piece.pitch, host + piece.offset, piece.width, piece.width,
+                                     piece.heads, cudaMemcpyHostToDevice,
+                                     piece.drafter ? drafter_stream() : im.stream));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(im.stream));
+    if (im.remote) {
+        CudaDeviceScope scope(im.remote->dev);
+        CUDA_CHECK(cudaStreamSynchronize(im.remote->stream));
+    }
 }
 
 void Executor::decode_step(Session& session, std::uint32_t token, std::int64_t position) {

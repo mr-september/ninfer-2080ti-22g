@@ -70,7 +70,7 @@ std::size_t SequencePlan::workspace_capacity_bytes() const noexcept {
 }
 
 std::size_t SequencePlan::host_capacity_bytes() const noexcept {
-    return impl_ ? impl_->link_host_bytes : 0;
+    return impl_ ? impl_->link_host_bytes + impl_->checkpoint_host_bytes + impl_->spill_bytes : 0;
 }
 
 SequencePlanner::SequencePlanner(std::unique_ptr<detail::SequencePlanImpl> impl) noexcept
@@ -144,6 +144,11 @@ SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProf
     }
     impl->session_bytes = execution::session_device_bytes(impl->profile->config, impl->kv_capacity,
                                                           impl->kv_encoding, chunk, !impl->drafter_off_device);
+    impl->prefix_reuse     = detail::prefix_reuse(options);
+    impl->spill_bytes      = impl->prefix_reuse ? detail::spill_capacity(options) : 0;
+    impl->checkpoint_host_bytes = impl->prefix_reuse
+        ? execution::kCheckpointSlots * execution::checkpoint_host_bytes(impl->profile->config, chunk)
+        : 0;
     impl->scratch_bytes = detail::executor_scratch_estimate_bytes(chunk) +
                           detail::sampling_layout(impl->profile->public_tokens).total_bytes;
     if (impl->drafter_off_device) {

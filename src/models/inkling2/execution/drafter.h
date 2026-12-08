@@ -38,6 +38,9 @@ namespace ninfer::models::inkling2::execution {
 [[nodiscard]] std::size_t drafter_workspace_bytes(const Config&, std::size_t rows, int splits_full);
 [[nodiscard]] std::size_t drafter_projection_estimate(const Config&, std::size_t rows);
 
+struct CheckpointRegions;
+struct PrefixPieces;
+
 // The state of one sequence in the drafter: per layer K then V halves [kv heads][slots][128] and
 // the recurrent head's kHistory FP32 context rows.
 class DraftSession {
@@ -54,6 +57,9 @@ public:
 
 private:
     friend class Drafter;
+    friend class Executor;
+    friend struct CheckpointRegions;
+    friend struct PrefixPieces;
     DeviceBuffer kv_, contexts_;
     std::vector<__half*> k_, v_;
     std::vector<int> ring_;                 // 0 full, else the slots of a sliding layer

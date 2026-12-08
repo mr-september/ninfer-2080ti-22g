@@ -1841,9 +1841,13 @@ private:
                 request->admission.fallback_reason = AdmissionFallbackReason::CapacityLimit;
                 continue;
             }
+            // The tokens at the front of the prompt that the bound sequence already holds: the Program's own
+            // prefix checkpoint, which is not a Resources source.
+            const std::uint32_t reused = instance_.program->bound_prefix_tokens(*sequence);
             const BeginSummary begin{.prompt_tokens = request->base_plan->summary().prompt_tokens,
-                                     .reused_prompt_tokens = 0,
-                                     .prefix_reuse_path    = PrefixReusePath::Root};
+                                     .reused_prompt_tokens = reused,
+                                     .prefix_reuse_path    = reused != 0 ? PrefixReusePath::Checkpoint
+                                                                         : PrefixReusePath::Root};
             {
                 std::lock_guard lock(queue_mutex_);
                 scheduler_.admitted(pending_, *request, max_concurrency_);
@@ -1858,9 +1862,14 @@ private:
             request->sequence           = std::move(*sequence);
             request->model_state        = EngineRequestState::Prefill;
             request->initial_binding_ns = elapsed_ns(*request->admitted_at, Clock::now());
-            ++cumulative_stats_.root_selections;
+            if (reused != 0) {
+                ++cumulative_stats_.checkpoint_selections;
+            } else {
+                ++cumulative_stats_.root_selections;
+            }
+            cumulative_stats_.reused_prompt_tokens += reused;
             cumulative_stats_.prompt_tokens += begin.prompt_tokens;
-            cumulative_stats_.last_selected_frontier_tokens = 0;
+            cumulative_stats_.last_selected_frontier_tokens = reused;
             slots_[*lane]                                   = request;
             return true;
         }

@@ -25,6 +25,7 @@ public:
                                                   const rt::ResolvedExecutionOptions& options);
     [[nodiscard]] std::optional<q::SequenceHandle> bind(const q::RequestBasePlan& base,
                                                         rt::LaneId lane);
+    [[nodiscard]] std::uint32_t bound_prefix_tokens(q::SequenceHandle sequence) const noexcept;
     [[nodiscard]] q::ResourceReservation reserve_units(std::span<const q::ExecutionUnit> units);
     [[nodiscard]] q::PrefillProgress advance_prefill(q::SequenceHandle sequence,
                                                      rt::ExecutionTiming* failed_timing,

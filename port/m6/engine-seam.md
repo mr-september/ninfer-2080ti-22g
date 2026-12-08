@@ -3,7 +3,7 @@
 Today the family runs only through `apps/logit_compare/inkling2_ppl.cpp` and a decode driver on `execution::Executor`. `registry.cpp` resolves `Inkling2LoopForCausalLM`, `construct_model` has no route, and `engine.cpp` hard-codes `qwen::Frontend` / `qwen::PreparedPrompt`.
 
 ## Scope, batch 1 first
-Supply `inkling2::RuntimeTypes`: Model, Parameters, Profile, Startup (`supports_graph=false`, one Resident placement, rejects concurrency above 1, vision, speculative), SequencePlanner (linear KV curve), single-lane SequenceHandle/ExecutionUnit, Program (token-loop prefill over `decode_step`, sampler on the bf16 logits, commit/abort/finish), Frontend. Deferred: context/prefix cache, preemption, vision, DSpark, grammar masks, CausalScoring (ppl app keeps using the executor), tool calls.
+Supply `inkling2::RuntimeTypes`: Model, Parameters, Profile, Startup (`supports_graph=false`, one Resident placement, rejects concurrency above 1, vision, speculative), SequencePlanner (linear KV curve), single-lane SequenceHandle/ExecutionUnit, Program (token-loop prefill over `decode_step`, sampler on the bf16 logits, commit/abort/finish), Frontend. Deferred: preemption, vision, DSpark, grammar masks, CausalScoring (ppl app keeps using the executor), tool calls.
 
 ## Frontend facts
 The artifact already stores tokenizer.json, tokenizer_config.json, chat_template.jinja, generation_config.json (verify with the reader). Gaps: the Qwen tokenizer hard-requires the Qwen split pattern, Inkling needs an o200k-style Split plus ByteLevel; the template uses `namespace`, `dictsort`, `tojson(sort_keys)`, `{% generation %}`, support unverified. Output is token-level messages ending `<|end_message|>`: thinking `<|message_model|><|content_thinking|>`, text `<|content_text|>`, tool `NAME<|content_invoke_tool_json|>`; stop `<|content_model_end_sampling|>` (200006); template default `reasoning_effort` 0.9.
@@ -78,6 +78,10 @@ Evidence (release build, artifact `inkling_2_mini.ninfer`, context 4096, through
 | presence penalty | 70.3 | 70.4 | |
 
 Acceptance length (tokens per round) at width 2 / 3: 2.21 / 2.59, 2.44 / 2.90, 1.95 / 2.01, 2.01 / 2.18 for the four prompts. Width 2 is the default: its mean equals width 3 (92.8 against 92.4; per prompt the widths differ by -7.1 to +5.8 tokens/s in both directions) and it verifies fewer rows. Measured speed-up 1.31 times plain on the four-prompt mean, against the D2 ceiling (decode step 70.2 tokens/s) of 92.7 at width 3 and 92.9 at width 2 (1.32 times) at 512 tokens, which counted neither the host decisions nor the sampler.
+
+## Prefix reuse (2026-12-08)
+
+The Program keeps the lane's planes and a `SessionCheckpoint`; design and bytes are in the [roadmap](../roadmap.md). Check: `ninfer-inkling2-engine-check engine` over prompts A (20,000 corpus tokens), B (23,000, extends A), B again, E (24,500, extends B) with `--corpus`, against `direct` over the same prompts with `"splits": [20000]` (B) and `[23000]` (E), which ends a prefill call where the Engine continues. Accept: B and E reuse 20,000 and 23,000 tokens, B again reuses none, and every output id equals the direct run with the splits (plain, `--dspark`, `--dspark --dspark-device 1`); with `--no-reuse` all equal the direct run without splits. Greedy 64-token outputs of the split and unsplit runs differ on E, so the comparison separates a restore from a fresh prefill. Result 2026-12-08: all equal; checkpoints 175 MiB each in host memory; decode fingerprints `dd7a5c9cd3b6b55b` (MXFP8) and `2393b50f647c825f` (INT8) unchanged; the server reuses text and image turns a request cancelled mid-prefill leaves the checkpoint usable, interleaved conversations swap in from host memory in about 1 s, and an identical retry continues from the marker checkpoint with the first run's reply.
 
 ## Residual edit: the runtime refusal-direction edit (2026-12-05)
 

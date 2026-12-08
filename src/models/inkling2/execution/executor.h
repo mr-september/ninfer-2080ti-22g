@@ -39,6 +39,9 @@ namespace ninfer::models::inkling2::execution {
 enum class KvEncoding : std::uint8_t { F16, Mxfp8, Int8 };
 
 class Session;       // owns KV planes, conv histories; one per sequence
+struct CheckpointRegions;
+struct PrefixPieces;
+class SessionCheckpoint;  // a copy of the part of a Session that exists only at its current end
 class DraftSession;  // the drafter's per-sequence state, owned by a Session of a model with the drafter
 
 // The DSpark drafter on another device than the executor's: that device's context (its stream and
@@ -92,6 +95,30 @@ public:
     // Returns the Session to the state of a new one (length 0, every plane and history zero),
     // asynchronously on the executor's stream. The decode graph captured for it stays valid.
     void reset(Session&);
+
+    // Prefix reuse. A Session's full-attention planes (and the drafter's) hold every position, so the
+    // positions below a point stay as they are while later ones are written; what exists only at the
+    // current end is the sliding visits' rings, the convolution histories and the drafter's rings and
+    // context rows. make_checkpoint() allocates a copy of those in pinned host memory, save()
+    // fills it at the Session's length, and restore() returns the Session to that length: it writes
+    // the copy back and zeroes the planes from there on, so the Session equals one that prefilled the
+    // first `position` tokens from reset, provided the planes below it still hold those tokens' K/V.
+    // All three wait for the work they depend on and are synchronous. A KV encoding of F16 has no
+    // checkpoint (its full visits share the rings' buffer).
+    [[nodiscard]] std::unique_ptr<SessionCheckpoint> make_checkpoint(const Session&) const;
+    void save(const Session&, SessionCheckpoint&);
+    void restore(Session&, const SessionCheckpoint&);
+
+    // Moving a prefix to host memory and back, so that another sequence can use the Session meanwhile:
+    // spill() writes the buffers of `slots` and the planes [0, planes_end) of the full visits (the target's
+    // and the drafter's) into `host`, which is prefix_host_bytes(slots.size(), planes_end) bytes (pinned
+    // memory copies at link speed), and unspill() reads them back and gives each slot its position. The
+    // Session's length and rings are untouched: restore() from a slot continues the sequence.
+    [[nodiscard]] std::size_t prefix_host_bytes(std::size_t slots, std::uint32_t planes_end) const;
+    void spill(const Session&, std::span<SessionCheckpoint* const> slots, std::uint32_t planes_end,
+               std::byte* host, std::size_t host_bytes);
+    void unspill(Session&, std::span<SessionCheckpoint* const> slots, std::span<const std::uint32_t> positions,
+                 std::uint32_t planes_end, const std::byte* host, std::size_t host_bytes);
 
     // One decode step for a single sequence: 48 visits, then the fused output mix + head.
     void decode_step(Session&, std::uint32_t token, std::int64_t position);
@@ -214,12 +241,31 @@ public:
 private:
     friend struct Executor::Impl;
     friend class Executor;
+    friend struct CheckpointRegions;
+    friend struct PrefixPieces;
     std::uint32_t length_ = 0;
     std::uint64_t id_;
     struct Storage;
     std::unique_ptr<Storage> store;   // KV planes + conv histories (site-addressed)
     std::unique_ptr<DraftSession> draft_;  // the DSpark drafter's context K/V (Config::dspark)
     bool draft_local_ = true;              // draft_ is on this Session's device
+};
+
+// What Executor::save() copies out of a Session: see Executor::make_checkpoint().
+class SessionCheckpoint {
+public:
+    ~SessionCheckpoint();
+    // The Session length it was saved at; 0 before the first save().
+    [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
+    // Pinned host bytes it holds.
+    [[nodiscard]] std::size_t host_bytes() const noexcept;
+
+private:
+    friend class Executor;
+    SessionCheckpoint();
+    struct Storage;
+    std::unique_ptr<Storage> store;
+    std::uint32_t position_ = 0;
 };
 
 // Device bytes of the vision scratch (workspace, patches, the rows the tower makes) for images of up
@@ -231,6 +277,12 @@ private:
 [[nodiscard]] std::size_t session_device_bytes(const Config&, std::uint32_t max_context,
                                                KvEncoding kv_encoding, std::uint32_t max_rows,
                                                bool with_drafter = true);
+
+// Pinned host bytes of a SessionCheckpoint of these parameters (equal to host_bytes()); the drafter's part is
+// draft_checkpoint_bytes(). A checkpoint lives in host memory: saving and restoring it is a copy of a few
+// hundred MiB over PCIe, and it takes no device memory.
+[[nodiscard]] std::size_t checkpoint_host_bytes(const Config&, std::uint32_t max_rows);
+[[nodiscard]] std::size_t draft_checkpoint_bytes(const Config&);
 
 // What the drafter on another device holds there besides its weights, and what its inputs take on
 // the executor's device, for calls of up to `chunk` rows: sums of the allocations the Executor makes,
@@ -249,6 +301,8 @@ struct RemoteDrafterPlan {
     }
 };
 inline constexpr int kTapSlots = 2;
+// Checkpoints a Program keeps: the end of the last prompt and its message marker.
+inline constexpr std::size_t kCheckpointSlots = 2;
 [[nodiscard]] RemoteDrafterPlan remote_drafter_plan(const Config&, std::uint32_t max_context,
                                                     std::uint32_t chunk);
 // The scratch a Program of a drafter on another device no longer holds on the executor's device: the

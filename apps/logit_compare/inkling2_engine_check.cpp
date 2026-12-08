@@ -5,6 +5,10 @@
 //                                                [--decode-only]
 //   scenarios <artifact> <out.json> [--max-context N]
 //
+// engine takes --dspark (the DSpark drafter, 3 drafts; --dspark-device N puts it on device N) and --no-reuse (no prefix checkpoint). A prompt with
+// "splits": [N, ...] makes `direct` end a prefill call at each N, as the Engine does when a request continues
+// from the checkpoint a request of exactly N tokens left: its output ids equal that Engine request's.
+//
 // <prompts.json> is an array of {"name", "user", "max_new"} (a one-message chat rendered by the
 // artifact's chat template) or {"name", "tokens", "max_new"} (the first `tokens` ids of --corpus).
 // Both modes decode greedily and stop after the stop token or `max_new` tokens, so their output
@@ -50,6 +54,7 @@ struct Prompt {
     std::string user;
     std::uint32_t tokens  = 0;
     std::uint32_t max_new = 0;
+    std::vector<std::uint32_t> splits; // prefill call boundaries in `direct`, besides the chunk size
 };
 
 struct Args {
@@ -57,6 +62,9 @@ struct Args {
     std::uint32_t max_context = 4096;
     int repeat                = 1;
     bool decode_only          = false;
+    bool dspark               = false;
+    bool no_reuse             = false;
+    int dspark_device         = -1;
 };
 
 Json read_json(const std::string& path) {
@@ -78,6 +86,7 @@ std::vector<Prompt> read_prompts(const std::string& path) {
         p.user    = item.value("user", "");
         p.tokens  = item.value("tokens", 0U);
         p.max_new = item.at("max_new");
+        p.splits  = item.value("splits", std::vector<std::uint32_t>{});
         out.push_back(std::move(p));
     }
     return out;
@@ -145,11 +154,17 @@ int run_engine(const Args& args) {
     options.artifact_path = args.artifact;
     options.max_context   = args.max_context;
     options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(args.max_context);
+    if (args.dspark) {
+        options.speculative.backend      = ninfer::SpeculativeBackend::DSpark;
+        options.speculative.draft_tokens = 3;
+        if (args.dspark_device >= 0) { options.dspark_device = args.dspark_device; }
+    }
+    options.context_cache.enabled = !args.no_reuse;
     Json report           = Json::array();
     ninfer::Engine engine(options);
     for (const auto& p : prompts) {
         for (int run = 0; run < args.repeat; ++run) {
-            ninfer::PreparedPrompt prompt = p.tokens != 0 ? engine.prepare_tokens(frontend.ids(p, corpus), false)
+            ninfer::PreparedPrompt prompt = p.tokens != 0 ? engine.prepare_tokens(frontend.ids(p, corpus), !args.no_reuse)
                                                            : engine.prepare(chat_input(p.user));
             ninfer::RequestOptions request;
             request.execution.sampling.temperature       = 0.0F;
@@ -164,6 +179,11 @@ int run_engine(const Args& args) {
             item["prompt_ids"]      = frontend.ids(p, corpus);
             item["ids"]             = result.generated_token_ids;
             item["finish"]          = finish_name(result.finish_reason);
+            item["reused_prompt_tokens"] = result.reused_prompt_tokens;
+            item["computed_prefill_tokens"] = result.computed_prefill_tokens;
+            item["speculative_rounds"]   = result.speculative.rounds;
+            item["speculative_drafted"]  = result.speculative.drafted_tokens;
+            item["speculative_accepted"] = result.speculative.accepted_tokens;
             item["content"]         = result.content;
             item["reasoning"]       = result.reasoning;
             item["prefill_seconds"] = result.timings.prefill_seconds;
@@ -236,12 +256,17 @@ int run_direct(const Args& args) {
             if (args.decode_only) {
                 for (std::size_t i = 0; i < prompt.size(); ++i) { executor.decode_step(*session, prompt[i], std::int64_t(i)); }
             } else {
-                for (std::size_t at = 0; at < prompt.size(); at += chunk) {
-                    const std::size_t rows = std::min<std::size_t>(chunk, prompt.size() - at);
+                for (std::size_t at = 0; at < prompt.size();) {
+                    std::size_t end = prompt.size();
+                    for (const std::uint32_t split : p.splits) {
+                        if (split > at && split < end) { end = split; }
+                    }
+                    const std::size_t rows = std::min<std::size_t>(chunk, end - at);
                     const bool last        = at + rows == prompt.size();
                     executor.prefill(*session, std::span<const std::uint32_t>(prompt).subspan(at, rows),
                                      std::int64_t(at), last ? exec::kLastRow : rows);
                     device.synchronize();
+                    at += rows;
                 }
             }
             device.synchronize();
@@ -509,6 +534,9 @@ Args parse(int argc, char** argv) {
         else if (option == "--corpus") { args.corpus = value(); }
         else if (option == "--repeat") { args.repeat = std::stoi(value()); }
         else if (option == "--decode-only") { args.decode_only = true; }
+        else if (option == "--dspark") { args.dspark = true; }
+        else if (option == "--no-reuse") { args.no_reuse = true; }
+        else if (option == "--dspark-device") { args.dspark_device = std::stoi(value()); }
         else { throw std::invalid_argument("unknown option: " + option); }
     }
     return args;

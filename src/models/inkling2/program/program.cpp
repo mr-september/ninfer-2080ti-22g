@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/buffer.h"
 #include "core/device.h"
+#include "core/host_context_arena.h"
 #include "core/tensor.h"
 #include "models/inkling2/execution/executor.h"
 #include "models/inkling2/execution/parameters.h"
@@ -13,6 +14,7 @@
 #include "runtime/contract/request_failure.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <map>
 #include <optional>
@@ -20,6 +22,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace ninfer::models::inkling2 {
@@ -29,6 +32,28 @@ namespace detail {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// A 64-bit digest of an image's patches, the identity of its cells in a prompt prefix (their token ids are
+// all the placeholder).
+[[nodiscard]] std::uint64_t digest(std::span<const std::uint16_t> patches) noexcept {
+    std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ patches.size();
+    const auto mix  = [&h](std::uint64_t word) {
+        h = (h ^ word) * 0xFF51AFD7ED558CCDULL;
+        h ^= h >> 32;
+    };
+    const char* bytes       = reinterpret_cast<const char*>(patches.data());
+    const std::size_t total = patches.size() * sizeof(std::uint16_t);
+    std::size_t at          = 0;
+    for (; at + 8 <= total; at += 8) {
+        std::uint64_t word;
+        std::memcpy(&word, bytes + at, 8);
+        mix(word);
+    }
+    std::uint64_t tail = 0;
+    std::memcpy(&tail, bytes + at, total - at);
+    mix(tail);
+    return h;
+}
 
 [[nodiscard]] double seconds_since(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
@@ -60,6 +85,7 @@ struct ProgramImpl {
     const std::uint32_t logit_rows;
     const SamplingLayout layout;
     const CudaExecutionView view;
+    const bool prefix_reuse;
 
     // The devices besides the main one that hold the vision tower or the drafter: their plans (with
     // their contexts) and the free memory on each once startup was through. Declared before the
@@ -75,6 +101,35 @@ struct ProgramImpl {
 
     execution::Executor executor;
     std::unique_ptr<execution::Session> session;
+    // Prefix reuse. The Session can continue a prompt from a checkpoint of its rings, histories and drafter
+    // state taken at the end of an earlier prompt (slot 0) or at its message marker (slot 1), as long as
+    // the planes below that position still hold the K/V of the first `at` tokens of `base`'s prompt, which
+    // no request that started from position zero (or failed) has overwritten. The checkpoints are null
+    // without prefix reuse.
+    static constexpr std::size_t kSlots = execution::kCheckpointSlots;
+    std::array<std::unique_ptr<execution::SessionCheckpoint>, kSlots> checkpoints;
+    struct Held {
+        std::shared_ptr<const RequestBasePlanImpl> base;
+        std::array<std::uint32_t, kSlots> at{}; // checkpoint positions, 0: the slot holds none
+        [[nodiscard]] bool any() const noexcept {
+            return base != nullptr && std::any_of(at.begin(), at.end(), [](std::uint32_t p) { return p != 0; });
+        }
+        [[nodiscard]] std::uint32_t last() const noexcept { return *std::max_element(at.begin(), at.end()); }
+    } held;
+    // What was moved out of the lane to host memory so that another prompt could use it: the same state
+    // (`held`), the planes [0, planes_end) and the checkpoints, in `memory`. Least recently used leaves
+    // first.
+    struct Spilled {
+        Held held;
+        std::uint32_t planes_end = 0;
+        std::size_t bytes        = 0;
+        HostContextAllocation memory;
+        std::uint64_t used = 0;
+    };
+    std::optional<HostContextArena> arena;
+    std::vector<Spilled> spilled;
+    std::uint64_t spill_clock = 0;
+    std::uint64_t spills = 0, unspills = 0;
     DeviceBuffer sampling_backing;
     MemoryArena sampling_workspace;
     PinnedHostBuffer host_backing;
@@ -103,6 +158,7 @@ struct ProgramImpl {
         std::uint64_t epoch = 0;
         std::shared_ptr<RequestBasePlanImpl> base;
         std::uint32_t cursor = 0;     // prompt tokens already in the Session
+        std::uint32_t reused = 0;     // of them, the prefix the request continued from a checkpoint with
         TokenId last_token   = 0;     // the newest sampled token, not yet fed to the model
         bool speculate       = false; // the request's sampling admits a speculative round
         std::uint32_t pending_rows = 0; // verified rows the pending round commits; 0: decode step
@@ -122,7 +178,7 @@ struct ProgramImpl {
           kv_capacity(plan.kv_capacity), kv_encoding(plan.kv_encoding), chunk(plan.chunk),
           draft_tokens(plan.draft_tokens), token_domain(source.model.resources().public_token_count),
           logit_rows(source.model.config().unpadded_vocab_size),
-          layout(sampling_layout(token_domain)), view(device_context.execution_view()),
+          layout(sampling_layout(token_domain)), view(device_context.execution_view()), prefix_reuse(plan.prefix_reuse),
           sidecars(plan.sidecars), vision_off_device(plan.vision_off_device),
           drafter_off_device(plan.drafter_off_device), link(plan.link),
           drafter_weights(load_drafter(source, plan)),
@@ -155,6 +211,10 @@ struct ProgramImpl {
             }
         }
         session = executor.make_session();
+        if (prefix_reuse) {
+            for (auto& slot : checkpoints) { slot = executor.make_checkpoint(*session); }
+            if (plan.spill_bytes != 0) { arena.emplace(plan.spill_bytes, std::size_t(1) << 20); }
+        }
         device.synchronize();
         executor.synchronize_drafter();
         for (const SidecarPlan& side : sidecars) {
@@ -177,6 +237,13 @@ struct ProgramImpl {
         if (drafter_off_device &&
             session->draft_bytes() != execution::remote_drafter_plan(source.model.config(), kv_capacity, chunk).session) {
             throw std::logic_error("the drafter's Session allocation differs from its planned bytes");
+        }
+        if (checkpoints[0]) {
+            std::size_t bytes = 0;
+            for (const auto& slot : checkpoints) { bytes += slot->host_bytes(); }
+            if (bytes != kSlots * execution::checkpoint_host_bytes(source.model.config(), chunk)) {
+                throw std::logic_error("the checkpoint allocation differs from its planned bytes");
+            }
         }
     }
 
@@ -268,6 +335,7 @@ struct ProgramImpl {
         lane.base.reset();
         lane.pending_open = false;
         lane.cursor       = 0;
+        lane.reused       = 0;
         lane.image_rows.clear();
     }
 
@@ -384,6 +452,13 @@ struct ProgramImpl {
             throw std::invalid_argument("prepared prompt has images but the Engine has no vision");
         }
         base->images                          = data.images;
+        base->allow_reuse                     = options.allow_prefix_reuse && data.reusable;
+        if (!data.reuse_points.empty() && data.reuse_points.back() < base->prompt.size()) {
+            base->marker = data.reuse_points.back();
+        }
+        if (prefix_reuse && base->allow_reuse) {
+            for (const PreparedImage& image : base->images) { base->image_hashes.push_back(digest(*image.patches)); }
+        }
         base->summary.prompt_tokens           = static_cast<std::uint32_t>(base->prompt.size());
         base->summary.requested_output_tokens = options.requested_output_tokens;
         const std::uint32_t capacity_output = capacity - base->summary.prompt_tokens + 1U;
@@ -397,19 +472,184 @@ struct ProgramImpl {
         return RequestBasePlan(std::move(base));
     }
 
+    void invalidate_prefix() noexcept { held = {}; }
+
+    // Whether `request`'s prompt starts with the first `at` tokens of `plan`'s, the images that start below
+    // `at` lying whole below it and being the same in both.
+    [[nodiscard]] static bool shares_prefix(const RequestBasePlanImpl& plan, std::uint32_t at,
+                                            const RequestBasePlanImpl& request) {
+        if (plan.prompt.size() < at || request.prompt.size() < at ||
+            !std::equal(plan.prompt.begin(), plan.prompt.begin() + at, request.prompt.begin())) {
+            return false;
+        }
+        const auto images_below = [at](const RequestBasePlanImpl& p) {
+            std::vector<std::tuple<std::size_t, std::uint32_t, std::uint64_t>> out;
+            for (std::size_t i = 0; i < p.images.size(); ++i) {
+                const PreparedImage& image = p.images[i];
+                if (image.first_token >= at) { continue; }
+                if (image.first_token + image.cells > at) { return std::optional<decltype(out)>{}; }
+                out.emplace_back(image.first_token, image.cells, p.image_hashes[i]);
+            }
+            return std::optional<decltype(out)>{std::move(out)};
+        };
+        const auto mine = images_below(request), theirs = images_below(plan);
+        return mine && theirs && *mine == *theirs;
+    }
+
+    // The slot of `from` whose checkpoint the request continues from: the latest one that lies before the end
+    // of its prompt (a token is left to compute) and whose prefix the prompt starts with; -1 if none.
+    [[nodiscard]] static int best_slot(const Held& from, const RequestBasePlanImpl& request) {
+        int best = -1;
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            const std::uint32_t at = from.at[i];
+            if (from.base == nullptr || at == 0 || at >= request.prompt.size() ||
+                (best >= 0 && at <= from.at[std::size_t(best)])) {
+                continue;
+            }
+            if (shares_prefix(*from.base, at, request)) { best = int(i); }
+        }
+        return best;
+    }
+
+    // The spilled prefix a request continues from best (the latest checkpoint, then the most recent), or -1.
+    [[nodiscard]] int best_spilled(const RequestBasePlanImpl& request) const {
+        int best = -1;
+        std::uint32_t best_at = 0;
+        for (std::size_t i = 0; i < spilled.size(); ++i) {
+            const int slot = best_slot(spilled[i].held, request);
+            if (slot < 0) { continue; }
+            const std::uint32_t at = spilled[i].held.at[std::size_t(slot)];
+            if (best < 0 || at > best_at || (at == best_at && spilled[i].used > spilled[std::size_t(best)].used)) {
+                best    = int(i);
+                best_at = at;
+            }
+        }
+        return best;
+    }
+
+    [[nodiscard]] std::vector<execution::SessionCheckpoint*> held_slots(const Held& state,
+                                                                       std::vector<std::uint32_t>* positions = nullptr) {
+        std::vector<execution::SessionCheckpoint*> out;
+        for (std::size_t i = 0; i < kSlots; ++i) {
+            if (state.at[i] == 0) { continue; }
+            out.push_back(checkpoints[i].get());
+            if (positions != nullptr) { positions->push_back(state.at[i]); }
+        }
+        return out;
+    }
+
+    // Moves the lane's prefix to host memory, so that the request about to overwrite the lane leaves it
+    // reusable: the entries it extends are dropped, the least recently spilled ones leave until it fits, and
+    // it is dropped itself when nothing more can leave. `keep` (an entry's `used`, 0: none) is not evicted.
+    void spill_lane(std::uint64_t keep) {
+        if (!arena || !held.any()) { return; }
+        const std::uint32_t end = held.last();
+        const auto slots        = held_slots(held);
+        const std::size_t bytes = executor.prefix_host_bytes(slots.size(), end);
+        std::erase_if(spilled, [&](const Spilled& entry) {
+            return entry.used != keep && entry.held.last() <= end &&
+                   shares_prefix(*held.base, entry.held.last(), *entry.held.base);
+        });
+        std::optional<HostContextAllocation> memory = arena->allocate(bytes);
+        while (!memory) {
+            auto victim = spilled.end();
+            for (auto it = spilled.begin(); it != spilled.end(); ++it) {
+                if (it->used != keep && (victim == spilled.end() || it->used < victim->used)) { victim = it; }
+            }
+            if (victim == spilled.end()) { return; }
+            spilled.erase(victim);
+            memory = arena->allocate(bytes);
+        }
+        executor.spill(*session, slots, end, static_cast<std::byte*>(memory->data()), bytes);
+        spilled.push_back(Spilled{held, end, bytes, std::move(*memory), ++spill_clock});
+        ++spills;
+    }
+
+    // Brings a spilled prefix back into the lane (its planes and checkpoints; the Session continues from a
+    // slot through restore()).
+    void unspill_into_lane(std::uint64_t id) {
+        const auto it = std::find_if(spilled.begin(), spilled.end(), [&](const Spilled& e) { return e.used == id; });
+        if (it == spilled.end()) { throw std::logic_error("the spilled prefix to restore is gone"); }
+        Spilled entry = std::move(*it);
+        spilled.erase(it);
+        std::vector<std::uint32_t> positions;
+        const auto slots = held_slots(entry.held, &positions);
+        executor.unspill(*session, slots, positions, entry.planes_end,
+                         static_cast<const std::byte*>(entry.memory.data()), entry.bytes);
+        held          = entry.held;
+        session_dirty = true;
+        ++unspills;
+    }
+
+    // Prepares the Session for a request and returns how many of its first tokens it already holds. From the
+    // lane's own checkpoints when its prompt continues them; else from a spilled prefix (the lane's one is
+    // spilled first); else from reset.
+    std::uint32_t acquire_prefix(const std::shared_ptr<RequestBasePlanImpl>& request) {
+        if (!checkpoints[0]) {
+            if (session_dirty) {
+                executor.reset(*session);
+                session_dirty = false;
+            }
+            return 0;
+        }
+        int slot = request->allow_reuse ? best_slot(held, *request) : -1;
+        try {
+            if (slot < 0) {
+                const int entry = request->allow_reuse ? best_spilled(*request) : -1;
+                const std::uint64_t id = entry >= 0 ? spilled[std::size_t(entry)].used : 0;
+                spill_lane(id);
+                invalidate_prefix();
+                if (id != 0) {
+                    unspill_into_lane(id);
+                    slot = best_slot(held, *request);
+                }
+            }
+            if (slot < 0) {
+                invalidate_prefix();
+                if (session_dirty) {
+                    executor.reset(*session);
+                    session_dirty = false;
+                }
+                // The checkpoints this request takes describe its prompt.
+                if (request->allow_reuse) { held.base = request; }
+                return 0;
+            }
+            // Continue from the slot: the planes below `at` hold this prompt's first tokens, the rings,
+            // histories and drafter state come back from the copy, the rest is zeroed as reset leaves it,
+            // and the later checkpoints no longer describe the planes.
+            const std::uint32_t at = held.at[std::size_t(slot)];
+            executor.restore(*session, *checkpoints[std::size_t(slot)]);
+            for (std::uint32_t& p : held.at) {
+                if (p > at) { p = 0; }
+            }
+            held.base = request;
+            // A checkpoint at the end of the earlier prompt that is also this prompt's marker (the earlier
+            // prompt ended where this one's last message starts) moves to slot 1, since the end of this prompt
+            // goes to slot 0: a retry or an edit of the last message then continues from it.
+            if (slot == 0 && request->marker == at) {
+                std::swap(checkpoints[0], checkpoints[1]);
+                held.at[1] = at;
+                held.at[0] = 0;
+            }
+            session_dirty = true;
+            return at;
+        } catch (...) {
+            invalidate_prefix();
+            throw;
+        }
+    }
+
     std::optional<SequenceHandle> bind(const RequestBasePlan& base, runtime::LaneId id) {
         if (id.value != 0) { throw std::invalid_argument("Inkling-2 has one lane"); }
         if (base.impl_ == nullptr) { throw std::invalid_argument("request plan is empty"); }
         if (lane.lifecycle != Lifecycle::Empty) { return std::nullopt; }
-        if (session_dirty) {
-            executor.reset(*session);
-            session_dirty = false;
-        }
+        const std::uint32_t reused = acquire_prefix(base.impl_);
         install_sampling(base.impl_->sampling);
         lane.base      = base.impl_;
         lane.lifecycle = Lifecycle::Prefill;
         lane.epoch     = next_epoch++;
-        lane.cursor    = 0;
+        lane.cursor    = reused;
+        lane.reused    = reused;
         lane.image_rows.clear();
         lane.timings   = {};
         lane.pending_rows = 0;
@@ -537,13 +777,16 @@ struct ProgramImpl {
         const std::size_t hidden = parameters.model.config().hidden_size;
         std::uint32_t widest     = 0;
         for (const PreparedImage& image : lane.base->images) {
+            if (image.first_token + image.cells <= lane.cursor) { continue; } // inside the reused prefix
             widest = std::max(widest, std::uint32_t(image.grid_w) * std::uint32_t(image.grid_h));
         }
         ensure_vision(widest);
         lane.image_rows.clear();
         try {
             for (const PreparedImage& image : lane.base->images) {
-                auto& rows = lane.image_rows.emplace_back(std::size_t(image.cells) * hidden);
+                const bool inside = image.first_token + image.cells <= lane.cursor;
+                auto& rows = lane.image_rows.emplace_back(inside ? std::size_t(0) : std::size_t(image.cells) * hidden);
+                if (inside) { continue; }
                 const std::uint32_t made =
                     executor.encode_image(*image.patches, image.grid_w, image.grid_h, rows);
                 if (made != image.cells) {
@@ -568,12 +811,28 @@ struct ProgramImpl {
         }
         const auto& prompt        = lane.base->prompt;
         const std::uint32_t total = static_cast<std::uint32_t>(prompt.size());
-        const std::uint32_t rows  = std::min(chunk, total - lane.cursor);
+        // With prefix reuse a chunk ends at the prompt's message marker, where the checkpoint of slot 1 is taken.
+        const bool taking         = checkpoints[0] != nullptr && lane.base->allow_reuse;
+        const std::uint32_t marker = taking ? lane.base->marker : 0;
+        std::uint32_t rows        = std::min(chunk, total - lane.cursor);
+        if (marker > lane.cursor && marker < lane.cursor + rows) { rows = marker - lane.cursor; }
         const bool last           = lane.cursor + rows == total;
         const auto started        = Clock::now();
         runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed);
         session_dirty = true;
-        if (lane.cursor == 0 && !lane.base->images.empty()) { encode_images(); }
+        // A failure leaves the planes in a state the checkpoint no longer describes.
+        struct Guard {
+            ProgramImpl& program;
+            bool armed = true;
+            ~Guard() { if (armed) { program.invalidate_prefix(); } }
+        } guard{*this};
+        // Once per request, for the images the continued prefix does not already hold.
+        if (lane.cursor == lane.reused &&
+            std::any_of(lane.base->images.begin(), lane.base->images.end(), [&](const PreparedImage& image) {
+                return image.first_token + image.cells > lane.cursor;
+            })) {
+            encode_images();
+        }
         // The pieces of images that fall inside this chunk, rows relative to it.
         std::vector<execution::ImageRows> pieces;
         for (std::size_t i = 0; i < lane.base->images.size(); ++i) {
@@ -601,10 +860,19 @@ struct ProgramImpl {
         lane.cursor += rows;
         lane.timings.prefill_seconds += seconds_since(started);
         if (last) { lane.image_rows.clear(); }
+        if (taking && (last || lane.cursor == marker)) {
+            // The Session is at the marker or at the end of the prompt: the state a later prompt that starts
+            // with the first tokens continues from, as long as the planes below it stay.
+            const std::size_t slot = last ? 0 : 1;
+            executor.save(*session, *checkpoints[slot]);
+            held.base     = lane.base;
+            held.at[slot] = lane.cursor;
+        }
+        guard.armed = false;
 
         PrefillProgress out;
-        out.summary = {.prompt_tokens = total, .reused_prompt_tokens = 0,
-                       .prefix_reuse_path = PrefixReusePath::Root};
+        out.summary = {.prompt_tokens = total, .reused_prompt_tokens = lane.reused,
+                       .prefix_reuse_path = lane.reused != 0 ? PrefixReusePath::Checkpoint : PrefixReusePath::Root};
         out.processed_prompt_tokens = rows;
         out.complete                = last;
         if (last) {
@@ -839,6 +1107,7 @@ struct ProgramImpl {
     }
 
     void fail_all_cleanup() noexcept {
+        invalidate_prefix();
         try {
             device.synchronize();
             executor.synchronize_drafter();
@@ -951,6 +1220,10 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt,
 
 std::optional<SequenceHandle> Program::bind(const RequestBasePlan& base, runtime::LaneId lane) {
     return impl_->bind(base, lane);
+}
+
+std::uint32_t Program::bound_prefix_tokens(SequenceHandle sequence) const noexcept {
+    return impl_->valid(sequence) ? impl_->lane.reused : 0;
 }
 
 ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units) {

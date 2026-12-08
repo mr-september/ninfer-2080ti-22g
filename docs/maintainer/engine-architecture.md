@@ -113,8 +113,9 @@ Model 拥有 config、绑定、Use、权重 backing 和只读资源。ModelInsta
 模型合同 `RuntimeTypes` 的 `kContextCache` 声明 Program 是否拥有 checkpoint、reclaim、pause/snapshot、
 capture 与 replay。为 false 的合同不声明这些 Program 方法和类型：EngineCore 以 `if constexpr` 编译掉
 对应调用，用 `Program::bind(base, lane)` 同步绑定请求，ResourceManager 不存在，Engine 从不暂停或回收。
-它仍须提供 `ContextResources`、`reserve_units` 与 `physical_usage`，`commit`/`advance_prefill` 的结果
-不得报告 capture。`tests/runtime/engine_core_contract_check.cpp` 以最小 Program 声明编译这一合同。
+它仍须提供 `ContextResources`、`reserve_units`、`physical_usage` 与 `bound_prefix_tokens(sequence)`
+（bind 之后 lane 已持有的 prompt 前缀 token 数，Engine 据此跳过这些 token 并计入 `checkpoint_selections`），
+`commit`/`advance_prefill` 的结果不得报告 capture。`tests/runtime/engine_core_contract_check.cpp` 以最小 Program 声明编译这一合同。
 PreparedPrompt 的内部类型是各 ActiveModel 备选项的 PreparedPrompt 去重后的 variant。
 
 `kCausalScoring` 为 false 的合同没有 CausalScoreCore，Engine 在 CausalScoring 目的下拒绝它。Inkling-2-Mini
@@ -122,7 +123,12 @@ PreparedPrompt 的内部类型是各 ActiveModel 备选项的 PreparedPrompt 去
 Session 持有的固定线性曲线（最小与最大页数相等，`Startup::plan` 只接受 `max_context` 对应的点）。
 `Startup::supports_graph=false`，Executor 自带解码图，Engine 的 CUDA Graph 选项对它无效。
 `construct_model` 在该路径把 `context_cache` 选项清零（normalize 阶段尚不知架构，已按并发数设置的槽位
-与 Host 容量在此作废），因此不为它分配任何缓存资源。
+与 Host 容量在此作废），因此不为它分配 Host 或额外 State 资源；`context_cache.enabled` 保留，它选择 Program 自有的前缀检查点：
+lane 的 KV 平面保留上一个 prompt 的 K/V，`SessionCheckpoint` 保存只在其末尾存在的 sliding ring、卷积历史与
+drafter 状态，保存为两个检查点（prompt 末尾与最后一条消息的起点 marker，各 175 MiB，位于固定 Host 内存，
+不占设备显存）；更长且以同一前缀（含相同图像）开头的 prompt 在 bind 时恢复其一并只做后缀 prefill，相同
+prompt 从 marker 检查点继续。另一个 prompt 占用 lane 时，该前缀（planes 与检查点）换出到 Host
+（`--host-context-mib`，默认 8 GiB，0 关闭），被延续时换回。
 
 `models/common` 只提供明确的可复用能力：权重 ID/Use 与绑定、Qwen Frontend/Vision、逻辑上下文
 存储和 MoE 执行。Vision 编码器接收自己的 config、参数、workspace 和 CUDA 执行视图；特征交接

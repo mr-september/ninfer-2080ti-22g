@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_link.h"
+#include "core/os.h"
 #include "models/inkling2/execution/executor.h"
 #include "models/inkling2/execution/profile.h"
 #include "models/inkling2/frontend/frontend.h"
@@ -92,6 +93,26 @@ struct VisionPlanBytes {
     throw std::invalid_argument("Inkling-2 stores KV as mxfp8 or int8");
 }
 
+// Host memory for the prefixes a Program spills when another prompt takes the lane: --host-context-mib, or
+// 8 GiB halved while the pinned memory would not fit the machine (pinning needs about twice the pinned
+// bytes free; the link slots, the embedding and the weight staging take about 2 GiB besides).
+inline constexpr std::size_t kDefaultSpillBytes = std::size_t(8) << 30;
+[[nodiscard]] inline std::size_t spill_capacity(const EngineOptions& options) {
+    if (options.context_cache.host_capacity_bytes) { return *options.context_cache.host_capacity_bytes; }
+    std::size_t bytes          = kDefaultSpillBytes;
+    const std::uint64_t available = os::available_physical_bytes();
+    while (available != 0 && bytes > (std::size_t(512) << 20) && 2 * (bytes + (std::size_t(2) << 30)) > available) {
+        bytes /= 2;
+    }
+    return bytes;
+}
+
+// Whether the Program keeps a prefix checkpoint: the options enable history, so that a later prompt can
+// continue from the sequence that last ran (the Program's KV is always quantized; see Executor::make_checkpoint).
+[[nodiscard]] inline bool prefix_reuse(const EngineOptions& options) noexcept {
+    return options.context_cache.enabled;
+}
+
 struct SequencePlanImpl {
     std::shared_ptr<const execution::ModelProfile> profile;
     runtime::SequenceCapacityCurve curve;
@@ -117,6 +138,9 @@ struct SequencePlanImpl {
     std::optional<DeviceLinkProbe> link;
     std::vector<SidecarPlan> sidecars;
     std::shared_ptr<const ResidualEdit> residual_edit; // null: no edit
+    bool prefix_reuse = false;     // the Program keeps a checkpoint of the last prompt
+    std::size_t checkpoint_host_bytes = 0; // pinned host bytes of the checkpoints
+    std::size_t spill_bytes = 0;      // pinned host memory for spilled prefixes (0: no spilling)
     std::size_t session_bytes = 0;
     std::size_t scratch_bytes = 0;
     std::size_t device_reservation_bytes = 0;
@@ -126,6 +150,9 @@ struct RequestBasePlanImpl {
     runtime::RequestPlanSummary summary;
     std::vector<std::uint32_t> prompt;
     std::vector<PreparedImage> images; // their cells are runs of `prompt`
+    std::vector<std::uint64_t> image_hashes; // of each image's patches, for the prefix identity
+    bool allow_reuse = true;           // the request may continue from the Program's checkpoint
+    std::uint32_t marker = 0;          // a position inside the prompt where a later prompt may branch (0: none)
     ops::SamplingConfig sampling;
 };
 

@@ -6,6 +6,12 @@
 // plan a request, bind it to the lane synchronously, advance its prefill in chunks, decode a round
 // (one token, or with the DSpark drafter the accepted drafts and one more), commit or abort, finish. There is no checkpoint, reclaim, pause, capture or
 // replay, and a unit never fails to reserve (the Session holds every context position).
+//
+// Prefix reuse (EngineOptions::context_cache.enabled) lives behind that contract: the planes of the lane
+// keep the K/V of the last prompt, two SessionCheckpoints (host memory) keep what exists only at the end of it
+// and at its message marker, and bind() continues a prompt that starts with those tokens (and the same images)
+// from one of them; the Engine reads the count through bound_prefix_tokens() and prefills only the rest. A
+// prompt that takes the lane moves the old prefix to a host arena (spill) and brings it back when continued.
 
 #include "core/device_link.h"
 #include "models/inkling2/frontend/frontend.h"
@@ -263,6 +269,9 @@ public:
     // Takes the lane for the request, or returns nothing while another sequence holds it.
     [[nodiscard]] std::optional<SequenceHandle> bind(const RequestBasePlan& base,
                                                      runtime::LaneId lane);
+    // The prompt tokens at the front of the bound request that the lane already holds (its prefix checkpoint
+    // restored at bind); the Engine skips them.
+    [[nodiscard]] std::uint32_t bound_prefix_tokens(SequenceHandle sequence) const noexcept;
     [[nodiscard]] ResourceReservation reserve_units(std::span<const ExecutionUnit> units);
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
                                                   runtime::ExecutionTiming* failed_timing = nullptr,

@@ -160,6 +160,10 @@ public:
         }
         markers = std::make_shared<const frontend::MessageMarkers>(
             frontend::MessageMarkers::from(*tokenizer));
+        for (const char* name : {"<|message_system|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>"}) {
+            const std::vector<TokenId> header = tokenizer->encode(name);
+            if (header.size() == 1) { message_headers.push_back(header.front()); }
+        }
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
                 throw std::invalid_argument(
@@ -190,9 +194,22 @@ public:
         thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(control));
     }
 
+    // Where a later prompt may branch off this one: the start of its last message before the generation
+    // prompt, the second-to-last message header (empty when the prompt has fewer than two).
+    [[nodiscard]] std::vector<std::uint32_t> reuse_points(const std::vector<TokenId>& ids) const {
+        std::vector<std::uint32_t> headers;
+        for (std::size_t i = ids.size(); i-- > 0 && headers.size() < 2;) {
+            if (std::find(message_headers.begin(), message_headers.end(), ids[i]) != message_headers.end()) {
+                headers.push_back(static_cast<std::uint32_t>(i));
+            }
+        }
+        return headers.size() < 2 ? std::vector<std::uint32_t>{} : std::vector<std::uint32_t>{headers[1]};
+    }
+
     frontend::CompiledChatTemplate chat_template;
     std::shared_ptr<const qfi::Tokenizer> tokenizer;
     std::shared_ptr<const frontend::MessageMarkers> markers;
+    std::vector<TokenId> message_headers; // the tokens that open a message
     // The guidance text and `<|end_message|>`: what the Engine appends when a budget is spent.
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     StopPolicy defaults;
@@ -399,6 +416,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     prepared->stats.media_preprocess_seconds =
         std::chrono::duration<double>(Clock::now() - media_started).count();
     prepared->stats.media_preprocess_work_seconds = prepared->stats.media_preprocess_seconds;
+    prepared->reuse_points     = impl_->reuse_points(expanded);
     prepared->token_ids        = std::move(expanded);
     prepared->tools            = std::move(tools);
     prepared->tokenize_seconds = tokenize_seconds;

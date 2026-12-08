@@ -43,6 +43,9 @@ struct PreparedPromptData {
     std::vector<TokenId> token_ids;
     std::vector<PreparedImage> images;
     bool reusable = true;
+    // Token positions inside the prompt where a later prompt may branch off (ascending), for the Program's
+    // prefix checkpoints: the start of the last message before the generation prompt.
+    std::vector<std::uint32_t> reuse_points;
     std::shared_ptr<const frontend::DeclaredTools> tools;
     PromptPreparationStats stats;
     double seconds          = 0.0;
