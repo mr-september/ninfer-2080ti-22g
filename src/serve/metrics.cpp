@@ -2,6 +2,8 @@
 
 #include "product/speculative_options.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -80,6 +82,26 @@ void Metrics::done(const GenerationOutcome& outcome) {
     }
     requests_.duration.observe(outcome.metrics.total_seconds);
     requests_.queue.observe(outcome.metrics.engine_timing.queue_wait_seconds);
+
+    const GenerationMetrics& m = outcome.metrics;
+    RecentRequest recent;
+    recent.finished_unix_seconds =
+        std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    recent.engine_request_id = m.engine_request_id;
+    recent.cancelled         = outcome.finish_reason == FinishReason::Cancelled;
+    recent.prompt_tokens     = outcome.prompt_tokens;
+    recent.cached_tokens     = static_cast<int>(m.prefix_cache_hit_tokens);
+    recent.completion_tokens = outcome.completion_tokens;
+    recent.ttft_seconds      = m.ttft_seconds;
+    recent.total_seconds     = m.total_seconds;
+    // Prefill produces the first token; decode throughput covers the remaining ones.
+    if (m.decode_seconds > 0.0 && outcome.completion_tokens > 1) {
+        recent.decode_tokens_per_second = (outcome.completion_tokens - 1) / m.decode_seconds;
+    }
+    recent.draft_tokens    = m.speculative_draft_tokens;
+    recent.accepted_tokens = m.speculative_accepted_tokens;
+    recent_.push_back(recent);
+    if (recent_.size() > kRecentRequests) { recent_.pop_front(); }
 }
 
 void Metrics::rejected() {
@@ -99,6 +121,85 @@ void Metrics::failed(bool cancelled) {
 void Metrics::response_failed() {
     std::lock_guard lock(mutex_);
     ++requests_.response_failures;
+}
+
+std::string Metrics::render_dashboard(const RuntimeStats& stats, bool ready,
+                                      const DeviceMemoryUsage& device) const {
+    using Json = nlohmann::json;
+    Requests requests;
+    std::deque<RecentRequest> recent;
+    {
+        std::lock_guard lock(mutex_);
+        requests = requests_;
+        recent   = recent_;
+    }
+    Json root;
+    root["ready"]               = ready;
+    root["model"]               = model_;
+    root["speculative_backend"] = product::speculative_backend_name(options_.speculative.backend);
+    root["draft_window"]        = options_.speculative.draft_tokens;
+    root["start_unix_seconds"]  = start_seconds_;
+    root["now_unix_seconds"] =
+        std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    root["max_context"]     = options_.max_context;
+    root["max_concurrency"] = options_.max_concurrency;
+
+    root["counters"] = {
+        {"prompt_tokens", stats.prompt_tokens - baseline_.prompt_tokens},
+        {"reused_prompt_tokens", stats.reused_prompt_tokens - baseline_.reused_prompt_tokens},
+        {"prefill_tokens", stats.computed_prefill_tokens - baseline_.computed_prefill_tokens},
+        {"generated_tokens", stats.generated_tokens - baseline_.generated_tokens},
+        {"decode_tokens", stats.committed_decode_tokens - baseline_.committed_decode_tokens},
+        {"spec_rounds", stats.speculative_rounds - baseline_.speculative_rounds},
+        {"spec_draft_tokens", stats.speculative_draft_tokens - baseline_.speculative_draft_tokens},
+        {"spec_accepted_tokens",
+         stats.speculative_accepted_tokens - baseline_.speculative_accepted_tokens},
+        {"preemptions", stats.preemptions - baseline_.preemptions},
+    };
+    root["gauges"]   = {{"running", stats.running_requests},
+                        {"waiting", stats.waiting_requests},
+                        {"paused", stats.paused_requests},
+                        {"prefilling", stats.prefilling_requests},
+                        {"decode_ready", stats.decode_ready_requests}};
+    root["requests"] = {{"completed", requests.completed},
+                        {"cancelled", requests.cancelled},
+                        {"failed", requests.failed},
+                        {"rejected", requests.rejected}};
+
+    Json pools = Json::array();
+    for (const ContextKvPoolUsage& pool : stats.kv_pools) {
+        pools.push_back({{"label", pool.label},
+                         {"used", pool.occupied_page_groups},
+                         {"capacity", pool.capacity_page_groups}});
+    }
+    root["kv_pools"] = std::move(pools);
+    root["memory"]   = {
+        {"device_budget_bytes", memory_.device_budget_bytes},
+        {"weights_bytes", memory_.weights.capacity_bytes},
+        {"sequence_bytes", memory_.sequence.capacity_bytes},
+        {"workspace_bytes", memory_.workspace.capacity_bytes},
+        {"kv_payload_bytes", memory_.kv_payload_bytes},
+        {"device_valid", device.valid},
+        {"device_free_bytes", device.free_bytes},
+        {"device_total_bytes", device.total_bytes},
+    };
+
+    Json rows = Json::array();
+    for (auto it = recent.rbegin(); it != recent.rend(); ++it) {
+        rows.push_back({{"finished", it->finished_unix_seconds},
+                        {"id", it->engine_request_id},
+                        {"cancelled", it->cancelled},
+                        {"prompt_tokens", it->prompt_tokens},
+                        {"cached_tokens", it->cached_tokens},
+                        {"completion_tokens", it->completion_tokens},
+                        {"ttft", it->ttft_seconds},
+                        {"total", it->total_seconds},
+                        {"decode_tps", it->decode_tokens_per_second},
+                        {"draft_tokens", it->draft_tokens},
+                        {"accepted_tokens", it->accepted_tokens}});
+    }
+    root["recent"] = std::move(rows);
+    return root.dump();
 }
 
 std::string Metrics::render(const RuntimeStats& stats, bool ready) const {

@@ -1,5 +1,7 @@
 #include "serve/metrics.h"
 
+#include <nlohmann/json.hpp>
+
 #include <iostream>
 #include <string>
 #include <thread>
@@ -106,5 +108,26 @@ int main() {
               constrained.find("ninfer_constraint_mask_upload_bytes_total 128\n") !=
                   std::string::npos,
           "interrupted complete constraint lost its state or actual work");
+
+    // Dashboard snapshot: counters are relative to the attachment baseline, recent requests are
+    // newest first and bounded, and decode throughput excludes the prefill-produced first token.
+    outcome.constraint                          = std::nullopt;
+    outcome.finish_reason                       = FinishReason::OutputLimit;
+    outcome.completion_tokens                   = 11;
+    outcome.metrics.decode_seconds              = 2.0;
+    outcome.metrics.speculative_draft_tokens    = 4;
+    outcome.metrics.speculative_accepted_tokens = 3;
+    metrics.done(outcome);
+    const auto dashboard = nlohmann::json::parse(metrics.render_dashboard(
+        running, true, {.valid = true, .free_bytes = 1, .total_bytes = 4}));
+    check(dashboard["counters"]["generated_tokens"] == 5 &&
+              dashboard["counters"]["spec_draft_tokens"] == 6 &&
+              dashboard["gauges"]["running"] == 1 && dashboard["kv_pools"].size() == 3,
+          "dashboard counters must be baseline-relative and carry every KV pool");
+    check(dashboard["recent"].size() == 32 && dashboard["recent"][0]["decode_tps"] == 5.0 &&
+              dashboard["recent"][0]["accepted_tokens"] == 3,
+          "dashboard recent requests must be bounded, newest first, with a rate over N-1 tokens");
+    check(dashboard["memory"]["device_free_bytes"] == 1 && dashboard["ready"] == true,
+          "dashboard must report driver memory and readiness");
     return failures == 0 ? 0 : 1;
 }

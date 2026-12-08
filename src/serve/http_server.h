@@ -102,6 +102,7 @@ private:
     void stop_stats_reporter();
 
     GenerationService* service_ = nullptr;
+    int device_                 = 0; // serving device, for the dashboard's driver memory query
     ServeOptions options_;
     std::string public_model_id_;
     OpenAIResponsesStore openai_responses_store_;

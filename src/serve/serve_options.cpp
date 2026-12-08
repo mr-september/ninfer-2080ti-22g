@@ -149,7 +149,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--dspark-device N] [--device-link auto|host|peer] [--no-cuda-graph] [--no-prefix-reuse] "
            "[--chat-template FILE | --artifact-chat-template] [--lm-head-draft|--no-lm-head-draft] [--residual-edit FILE] "
            "[--no-thinking] [--reasoning-effort NAME|NUMBER] [--preserve-thinking] "
-           "[--cors] "
+           "[--cors] [--no-tray] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
@@ -405,6 +405,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 require_value("--reasoning-effort"), "--reasoning-effort");
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
+        } else if (arg == "--no-tray") {
+            options.tray = false;
         } else if (arg == "--cors") {
             options.enable_cors = true;
         } else if (arg == "--temperature") {

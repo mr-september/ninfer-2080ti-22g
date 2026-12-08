@@ -90,6 +90,7 @@ For this family the `req# started` line reports `thinking effort medium (0.7)` (
 |---|---|
 | `GET /health` | Engine readiness |
 | `GET /metrics` | Prometheus counters, gauges and latency histograms |
+| `GET /dashboard`, `GET /dashboard/stats` | live monitoring page and its JSON snapshot; see [Dashboard and tray icon](#dashboard-and-tray-icon) |
 | `GET /v1/models` | configured OpenAI model alias and effective `max_model_len` |
 | `GET /v1/models/{id}` | lookup of the configured alias and effective `max_model_len` |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
@@ -591,6 +592,8 @@ curl http://127.0.0.1:8080/v1/models \
 
 `--cors` adds permissive browser CORS headers. It is disabled by default.
 
+`GET /dashboard` is unauthenticated because it serves only static markup; the page reads the key from a `#key=VALUE` URL fragment (which the browser never sends), or prompts for it, and sends it as a bearer token to `/dashboard/stats`.
+
 ## Server options
 
 The table lists executable defaults. The startup example selects a two-lane 64K INT8/MTP3 profile.
@@ -637,6 +640,7 @@ The table lists executable defaults. The startup example selects a two-lane 64K 
 | `--reasoning-effort NAME|NUMBER` | Inkling-2-Mini only: effort of requests that name none | `medium` |
 | `--preserve-thinking` | preserve closed-turn assistant reasoning by default | off |
 | `--cors` | permissive browser CORS headers | off |
+| `--no-tray` | do not create the notification-area icon (Windows) | icon on, Windows only |
 | `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
 | `--top-k N` | process-level top-k override (`0..20`; zero selects the top-20 cap) | unset |
@@ -694,6 +698,12 @@ rate(ninfer_spec_decode_accepted_tokens_total[1m])
 ```
 
 The handler copies published snapshots and formats them outside the Engine worker. Scraping does not reset counters or initiate device work. Detailed per-request records remain available through the JSONL log. Monitoring tools with engine-specific metric names need an NInfer adapter.
+
+## Dashboard and tray icon
+
+`GET /dashboard` serves a single self-contained page that polls `GET /dashboard/stats` once per second. It shows decode and prefill throughput (derived in the browser from counter deltas between snapshots, with a five-minute history), running/waiting requests, speculative acceptance, prefix-cache reuse, driver-reported GPU memory (all processes, so desktop use is visible), KV pool occupancy, and the 32 most recent settled requests with TTFT, decode rate and acceptance. The snapshot is built from the same published `RuntimeStats` as `/metrics`; the page has no effect on the Engine. The recent-request list is memory-only and resets on restart.
+
+On Windows the server adds a notification-area icon unless `--no-tray` is given (other platforms have none; use the dashboard URL): green when idle, amber while requests are resident, tooltip with the live decode rate. Left click opens the dashboard; the right-click menu offers Open and Quit (which shuts the server down like Ctrl+C). The icon is created after warmup, immediately before the server starts listening; if it cannot be created the server logs a warning and continues.
 
 ## Structured request log
 

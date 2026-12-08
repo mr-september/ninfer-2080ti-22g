@@ -1,5 +1,6 @@
 #include "serve/serve_options.h"
 #include "serve/translate.h"
+#include "serve/tray.h"
 
 #include <iostream>
 #include <limits>
@@ -151,6 +152,10 @@ int main() {
                       "request JSONL logging is not disabled by default");
     failures += check(defaults.context_cost_presets.empty(),
                       "external context-cost presets are unexpectedly configured by default");
+    failures += check(defaults.tray == ninfer::serve::Tray::supported,
+                      "the tray icon must default on exactly where it is supported");
+    failures += check(!parse({"ninfer-serve", "model.ninfer", "--no-tray"}).tray,
+                      "--no-tray did not disable the tray icon");
     failures += check(defaults.log_stats_interval_ms == 5000,
                       "periodic throughput interval default mismatch");
     failures += check(defaults.media_cache_bytes == ninfer::kDefaultMediaCacheBytes &&

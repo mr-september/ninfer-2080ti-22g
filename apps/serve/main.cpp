@@ -4,6 +4,7 @@
 #include "serve/generation_service.h"
 #include "serve/http_server.h"
 #include "serve/serve_options.h"
+#include "serve/tray.h"
 
 #include <spdlog/logger.h>
 
@@ -92,6 +93,26 @@ int main(int argc, char** argv) {
         g_server.store(&server);
         std::signal(SIGINT, handle_signal);
         std::signal(SIGTERM, handle_signal);
+
+        // Declared after the service so the tray thread stops before the service is destroyed.
+        std::unique_ptr<ninfer::serve::Tray> tray;
+        if (options.tray) {
+            const std::string host =
+                options.host == "0.0.0.0" || options.host == "::" ? "127.0.0.1" : options.host;
+            std::string url = "http://" + host + ":" + std::to_string(options.port) + "/dashboard";
+            // The page moves the key from the fragment into session storage; it is never sent to
+            // the server in the URL.
+            if (!options.api_key.empty()) { url += "#key=" + options.api_key; }
+            // The icon is a convenience; failing to create it must not stop the server.
+            try {
+                tray = std::make_unique<ninfer::serve::Tray>(ninfer::serve::TrayConfig{
+                    .dashboard_url = std::move(url),
+                    .runtime_stats = [&service] { return service.runtime_stats(); },
+                    .quit          = [&server] { server.stop(); }});
+            } catch (const std::exception& exception) {
+                logger->warn("tray icon unavailable: {}", exception.what());
+            }
+        }
 
         serving = true;
         operational_log.server_ready(options.host, options.port, server.public_model_id(),

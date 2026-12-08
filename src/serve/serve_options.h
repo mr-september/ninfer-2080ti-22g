@@ -4,6 +4,7 @@
 #include "product/defaults.h"
 #include "product/logging/logging.h"
 #include "product/reasoning_effort.h"
+#include "serve/tray.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +73,7 @@ struct ServeOptions {
     std::optional<product::ReasoningEffortSetting> default_reasoning_effort;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
+    bool tray              = Tray::supported; // notification-area icon linking to /dashboard
     // Process-level explicit overrides layered between registered model/mode defaults and request
     // fields. An omitted seed is replaced per request with a fresh random seed.
     SamplingOverrides sampling_overrides;

@@ -1,10 +1,12 @@
 #include "serve/http_server.h"
 
 #include "serve/anthropic_messages.h"
+#include "serve/dashboard.h"
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
 
+#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
 #include <chrono>
@@ -24,6 +26,24 @@ void write_exception(httplib::Response& res, const std::exception& ex) {
     error.type    = "internal_error";
     error.message = ex.what();
     write_openai_error(res, error);
+}
+
+// Driver-reported free and total memory of the serving device, including other processes.
+DeviceMemoryUsage query_device_memory(int device) {
+    DeviceMemoryUsage usage;
+    int previous = 0;
+    if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) {
+        cudaGetLastError();
+        return usage;
+    }
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+        usage = {true, free_bytes, total_bytes};
+    } else {
+        cudaGetLastError();
+    }
+    cudaSetDevice(previous);
+    return usage;
 }
 
 bool is_anthropic_path(std::string_view path) { return path.starts_with("/v1/messages"); }
@@ -348,7 +368,9 @@ void HttpServer::register_routes() {
 
     server_.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         ensure_http_request_id(req, res);
-        if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS") {
+        // The dashboard page is static and carries no data; its stats endpoint is authenticated.
+        if (options_.api_key.empty() || req.path == "/health" || req.path == "/dashboard" ||
+            req.method == "OPTIONS") {
             return httplib::Server::HandlerResponse::Unhandled;
         }
         // Accept both the OpenAI-style bearer token and the Anthropic-style
@@ -436,6 +458,17 @@ void HttpServer::register_routes() {
         res.set_content(metrics_.render(stats, service_->is_available()),
                         "text/plain; version=0.0.4; charset=utf-8");
     });
+    server_.Get("/dashboard", [](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(std::string(dashboard_html()), "text/html; charset=utf-8");
+    });
+    server_.Get("/dashboard/stats", [this](const httplib::Request&, httplib::Response& res) {
+        const auto stats = service_->runtime_stats();
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(metrics_.render_dashboard(stats, service_->is_available(),
+                                                  query_device_memory(device_)),
+                        "application/json");
+    });
     server_.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_model(req, res);
     });
@@ -514,6 +547,7 @@ void HttpServer::attach(GenerationService& service) {
     // The family's own default effort (Inkling-2-Mini: medium) is chosen by the service.
     options_.default_reasoning_effort   = service.options().default_reasoning_effort;
     public_model_id_                    = resolve_public_model_id(options_, load.model_name);
+    device_                             = memory.device;
     service_                            = &service;
     metrics_.configure(public_model_id_, service.engine_options(), memory, baseline);
     request_jsonl_.write_server_start(options_, service.engine_options(),
