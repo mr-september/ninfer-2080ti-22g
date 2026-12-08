@@ -6,7 +6,7 @@ Question: plain decode is at parity with the donor (14.17 against 14.3 ms/token)
 
 Card: RTX 2080 Ti, 68 SMs, 7000 MHz memory, 352-bit bus, 616 GB/s peak. Achieved DRAM read bandwidth, measured with a streaming read kernel (1 GiB, int4 loads, 544 to 4352 blocks of 256, best of 12): 582.5 GB/s (94.6 percent of peak); read+write copy 492 to 505 GB/s. Floors below use 582.5 GB/s.
 
-Capture: Nsight Systems 2025.1.3 (`--trace=cuda --cuda-graph-trace=node`), `.agent-tmp/speed/prof.cpp`: artifact `inkling_2_mini_official.ninfer`, 512-token prefill, then 5 graph-replayed decode steps (1320 kernels each), release build before the changes of this review. Nsight Compute 2025.2.1 replay of the 1320 kernels did not finish in 40 minutes and was stopped, so DRAM bytes are derived from the tensor shapes, not counted: a Q8_0 row of K values is K/32 x 34 bytes, an NVFP4 row K/64 x 36, Q4_K K/256 x 144, Q4_0 K/32 x 18. Per visit: attention linears query and gate 3072 x 2304, relative 384 x 2304, key and value 1024 x 2304, output 2304 x 3072 (28.5 MB Q8_0); the 8 routed experts, gate-up 2304 x 2304 and down 2304 x 1152 (35.8 MB in every layer: NVFP4, and Q4_K gate-up with Q4_0 down in layers 20 to 23, have the same bytes per value); head 200058 x 2304 Q4_K, 259 MB. The activations, KV window (about 2 MB a visit at 512 tokens) and the fp32 router, controller and sink matrices (under 6 MB a visit) are not in the floors.
+Capture: Nsight Systems 2025.1.3 (`--trace=cuda --cuda-graph-trace=node`), artifact `inkling_2_mini.ninfer`, 512-token prefill, then 5 graph-replayed decode steps (1320 kernels each), release build before the changes of this review. Nsight Compute 2025.2.1 replay of the 1320 kernels did not finish in 40 minutes and was stopped, so DRAM bytes are derived from the tensor shapes, not counted: a Q8_0 row of K values is K/32 x 34 bytes, an NVFP4 row K/64 x 36, Q4_K K/256 x 144, Q4_0 K/32 x 18. Per visit: attention linears query and gate 3072 x 2304, relative 384 x 2304, key and value 1024 x 2304, output 2304 x 3072 (28.5 MB Q8_0); the 8 routed experts, gate-up 2304 x 2304 and down 2304 x 1152 (35.8 MB in every layer: NVFP4, and Q4_K gate-up with Q4_0 down in layers 20 to 23, have the same bytes per value); head 200058 x 2304 Q4_K, 259 MB. The activations, KV window (about 2 MB a visit at 512 tokens) and the fp32 router, controller and sink matrices (under 6 MB a visit) are not in the floors.
 
 ## Where the 14.2 ms goes (one decode step, 512 tokens of context)
 
@@ -63,15 +63,15 @@ The 22.4 to 29.3 ms step at five rows reproduced (22.43 to 29.32). Its cause is 
 
 Per added row the call now costs 2.6 to 3.7 ms against 2.95 ms for streaming 8 more experts through 48 visits at 582.5 GB/s.
 
-Gates (release build, artifact `inkling_2_mini_official.ninfer`): decode fingerprint dd7a5c9cd3b6b55b at `max_rows` 8 and 512 unchanged; full-corpus decode ppl JSON byte-identical to `.agent-tmp/ablate/ppl_final.json`; `--verify-check` over five configurations (rows 512 and 8, prefix 300, no drafter, `--poison`): 10,719 rows and 2,246 draft comparisons, 0 mismatches; plain decoding token ids of the four chat prompts equal those before the change and equal the speculative ids; dev build and CTest 137 of 137 (skipped tests need artifacts or removed formats). No Qwen file changed.
+Gates (release build, artifact `inkling_2_mini.ninfer`): decode fingerprint dd7a5c9cd3b6b55b at `max_rows` 8 and 512 unchanged; full-corpus decode ppl JSON byte-identical to the previous run's; `--verify-check` over five configurations (rows 512 and 8, prefix 300, no drafter, `--poison`): 10,719 rows and 2,246 draft comparisons, 0 mismatches; plain decoding token ids of the four chat prompts equal those before the change and equal the speculative ids; dev build and CTest 137 of 137 (skipped tests need artifacts or removed formats). No Qwen file changed.
 
 Speculative decoding through the `ninfer` CLI (width 2, greedy, 256 tokens, one run each; tokens/s plain / speculative): reasoning 71.5 / 99.3, code 71.5 / 110.0, factual 71.9 / 88.5, itinerary 71.8 / 90.1; mean 71.7 / 97.0 against 70.8 / 92.8 before (+4.5 percent); the donor measured side by side is in [Head to head](#head-to-head).
 
 ## Head to head
 
-Session 2026-12-06, one machine, one protocol, interleaved (repetition outermost, then prompt, then configuration), one GPU job at a time on the compute card (`CUDA_VISIBLE_DEVICES=<compute bus id>`; the other card carries the desktop and was not used). Driver 621.47, 250 W limit, card at 35 to 37 C before the first run, 42.5 C maximum during, SM clock while busy 1,877 to 1,890 MHz in every configuration (no throttling in the 200 ms `nvidia-smi` samples), nothing else on the card (180 MiB resident before each run: Explorer and PowerToys).
+Session 2026-12-06, one machine, one protocol, interleaved (repetition outermost, then prompt, then configuration), one GPU job at a time on one card (the other card carries the desktop and was not used). Driver 621.47, 250 W limit, card at 35 to 37 C before the first run, 42.5 C maximum during, SM clock while busy 1,877 to 1,890 MHz in every configuration (no throttling in the 200 ms `nvidia-smi` samples), nothing else on the card (180 MiB resident before each run: Explorer and PowerToys).
 
-Engines. Ours: release build `build\windows`, `inkling_2_mini_official.ninfer` (16.29 GB with vision and DSpark). Donor: ninfer-all release 2026-11-22.5 (source 719119a, CUDA 12.9, sm_70 to 89 fat binary, built-in device profile for the 2080 Ti at 250 W), `ninfer` CLI. The donor's 18.67 GB artifact is text-only and carries no drafter, so a new artifact was converted with the donor converter from the same bartowski Q4_K_M GGUF, `mmproj-Inkling-2-Mini-Q8_0.gguf` and `dspark-Inkling-2-Mini-Q8_0.gguf` (`--components text,vision,dspark`, 19.42 GB, 1,125 objects, on F:); its text objects are those of the 18.67 GB artifact. Vision stays unloaded in both (no image request).
+Engines. Ours: release build `build\windows`, `inkling_2_mini.ninfer` (16.29 GB with vision and DSpark). Donor: ninfer-all release 2026-11-22.5 (CUDA 12.9, sm_70 to 89 fat binary, built-in device profile for the 2080 Ti at 250 W), `ninfer` CLI. The donor's 18.67 GB artifact is text-only and carries no drafter, so a new artifact was converted with the donor converter from the same bartowski Q4_K_M GGUF, `mmproj-Inkling-2-Mini-Q8_0.gguf` and `dspark-Inkling-2-Mini-Q8_0.gguf` (`--components text,vision,dspark`, 19.42 GB, 1,125 objects, on a second drive); its text objects are those of the 18.67 GB artifact. Vision stays unloaded in both (no image request).
 
 Protocol. Context 4096, greedy, 256 new tokens, `--reasoning-effort medium` passed explicitly to both (ours defaults to it; the donor's default is thinking off), KV mxfp8 chosen by both for this model, the four prompts of the table above (sheep puzzle, fast-doubling Fibonacci, sky blue, Kyoto itinerary; prompt tokens 55, 42, 33, 40 in both engines), a fresh process per run (so each run includes the first request after startup), three runs per prompt and configuration. Neither CLI takes token ids, so the prompts are text and equality was checked by prompt token counts; all 256 tokens were generated on every run. Donor configurations: plain (`--spec none`); DSpark at the engine's default (draft window 3, adaptive, confidence floor 0.5); DSpark at 2 drafts (`--spec dspark --draft-tokens 2 --draft-min-p 0.5`). Ours: `--spec none`; DSpark at 2 drafts (default); at 3.
 
@@ -92,7 +92,7 @@ Ours against the donor: plain +3.3 percent; DSpark 2 drafts against the donor's 
 
 Prefill, a 2,099-token prompt (a wikitext excerpt sent as a chat message), three runs: donor 1.28k tokens/s in all three (prefill 1.6 s, prompt chunks of 2,048 tokens), ours 959, 963 and 968 tokens/s (2.2 s, chunk 512, then the engine's maximum: `--prefill-chunk` above 512 was refused; the cap was lifted the same day, see [Prefill chunk](#prefill-chunk)). For the short prompts of the table (33 to 55 tokens) prefill is latency-bound: donor 261 to 377 tokens/s (0.13 to 0.14 s), ours 134 to 239 (about 0.2 to 0.25 s), the first request of each process in both.
 
-Load (time to engine ready, `ninfer` CLI start to first request, three runs each). The artifacts on E: read at a flat 512 MiB/s for both engines in every run (the weights stage, not the OS cache, is the limit): donor 18.67 GB text-only artifact 35.7 s (weights 34.5 s), ours 30.5 s (weights 28.3 s). From F: with the file in the OS cache (a copy of ours was made for this): donor 8.3 s (weights 7.1 s at 2.5 GiB/s), ours 7.9 s (weights 5.8 s); ours spends about 2.1 s after the weights and the donor 1.2 s (graph capture). The first load of the donor artifact from F: after it had left the cache took about 14 minutes (F: reads 12 to 100 MiB/s cold); that run is excluded.
+Load (time to engine ready, `ninfer` CLI start to first request, three runs each). The artifacts on the first drive read at a flat 512 MiB/s for both engines in every run (the weights stage, not the OS cache, is the limit): donor 18.67 GB text-only artifact 35.7 s (weights 34.5 s), ours 30.5 s (weights 28.3 s). From the second drive with the file in the OS cache (a copy of ours was made for this): donor 8.3 s (weights 7.1 s at 2.5 GiB/s), ours 7.9 s (weights 5.8 s); ours spends about 2.1 s after the weights and the donor 1.2 s (graph capture). The first load of the donor artifact from the second drive after it had left the cache took about 14 minutes (cold reads 12 to 100 MiB/s); that run is excluded.
 
 Memory. Peak `nvidia-smi` memory.used on the compute card over the run (MiB, includes the 180 MiB desktop share): donor plain 19,971, donor DSpark 20,583 (19.5 and 20.1 GiB); ours plain 15,631, ours DSpark 16,193 (15.3 and 15.8 GiB), context 4096. The startup plans: donor 18.9 GiB (workspace 1.25 GiB at the 2,048-token chunk), ours 15.0 GiB. Artifact size on disk: donor 18,672,477,184 B text-only and 19,415,410,688 B with vision and DSpark; ours 16,285,106,176 B with vision and DSpark (15.25 GB text-only).
 
@@ -127,13 +127,12 @@ Positions: median 36 (4 to 141). The first four generated tokens agree on all tw
 - CUDA synchronization mode: the donor logs `auto`, ours `spin` (each product default; not changed). Neither CLI exposes the other's setting here.
 - Non-ASCII prompts must go through `--messages` files. As command-line arguments the two CLIs decode them differently (Chinese: 20 against 38 prompt tokens; the donor rejected the Spanish argument as invalid UTF-8), so the first battery pass for those three prompts, and the long prompt (7 extra tokens), was discarded and rerun from UTF-8 message files with equal prompt tokens.
 - Each run starts a fresh process, so every figure includes first-request effects (graph capture and first-use kernels); short-prompt prefill is dominated by them. Decode figures are steady (runs within 1.2 percent of their mean).
-- Storage differs by engine only through the file location; load figures with both on E: and both from the OS cache on F: are given above. Page-cache state was not controlled for the E: runs.
+- Storage differs by engine only through the file location; load figures with both on the first drive and both from the OS cache on the second are given above. Page-cache state was not controlled for the first-drive runs.
 - Prefill chunk sizes differ (2,048 against 512 at the time of the measurement; ours is 2,048 since the cap was lifted, see [Prefill chunk](#prefill-chunk)).
-- Scratch: `.agent-tmp/h2h` (raw logs, `nvidia-smi` samples, parsers); the donor artifact and the copy of ours are in `F:\h2h`.
-
+- 
 ## Prefill chunk
 
-Question (2026-12-06): why does prefill of a 2,099-token prompt run at 0.97k tokens/s against the donor's 1.28k, and is the chunk of 512 a real constraint? Artifact `inkling_2_mini_official.ninfer`, context 4096, mxfp8, DSpark loaded, RTX 2080 Ti at 250 W.
+Question (2026-12-06): why does prefill of a 2,099-token prompt run at 0.97k tokens/s against the donor's 1.28k, and is the chunk of 512 a real constraint? Artifact `inkling_2_mini.ninfer`, context 4096, mxfp8, DSpark loaded, RTX 2080 Ti at 250 W.
 
 ### Attribution
 
@@ -170,13 +169,15 @@ The cap is now 2,048 and the default, and the estimate is `320 MiB + 640 KiB per
 
 +29 percent against 512; the donor's 1.28k is 2 percent above the 2048 mean (1.25k) on the same prompt length (the donor figures are those of the head to head above, not remeasured). Warm calls through the executor (`--bench`, three timed runs each): 1,081, 1,292 and 1,417 tokens/s at 512, 1024 and 2048. The CLI figures include the first-request cost of the process (about 0.2 s of the 1.7).
 
+A 4,096-row chunk (measured once, executor experiment; not a supported setting) reached 1.33k tokens/s, +5 percent over 2048, for about +1.5 GiB of workspace. The 2048 cap stays: the gain is small and the memory does not fit the 262,144-token configuration.
+
 Numerics. A different chunk is a different tiling of the matrix routes, so prefill logits change in the last bits; the decode path does not. Prefill perplexity (corpus60k, context 4096, stride 2048, mxfp8): 6.317240 at 512 (byte-identical to `ppl_prefill_final.json`), 6.318229 at 1024, 6.314677 at 2048 (mean nll 1.843282, 1.843439, 1.842877). Paired per-window nll against the decode path (29 windows, prefill minus decode): +0.00028 (SD 0.00255, SE 0.00047) at 512, +0.00040 (0.00229, 0.00042) at 1024, -0.00016 (0.00246, 0.00046) at 2048; no chunk differs from decode by more than its standard error, so the 2048 default computes the same function to within the noise the 512 path already had.
 
 The CLI decode speed on this prompt fell with the larger chunk (94.3 tokens/s at 512, 90.0 at 1024, 90.6 at 2048). Per-call times are unchanged (above); the difference is DSpark acceptance on this one prompt, whose greedy continuation depends on the prefill bits: 116 rounds at 512 (2.20 tokens per round), 121 at 1024 and 2048 (2.10 and 2.11). It is a property of the prompt and the speculation, not of the chunk.
 
 ### Why 2048
 
-Not a kernel limit, and not the largest value that fits. The measurements below used a scratch build with the cap at 4096 (reverted; `--prefill-chunk` is refused above 2048), `inkling_2_mini_official.ninfer`, DSpark loaded, RTX 2080 Ti at 250 W, prompts cut from the pinned wikitext text.
+Not a kernel limit, and not the largest value that fits. The measurements below used a scratch build with the cap at 4096 (reverted; `--prefill-chunk` is refused above 2048), `inkling_2_mini.ninfer`, DSpark loaded, RTX 2080 Ti at 250 W, prompts cut from the pinned wikitext text.
 
 Thresholds in the code. `select_moe_launch` takes the narrowest column tile J in {16, 32, 64, 128} that holds the average pairs per active expert, `ceil(8 x rows / 128) = ceil(rows / 16)`, and 128 when none does. The tile is 16 up to 256 rows, 32 up to 512, 64 up to 1,024 and 128 from 1,025; above 2,048 rows the average exceeds the widest tile and an expert simply gets more tiles, so nothing switches between 2,048 and 4,096 (`device_route_schedule` finds no installed profile, so the synchronous kernel is always used). The dense projections (`select_matrix_launch`, fewest column tiles) are on J = 128 from about 65 rows. Attention, the FP32 gemms, the vision staging and the routing have no row threshold; the executor scratch is linear in the rows. The one other chunk-dependent branch is the far field of the full-attention visits: it runs on tensor cores only when the chunk starts past the 1,024-distance extent (`c.first > relative_extent`), so chunk 0 of any size is scalar attention throughout and larger chunks put more rows on the scalar path. Attention is therefore not strictly chunk-invariant for prompts past 1,024 tokens; its size was not measured (no profile at 4,096).
 
@@ -218,3 +219,90 @@ Decision. 2,048 is the smallest cap that fills the 128-column tile (2,048 rows x
 ### Gates
 
 Release and dev builds, CTest (139 run, 0 failed; the tests that need an artifact are skipped as before), no CUDA source touched (device objects not rebuilt, SASS unchanged by construction). Decode logits fingerprint `dd7a5c9cd3b6b55b` at `max_rows` 8 and 2048; `--verify-check` (1,400 positions, 2,247 rows, 614 draft comparisons) at rows 8 and 2048: 0 logits, greedy and draft mismatches (512 prints the same tables); greedy text of the 2,099-token prompt, 256 tokens, with and without DSpark byte-identical; decode perplexity 6.316778 with the per-window JSON byte-identical to `ppl_final.json`; prefill perplexity at the default chunk 6.314677 (the 512 value, 6.317240, is reproduced with `--chunk 512`). The startup plan changes by design: default chunk 512 to 2048 and the estimate formula (above). Qwen code is untouched, so the Qwen gates were not rerun.
+
+## INT8 KV
+
+`--kv-dtype int8` stores the 8 full-attention visits' K and V as symmetric INT8 with an FP16 scale (absmax / 127) per 64 values, the engine's Int8G64 row coding, instead of MXFP8. A row is 128 code bytes plus 4 scale bytes in both, so the plans are byte-identical (16,896 B per token for the target; a unit test guards it). `kv_post` encodes into the planes (the MXFP8 instance of the kernel is unchanged, SASS identical to before); the attention loaders already decoded Int8G64, so decode and the far-field prefill kernels are the same code at the same speed. The drafter's context K/V are F16 (4,096 B per token) and written by a different kernel, so they do not follow the option.
+
+Reconstruction error on dumped K/V of the 8 full-attention visits (8,191 rows, emulation patch before the implementation): relative RMS 0.68 percent (K) and 0.78 (V) against 2.65 and 2.64 for MXFP8; attention-output error median 0.48 percent against 1.7. On layer 5 keys INT8 flushes 1.6 percent of values to zero where MXFP8 flushes 0.001 percent.
+
+Corpus perplexity (first 60k tokens, context 4096, stride 2048, `ninfer-inkling2-ppl`):
+
+| path | MXFP8 | INT8 |
+|---|---|---|
+| decode (max_rows 8) | 6.316778 (nll 1.843209) | 6.313909 (nll 1.842755) |
+| prefill, chunk 512 | 6.317240 | 6.316754 |
+| prefill, chunk 2048 | 6.314677 | 6.312546 |
+
+Decode logits fingerprint (1,536 steps, `max_rows` 8 and 512): MXFP8 `dd7a5c9cd3b6b55b` (unchanged), INT8 `2393b50f647c825f`. INT8 is below MXFP8 on all three paths, by 0.003 at most; the 29-window corpus does not resolve a quality difference of that size.
+
+Speculative output equals plain decoding token for token with INT8: `--verify-check` (1,400 positions, `--kv-dtype int8`; rows 2,048 and 8, a 300-token prefill, `--poison`, no drafter, the attention residual edit, and the drafter on a second device with and without the edit; 1,695 to 2,323 rows per run) has 0 logits, greedy and draft mismatches in 9 runs; through the CLI, greedy, seeded sampling and a thinking budget on five prompts, each with the edit off and on, with the local and the remote drafter: all 20 speculative runs equal their plain run.
+
+Speed, same session, one job at a time, plain decode (`--spec none`), 128 new tokens after an 8,142-token prompt, three runs each: 67.9 tok/s MXFP8, 68.0 INT8 (no run-to-run spread at the printed resolution). After a 68,367-token prompt: 55.3 and 55.5; after 137,673 tokens: 45.5 and 46.0; prefill of the 68k prompt 1.00k and 1.01k tok/s.
+
+Needle retrieval (`long_niah_64k.json` and `long_niah_128k.json` with the answer removed from the question's format line, greedy, thinking on, 600 new tokens): both formats return `ORCHID=493817; COLOR=COBALT` at 68,367 and 137,673 tokens (one needle position each, so this shows no loss rather than measuring one).
+
+## Full-attention decode kernel
+
+`attention_kernel<1>` (decode and verification of the 8 full-attention visits) is instruction-bound: at 34k context 85.9 M warp instructions per launch for 74 MB of KV (ncu, 1.34 GHz locked clock: 342 us, 216 GB/s, issue slots 68 percent busy). By source line 47 percent were the tile loader (a run-time switch over four codings, 64-bit address arithmetic per word) and 40 percent of the compute was `key_reduce16`, which the compiler left as a loop over dynamically indexed registers.
+
+Changes (decode instances only; the prompt kernel `attention_kernel<8>` and the far-field kernel are unchanged, SASS identical): the KV coding is a template parameter (F16, MXFP8, INT8 G64; other codings are refused); the loader fetches the next tile into registers before computing on the current one; `key_reduce16` is unrolled with the same additions in the same order; the row's position is read once and a tile with no key inside the bias extent skips the bias; MXFP8 chunks (scale exponent 105 to 134) and INT8 chunks decode with one packed F16 multiply, which rounds the same exact product as the F32 multiply and F16 pack of the generic path, other exponents take the generic path. Row-group blocks (verification) load with their first 128 threads.
+
+Numerics: bit-identical. Decode logits fingerprint (1,536 steps, `max_rows` 8, 512, 2048) `dd7a5c9cd3b6b55b` MXFP8 and `2393b50f647c825f` INT8, unchanged; corpus decode perplexity 6.316778 and 6.313909 with the per-window JSON byte-identical to the previous runs; `--verify-check` (1,400 positions, prefix 200, `--poison`, rows 8 and 512, 1,849 rows, 501 draft comparisons) 0 logits, greedy and draft mismatches in both formats. The 64 other functions of `kernels.cu` have identical SASS (per-function instruction text, release object recompiled); CTest 141 run, 0 failed (artifact-dependent tests skipped as before).
+
+Kernel (ncu, same context, MXFP8): 342 to 204 us, 85.9 M to 48.0 M instructions, 216 to 370 GB/s, 64 to 63 registers, issue slots busy 68 to 67 percent; stalls now barrier 19, not selected 14, wait 13, no instruction 11 percent. Shared memory (9.2 KB per block) caps residency at 7 blocks per SM.
+
+Decode speed, `ninfer` release build, `--spec none --greedy --max-context 262144 --prefill-chunk 1024`, 192 new tokens after the long-needle prompts (34,156, 68,362, 137,668 and 248,216 prompt tokens), tok/s as printed (0.1 resolution), RTX 2080 Ti, CUDA 12.9, device 0 at 0 percent utilization with 824 MiB held by the desktop before the sweeps, the other applications of the desktop running. Baseline: three runs per cell (one at 249k), no spread; after: two runs (one at 249k), no spread; the 35k to 139k cells repeated on the final binary differ by at most 0.2.
+
+| context | MXFP8 before | MXFP8 after | INT8 before | INT8 after |
+|---|---|---|---|---|
+| 35k | 61.6 | 66.0 (+7.1 %) | 61.9 | 66.0 (+6.6 %) |
+| 69k | 55.1 | 61.6 (+11.8 %) | 55.5 | 61.7 (+11.2 %) |
+| 139k | 45.4 | 54.3 (+19.6 %) | 45.9 to 46.0 | 54.4 (+18.4 %) |
+| 249k | 35.4 | 45.4 (+28.2 %) | 36.0 | 45.6 (+26.7 %) |
+
+No cell regressed. The 4k context and the speculative (DSpark) path were not timed; the DSpark verification blocks use the same kernel with `row_group` 1 to 4 and pass verify-check, but their speed is unmeasured. Tried and dropped: none beyond the three steps above (each kept: coding template, unrolled reduction and prefetch 61.6 to 65.2 at 35k; hoisting and packed-half decode 66.0).
+
+## Far-field prefill attention kernel
+
+`far_attention_kernel` (the tensor-core far field of a chunk's full-attention visits, keys past the 1,024 window, mma.m16n8k16 F16 with FP32 accumulate; K and V decoded from MXFP8 or INT8 G64 to F16 in shared memory) ran at 248 registers, one block of six warps per SM, 34.8 KB of shared memory, with a run-time switch over KV codings and 64-bit address arithmetic in its tile loader. Two changes, accumulation order untouched: the KV coding is a template parameter (F16, MXFP8, INT8 G64; the loader keeps raw codes and scales in registers and decodes with the decode kernel's packed-half `decode_word`), and the tile is single-buffered in shared memory (17.4 KB), which lets two blocks share an SM at a 168-register cap (`__launch_bounds__(..., 2)`, 12 warps per SM instead of 6, at most 120 bytes of register spill per thread). Single buffering costs a second barrier per tile; K and V are separate buffers, so the next K is stored after every warp finishes the scores, the next V after every warp finishes the P V products, and the global loads of the next tile's K and V words are issued a half tile apart so only one of the two sets is live in registers at a time. That last step alone took the kernel from 30.3 to 20.9 ms (spill 160 to 72 bytes, 19 percent fewer instructions).
+
+Kernel (ncu, one launch at 52k positions, chunk of 1,024 rows, 24 query heads, 1.34 GHz locked clock, derived FLOP counts 2 x 2 x 128 per row, head and key):
+
+| | MXFP8 before | MXFP8 after | INT8 before | INT8 after |
+|---|---|---|---|---|
+| duration, ms | 48.4 | 20.9 (2.3x) | 47.5 | 22.5 (2.1x) |
+| TFLOP/s (about 0.64 TFLOP) | 13 | 31 | 14 | 29 |
+| warp instructions, G | 3.09 | 2.16 | 2.79 | 2.00 |
+| registers, blocks per SM | 248, 1 | 168, 2 | 248, 1 | 168, 2 |
+| tensor pipe active, % | 15.7 | 35.7 | 16.0 | 33.5 |
+| issue slots busy, % | 18.7 | 35.3 | 18.7 | 34.0 |
+
+Prefill wall time as the CLI prints it (`ninfer`, `--max-new 1 --greedy --spec none --max-context 262144 --prefill-chunk 1024`, the needle prompts of 68,362, 137,668 and 248,216 tokens, RTX 2080 Ti, device 0 with 460 MiB held by the desktop and 0 percent utilization before each run, 35 to 37 degrees, 1,875 MHz at start; the two baseline repetitions agree to 0.1 s, the after rows are single runs):
+
+| context | MXFP8 before | MXFP8 after | INT8 before | INT8 after |
+|---|---|---|---|---|
+| 68k | 68.2 s | 62.4 s (-8.5 %) | 68.0 s | 62.3 s (-8.4 %) |
+| 138k | 162.9 s | 139.2 s (-14.5 %) | 162.4 s | 138.4 s (-14.8 %) |
+| 248k | 366.5 s | 289.5 s (-21.0 %) | 365.3 s | 287.2 s (-21.4 %) |
+
+Confound: a 30 s release build ran on the CPU during one of the INT8 baseline runs; the two repetitions agree to 0.1 s.
+
+Numerics: bit-identical. Prefill perplexity (corpus60k, context 4,096, stride 2,048) per-window JSON byte-identical to the previous kernel at chunk 2,048 in both formats (MXFP8 6.314677, INT8 6.312546) and at chunk 512 (MXFP8 6.317240, byte-identical to `ppl_prefill_final.json`; INT8 6.316754). Decode logits fingerprints `dd7a5c9cd3b6b55b` (MXFP8) and `2393b50f647c825f` (INT8) at `max_rows` 8, 512 and 2048, decode perplexity JSON byte-identical (6.316778, 6.313909), `--verify-check` 0 mismatches at rows 8 and 512 in both formats. The 65 other functions of `kernels.cu` have identical SASS; CTest 141 run, 0 failed.
+
+Tried and dropped. Skipping the `o *= corr` rescale when no row's maximum moved (bit-identical, 6 percent fewer instructions): kernel 20.9 to 22.1 ms, the vote costs more than it saves. Blocks of 12 warps over 64 rows (two row groups share every K/V tile load and decode; one block per SM at 168 registers): 1.83 G instructions but 23.4 ms. Not tried: 64-key tiles and Q fragments in shared memory (both change accumulation order or exceed the shared memory of two blocks).
+
+## K8V4 (4-bit V) evaluation
+
+Not implemented. Offline error of storing V in 4 bits with K exact, on the real K/V/Q of the 8 full-attention visits (8,192 and 32,768 tokens; 8k figures below, 32k within 5 percent). Attention-output error, median / p99, pooled over the visits; Hadamard rotation is per KV head, 128 wide, with the inverse rotation applied to the attention output.
+
+| V storage | bytes per row | plain | rotated |
+|---|---|---|---|
+| INT8 G64 | 132 | 0.24 / 1.06 percent | 0.19 / 0.62 |
+| MXFP8 | 132 | 0.85 / 2.90 | 0.85 / 2.76 |
+| int4 (-8..7) G16, fp16 scale | 80 | 2.72 / 9.54 | 2.42 / 7.83 |
+| int4 (-8..7) G32, fp16 scale | 72 | 3.26 / 12.9 | 2.71 / 8.92 |
+| int4 (+-7) G32, fp16 scale | 72 | 3.69 / 14.4 | 3.05 / 10.1 |
+
+With K at INT8 G64 and V at int4 G32 the median is 3.73 percent plain and 3.08 rotated, against 0.49 for INT8 on both. The saving is 0.94 GiB at 262,144 tokens and 1.88 GiB at 524,288. Rotation reduces V4 error by 17 to 20 percent and leaves it about 10 times INT8's; the last full-attention visit has twice the error of the others, and the sink token's V row 14 percent (8 rotated). A 4-bit V decode would be about 12 instructions per 8 values and needs a mixed-coding instance of the three attention kernels. Plain int4 V is not shipped; if a capacity-bound user needs it, the rotated -8..7 G16 or G32 variants are the candidates, and long-context perplexity (32k, 64k), needle retrieval at 128k and beyond and a logit comparison are the checks it still needs.
+

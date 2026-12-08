@@ -108,7 +108,7 @@ int derive(const Args& args) {
         edit = std::make_shared<const ink::ResidualEdit>(ink::read_residual_edit(args.edit, config));
     }
     exec::Executor executor(config, model->weight_data(), device, device.stream(), args.context,
-                            ink::kMxfp8Kv, exec::kPrefillChunk, edit);
+                            exec::KvEncoding::Mxfp8, exec::kPrefillChunk, edit);
     const std::size_t hidden = config.hidden_size, visits = executor.visit_count();
     if (args.cap_quantile > 1.0) { throw std::invalid_argument("--cap-quantile is in [0, 1]"); }
     if (args.site == ink::EditSite::AttnOut && args.cap_quantile >= 0.0) {

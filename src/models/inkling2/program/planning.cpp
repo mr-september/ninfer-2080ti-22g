@@ -130,6 +130,7 @@ SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProf
     const auto pages  = detail::kv_page_groups(impl->capacity);
     impl->kv_capacity = pages * kKvPageTokens;
     impl->chunk       = chunk;
+    impl->kv_encoding = detail::kv_encoding(options);
     impl->draft_tokens = options.speculative.backend == SpeculativeBackend::DSpark
                              ? options.speculative.draft_tokens
                              : 0;
@@ -142,7 +143,7 @@ SequencePlanner make_sequence_planner(std::shared_ptr<const execution::ModelProf
         throw std::invalid_argument("the artifact carries no DSpark drafter to place on another device");
     }
     impl->session_bytes = execution::session_device_bytes(impl->profile->config, impl->kv_capacity,
-                                                          kMxfp8Kv, chunk, !impl->drafter_off_device);
+                                                          impl->kv_encoding, chunk, !impl->drafter_off_device);
     impl->scratch_bytes = detail::executor_scratch_estimate_bytes(chunk) +
                           detail::sampling_layout(impl->profile->public_tokens).total_bytes;
     if (impl->drafter_off_device) {

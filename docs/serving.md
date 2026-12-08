@@ -2,10 +2,7 @@
 
 `build/release/apps/ninfer-serve` (`build\windows\apps\ninfer-serve.exe` on native Windows) loads one v3 `.ninfer` artifact and exposes OpenAI- and Anthropic-compatible HTTP endpoints over one resident NInfer Engine.
 
-Qwen3.8-Flash-Next supports Text/Vision/MTP serving with segmented CUDA Graph decode.
-Add `--vision` for media and `--spec mtp --draft-tokens 3` for native MTP with the full head.
-See the [CLI example](cli.md) for commands and the
-[execution reference](maintainer/qwen4_exp-execution.md) for support and resource limits.
+Qwen4Exp (Flash Next) serving is documented in the [execution reference](maintainer/qwen4_exp-execution.md); its Ops have no Turing kernels, so it does not run on a 2080 Ti.
 
 ## Start the server
 
@@ -65,9 +62,9 @@ selected for this process.
 
 ## Inkling-2-Mini
 
-`ninfer-serve out/inkling2/inkling_2_mini_official.ninfer` serves `Inkling2LoopForCausalLM` artifacts as chat through all three protocols, with image input when started with `--vision` on an artifact that carries the vision tower (see [Images](cli.md#images)). Without flags it renders with the artifact's chat template and speculates with the artifact's DSpark drafter (width 2) when it carries one, with the same output as plain decoding, `--spec none` turning that off (see [CLI](cli.md#dspark)); the family serves one sequence at a time, so concurrent requests queue behind `--max-concurrency 1` and the pending-queue limits apply as for any family. The KV cache is the family's fixed layout (see [CLI](cli.md#inkling-2-mini)): `--kv-capacity` can only equal `--max-context`, `--kv-dtype` and `--no-cuda-graph` are accepted and ignored, there is no prefix reuse, and `--spec mtp|dflash|dflash2`, `--max-concurrency` above 1 and `--prefill-chunk` above 2048 fail at startup with the family's own message.
+`ninfer-serve models/inkling_2_mini.ninfer` serves `Inkling2LoopForCausalLM` artifacts as chat through all three protocols, with image input when started with `--vision` on an artifact that carries the vision tower (see [Images](cli.md#images)). Without flags it renders with the artifact's chat template and speculates with the artifact's DSpark drafter (width 2) when it carries one, with the same output as plain decoding, `--spec none` turning that off (see [CLI](cli.md#dspark)); the family serves one sequence at a time, so concurrent requests queue behind `--max-concurrency 1` and the pending-queue limits apply as for any family. The KV cache is the family's fixed layout (see [CLI](cli.md#inkling-2-mini)): `--kv-capacity` can only equal `--max-context`, `--kv-dtype` takes `mxfp8` (default) or `int8` (`bf16` fails at startup; see [CLI](cli.md#inkling-2-mini)), `--no-cuda-graph` is accepted and ignored, there is no prefix reuse, and `--spec mtp|dflash|dflash2`, `--max-concurrency` above 1 and `--prefill-chunk` above 2048 fail at startup with the family's own message.
 
-### Inkling-2-Mini vision on another device
+### Inkling-2-Mini second device
 
 `--vision-device N` puts the vision tower on device `N`; it loads there with the first image and leaves after `--vision-idle-seconds`, as on the main device. The startup log gains a `device N` line with that device's budget and slack.
 
@@ -85,7 +82,7 @@ Thinking cannot be turned off. The chat template carries a thinking effort level
 
 A thinking budget (Anthropic `thinking.budget_tokens`, `--default-thinking-budget`; the OpenAI protocols have no per-request field) is enforced: the model's tokens inside thinking messages are counted, the closing `<|end_message|>` included. When the budget is spent the Engine appends a short closing text and `<|end_message|>` (the same wording Qwen gets), `<|content_thinking|>` is masked for the rest of the response, and the model continues in the text channel. The appended tokens count in `reasoning_tokens` and the output limit, not in the budget; the output limit must leave room for them and one more token, or the request is refused (`thinking_budget_capacity_insufficient`). The budget is cumulative across thinking messages, so once spent a later thinking message is closed as soon as it opens. It applies at every effort level except a request that disabled thinking, which carries no budget. Tool calls and stop strings: only thinking messages are budgeted, and stop strings are not matched in the appended text.
 
-For this family the `req# started` line reports `thinking effort medium (0.7)` (the level the prompt carries, with the budget when set) rather than on/off, the JSONL request record adds `reasoning_effort_level` and `server_start` adds `server.default_reasoning_effort`; `engine.kv_cache` is `mxfp8` (full-attention visits; sliding visits keep F16 rings) and `engine.cuda_graph` is the executor's own decode graph, whatever `--kv-dtype` and `--no-cuda-graph` say.
+For this family the `req# started` line reports `thinking effort medium (0.7)` (the level the prompt carries, with the budget when set) rather than on/off, the JSONL request record adds `reasoning_effort_level` and `server_start` adds `server.default_reasoning_effort`; `engine.kv_cache` is `mxfp8` or `int8-group64` (full-attention visits; sliding visits keep F16 rings) and `engine.cuda_graph` is the executor's own decode graph, whatever `--no-cuda-graph` says.
 
 ## Endpoints
 
@@ -621,16 +618,14 @@ The table lists executable defaults. The startup example selects a two-lane 64K 
 | `--request-log-jsonl FILE` | append full-precision server/request records | disabled |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
-| `--kv-dtype bf16\|int8` | KV-cache storage | `int8` |
+| `--kv-dtype bf16\|int8\|mxfp8` | KV-cache storage (`mxfp8`: Inkling-2-Mini only, which takes `mxfp8` or `int8`) | `int8`; Inkling-2-Mini `mxfp8` |
 | `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend (`dspark`: Inkling-2-Mini only, and its default when the artifact has the drafter) | `mtp` |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` (DFlash needs it explicitly) | `3` |
 | `--lm-head-draft` / `--no-lm-head-draft` | force the optimized or the full proposal head | automatic: optimized when the artifact has one |
 | `--residual-edit FILE` | Inkling-2-Mini only: rank-1 residual or attention-output edit applied to every request ([CLI](cli.md#residual-edit)) | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `8192` |
 | `--default-thinking-budget N` | positive thinking cap inherited by thinking-enabled requests | unset |
-| `--vision-device N` | Inkling-2-Mini with `--vision`: device that holds the vision tower's weights and scratch, an index of the devices the process sees; the default and `--device` keep them on the main device ([Devices](cli.md#devices)) | `--device` |
-| `--dspark-device N` | Inkling-2-Mini with `--spec dspark`: device that holds the drafter, its caches and scratch and its copies of the embedding table and head ([Devices](cli.md#devices)) | `--device` |
-| `--device-link auto|host|peer` | with `--dspark-device` other than `--device`: how the target's taps reach the drafter; `peer` fails startup unless peer access works | `auto` |
+| `--vision-device N`, `--dspark-device N`, `--device-link auto\|host\|peer` | Inkling-2-Mini: put the vision tower or the DSpark drafter on another device and choose the link ([Devices](cli.md#devices)) | `--device`, `--device`, `auto` |
 | `--vision` | enable media input; the Qwen families load the Vision GPU allocations at startup, Inkling-2-Mini loads its tower when a request carries an image ([residency](#inkling-2-mini-vision-residency)) | off |
 | `--vision-idle-seconds N` | Inkling-2-Mini with `--vision`: seconds the vision tower stays on the GPU after its last image before its weights are released; `0` loads it at startup and keeps it | `600` |
 | `--vision-max-item-tokens N` | with `--vision`, largest single image or video item in merged tokens (`256..16384`); larger media is downscaled, or rejected under `oversized_image: error`; a smaller value shrinks the Vision workspace | `16384` |

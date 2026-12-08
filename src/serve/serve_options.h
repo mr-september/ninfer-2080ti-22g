@@ -50,6 +50,7 @@ struct ServeOptions {
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;
     int device                             = 0;
     KvCacheStorage kv_cache                = product::default_kv_cache();
+    bool kv_cache_explicit                 = false;
     SpeculativeOptions speculative         = product::default_speculative();
     std::filesystem::path residual_edit; // --residual-edit FILE (Inkling-2-Mini)
     bool speculative_explicit              = false; // --spec, --draft-tokens or --lm-head-draft given

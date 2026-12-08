@@ -224,7 +224,7 @@ int run_direct(const Args& args) {
     const auto model            = ink::materialize_model(ink::resolve_load(std::move(plan), device.device()), device);
     const std::uint32_t kv      = ((args.max_context + ink::kKvPageTokens - 1) / ink::kKvPageTokens) * ink::kKvPageTokens;
     constexpr std::uint32_t chunk = exec::kPrefillChunk;
-    exec::Executor executor(config, model->weight_data(), device, device.stream(), kv, ink::kMxfp8Kv, chunk);
+    exec::Executor executor(config, model->weight_data(), device, device.stream(), kv, exec::KvEncoding::Mxfp8, chunk);
     std::vector<__nv_bfloat16> host(config.unpadded_vocab_size);
     Json report = Json::array();
     for (const auto& p : prompts) {

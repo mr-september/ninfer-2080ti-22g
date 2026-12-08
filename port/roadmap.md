@@ -1,4 +1,4 @@
-# Inkling-2-Mini port: current state (2026-12-06)
+# Inkling-2-Mini port: current state (2026-12-08)
 
 The family is feature complete on the RTX 2080 Ti 22 GB: text and image chat through `ninfer` and `ninfer-serve`, DSpark speculative decoding, and the optional runtime residual edit. This file records the goal, the measured result, the decisions still in force and the optional work that remains. Each topic's detailed record is indexed in [port/README.md](README.md); engineering findings that outlive the port are in [docs/findings](../docs/findings/inkling2.md).
 
@@ -24,9 +24,13 @@ Per prompt the donor is faster on the code and reasoning prompts under DSpark, o
 - Public Engine integration: Program, Startup, Frontend, multi-row prefill, chat template and reasoning effort, all three protocols ([m6/engine-seam.md](m6/engine-seam.md)).
 - DSpark: drafter in the artifact, multi-row verification without rollback, speculative output equal to plain for greedy and seeded sampling; width 2 default.
 - Decode speed review: MoE column chunk 2 and a Q8_0 word-load decode landed (decode step 14.16 to 13.97 ms, verification of 5 to 8 rows 4 to 6 ms faster).
-- Prefill chunk cap lifted from 512 to 2048 and made the default (+29 percent prefill against 512, +1.2 GiB planned).
+- Prefill chunk cap lifted from 512 to 2048 and made the default (+29 percent prefill against 512, +1.2 GiB planned); 4096 measured at +5 percent for +1.5 GiB and not adopted.
 - Vision tower as an optional artifact component, loaded on demand and released when idle (`--vision-idle-seconds`).
 - Vision tower and DSpark drafter on a second device (`--vision-device`, `--dspark-device`, `--device-link auto|host|peer`): taps cross a host-staged or peer link, peer unavailable without a bridge ([m7/multi-device.md](m7/multi-device.md)).
+- Opt-in INT8 KV (`--kv-dtype int8`, default stays `mxfp8`): the same 16,896 B per token, 0.003 lower corpus perplexity, equal decode speed, speculative output equal to plain ([speed review](m6/speed-review.md#int8-kv)).
+- K8V4 (4-bit V) evaluated offline and not shipped: median attention-output error 2.4 to 3.7 percent against 0.2 for INT8 on V, 0.9 to 1.9 GiB saved at 262k to 524k ([record](m6/speed-review.md#k8v4-4-bit-v-evaluation)).
+- 256k context: one card plans 262,144 tokens at chunk 1024 without the drafter (19.6 GiB, 0.26 GiB slack); DSpark at that context takes `--dspark-device`. Plain decode is 66, 62, 54 and 45 tok/s at 35k, 69k, 139k and 249k tokens; prefill of 248k tokens takes 290 s ([multi-device](m7/multi-device.md), [speed review](m6/speed-review.md#full-attention-decode-kernel)).
+- A startup that cannot hold the plan names the shortfall and the nearest chunk or context that fits.
 - Runtime residual edit (`--residual-edit`, file `I2REDIT2`) at the residual stream or the attention output; the shipped companion file carries Unbound v1's published directions.
 - Cohesion pass: donor-executor graft, probes and dead donor files deleted; ggml headers vendored under `third_party/ggml-quants`; `NOTICE` credits the donor and llama.cpp.
 - Greedy battery against the donor: twelve prompts diverge within 256 tokens (first at position 4 to 141, median 36) on wording of the thinking, not on answers; plain and DSpark are identical on all twelve (speed-review: Greedy battery). No logit margin was taken.
@@ -38,7 +42,7 @@ Per prompt the donor is faster on the code and reasoning prompts under DSpark, o
 - Unbound v2.1's 120 attention tensors are not adopted: usefulness is higher (34 against 26 of 40 done) but perplexity is +7.66 percent, thinking-cap hits 13 against 7 and 10 answers hit the output limit.
 - No fixed size target. Each tier is chosen where further shrinking starts to cost quality; attention stays Q8_0 because Q4_K buys 1.3 ms for +0.0064 nll (model card, per-tier ablation).
 - DSpark width 2: its mean equals width 3 (97.3 against 96.5) and it verifies fewer rows; width is bounded by acceptance, not kernels, since each verified row streams another 8 experts per visit (about 3 ms).
-- Prefill chunk 2048: the smallest cap that fills the 128-column MoE tile and the knee of the per-call curve; 4096 adds 5 percent whole-prompt throughput for 1.5 GiB. Balanced chunk splitting loses and is not used.
+- Prefill chunk 2048: the smallest cap that fills the 128-column MoE tile and the knee of the per-call curve; 4096 adds 5 percent whole-prompt throughput for 1.5 GiB and does not plan at 262,144. Balanced chunk splitting loses and is not used. At 262,144 the user passes `--prefill-chunk 1024`; the startup error names it.
 - The bridge (`src/models/inkling2/bridge`, `execution/vendor`) is donor-derived and kept as it is. Behavior-preserving changes to the Inkling path are held to the gates in [engine-seam](m6/engine-seam.md) and to identical per-kernel SASS.
 - Perplexity is the correctness gate; baselines and figures name their file or command.
 
@@ -50,17 +54,20 @@ Decode, in expected order (estimates from the kernel table in [speed-review](m6/
 2. Restructure the NVFP4 and Q4_0/Q4_K MoE down kernels around whole 1152-value rows: up to 1.4 ms with the up kernels.
 3. Q8_0 key/value kernels at 54 percent of their floor: 0.3 to 0.5 ms.
 4. Sliding-window attention launches: about 0.3 ms.
+5. Full-attention decode kernel: done in part (2026-12-08): kernel time 1.7x lower, plain decode +7, +12, +20 and +28 percent at 35k, 69k, 139k and 249k context, bit-identical ([speed-review](m6/speed-review.md#full-attention-decode-kernel)). Open: tensor-core QK, an FP32 tile converting each K/V element once for the three heads, a split count that fits the 7 resident blocks per SM (changes numerics).
 
 Prefill and sampling:
 
-5. Tensor-core chunk attention (30 percent of a 2048-row call, FP32 CUDA-core kernel today). Changes numerics, so it needs the perplexity qualification rather than the equality gates.
-6. 64-column MoE tile for 65 to 128 average pairs per expert; affects tail chunks of 1,025 to 1,535 rows and a kernel launch parameter under the SASS gate.
-7. Full-vocabulary Gumbel sampler path; no design or measurement exists, so its scope is set first.
+6. Tensor-core chunk attention (30 percent of a 2048-row call, FP32 CUDA-core kernel today). Changes numerics, so it needs the perplexity qualification rather than the equality gates.
+7. Far-field prefill attention kernel: done in part (2026-12-08): 2.3x (MXFP8) and 2.1x (INT8) faster, prefill 8.5, 14.5 and 21 percent shorter at 68k, 138k and 248k (366 to 290 s), bit-identical ([speed-review](m6/speed-review.md#far-field-prefill-attention-kernel)). Still 35 percent tensor pipe active; open: 64-key or Q-in-shared-memory restructurings, which change accumulation order and need the prefill perplexity check.
+8. 64-column MoE tile for 65 to 128 average pairs per expert; affects tail chunks of 1,025 to 1,535 rows and a kernel launch parameter under the SASS gate.
+9. Full-vocabulary Gumbel sampler path; no design or measurement exists, so its scope is set first.
 
 Quality and research:
 
-8. Reasoning-effort suite at 0.3, 0.5 and 0.7, or adopt 0.3 as the default; the effect of each level on reasoning length and answer quality is unmeasured.
-9. Ozaki II conceptual study (arXiv 2609.37693): INT8 limb GEMMs for the BF16 vision and prefill products.
-10. A self-derived edit direction. The last-token difference of means at the attention output is a different direction from Unbound's (mean absolute cosine about 0.21; 9 to 18 of 104 refusals at +3.4 percent), so Unbound's file stays the source. A rank-2 edit is not pursued: OpenUncensored's rank-2 arm leaves 2 of 104 at +2.5 percent, past the +1.8 percent bound.
-11. The runtime edit costs +0.0023 perplexity against the baked weights on the full corpus; requantization and the `diag(r)` rescale are candidates, the two were not separated.
-12. Repo-native kernels in place of the bridge's hot classes, and a decision on whether the engine keeps ingesting arbitrary GGUF block types (narrowing the reader to the types the recipes produce removes 27 of its 39 units).
+10. Reasoning-effort suite at 0.3, 0.5 and 0.7, or adopt 0.3 as the default; the effect of each level on reasoning length and answer quality is unmeasured.
+11. Ozaki II conceptual study (arXiv 2609.37693): INT8 limb GEMMs for the BF16 vision and prefill products. Related, Qwen: every weight GEMM runs FP16 tensor cores with FP32 accumulate (no integer MMA); INT8-activation GEMMs would raise prefill throughput (decode is memory-bound and unaffected). Numerics-changing, so it needs perplexity qualification and re-baselined gates.
+12. A self-derived edit direction. The last-token difference of means at the attention output is a different direction from Unbound's (mean absolute cosine about 0.21; 9 to 18 of 104 refusals at +3.4 percent), so Unbound's file stays the source. A rank-2 edit is not pursued: OpenUncensored's rank-2 arm leaves 2 of 104 at +2.5 percent, past the +1.8 percent bound.
+13. The runtime edit costs +0.0023 perplexity against the baked weights on the full corpus; requantization and the `diag(r)` rescale are candidates, the two were not separated.
+14. Repo-native kernels in place of the bridge's hot classes, and a decision on whether the engine keeps ingesting arbitrary GGUF block types (narrowing the reader to the types the recipes produce removes 27 of its 39 units).
+15. DSpark speed at 256k depth and INT8 against MXFP8 quality beyond 4k context are unmeasured; the peer (NVLink) device link is implemented but needs a bridge to validate.

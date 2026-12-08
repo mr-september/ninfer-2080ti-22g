@@ -26,9 +26,13 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   tokenizers library (`fixtures/inkling2/`); needs `NINFER_INKLING2_PACK` and is skipped without it;
   chat-template renders including image blocks, image plans and patch layout, and (with
   `NINFER_INKLING2_ARTIFACT`) the Frontend's image prompts: placeholder expansion, budgets, context;
+  also, without artifact or GPU, sequence-plan arithmetic (fixed KV curve, page rounding, chunk
+  bound, byte accounting), the residual-edit file format and the output session;
 - `bench/ttft/` — HTTP measurements, campaign orchestration and workload construction;
 - root C++ tests — core storage, public API, serving protocols, logging, benchmark reports and
-  causal-scoring evaluation;
+  causal-scoring evaluation; `ninfer_device_link_test` checks the host-staged and peer device links
+  (loopback on one device, cross-device cases only when two devices are visible, exit 77 otherwise)
+  and `ninfer_component_devices_test` the placement rules of `--vision-device` and `--dspark-device`;
 - `test_serve_corpus.py` — agreement between the serving request-log schema and its measurement
   consumer.
 

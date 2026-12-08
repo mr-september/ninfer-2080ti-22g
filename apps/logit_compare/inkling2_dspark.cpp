@@ -26,6 +26,7 @@
 //                                --poison also verifies random tokens at the new length after each commit,
 //                                without committing: position-indexed writes past the length that the
 //                                following rounds must make irrelevant.
+// --kv-dtype mxfp8|int8 selects the full-attention K/V storage (default mxfp8).
 // --rows N sets the executor's max_rows (default kPrefillChunk).
 // --decode-prompt runs the oracle's prompt through decode steps rather than a prefill.
 // --no-dspark loads the artifact without the drafter (the decode timing of --bench only).
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
         std::string oracle, acceptance, bench, verify_check, verify_bench;
         std::filesystem::path edit_path;
         bool dspark = true, decode_prompt = false, poison = false;
+        exec::KvEncoding kv_encoding = exec::KvEncoding::Mxfp8;
         int remote_device = -1;
         DeviceLinkBackend link_backend = DeviceLinkBackend::HostStaged;
         std::string drafts_out_path;
@@ -151,6 +153,11 @@ int main(int argc, char** argv) {
             else if (option == "--drafts-out") { drafts_out_path = value(); }
             else if (option == "--no-dspark") { dspark = false; }
             else if (option == "--poison") { poison = true; }
+            else if (option == "--kv-dtype") {
+                const std::string dtype = value();
+                if (dtype == "int8") { kv_encoding = exec::KvEncoding::Int8; }
+                else if (dtype != "mxfp8") { throw std::invalid_argument("--kv-dtype must be mxfp8 or int8"); }
+            }
             else if (option == "--decode-prompt") { decode_prompt = true; }
             else { throw std::invalid_argument("unknown option: " + option); }
         }
@@ -181,7 +188,7 @@ int main(int argc, char** argv) {
                 models::inkling2::read_residual_edit(edit_path, config));
         }
         exec::Executor executor(config, model->weight_data(), device, device.stream(), context,
-                                true, rows, edit, 0, nullptr, remote ? &*remote : nullptr);
+                                kv_encoding, rows, edit, 0, nullptr, remote ? &*remote : nullptr);
         const std::size_t vocab = config.unpadded_vocab_size;
         std::vector<__nv_bfloat16> logits(vocab);
         const auto greedy = [&] {

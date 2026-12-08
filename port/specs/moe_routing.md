@@ -1,6 +1,6 @@
 # Inkling-2-Mini — MoE routing + activation mathematics (from basalt reference)
 
-Reference clone (read-only): `<repo>/port/basalt-reference`
+Reference clone (read-only): `port/basalt-reference`
 Files used: `src/models/inkling2/session.cpp`, `pack.cpp`, `model.cpp`, `cpu_experts.cpp`, `prompt.cpp`, `kernels/glue.cu`, `kernels/kernels_parity.cpp`, `include/basalt/kernels/router.hpp`, `src/kernels/cuda/router.cu`, `include/basalt/kernels/cpu/swiglu.hpp`, `include/basalt/kernels/cpu/native_expert.hpp`, `src/kernels/cpu/native_expert.cpp`, `include/basalt/kernels/iq_kernels.hpp`, `include/basalt/prefill/moe_mmq.hpp`, `src/prefill/moe_mmq.cu`, `tools/convert/checkpoint_inkling2.py`, `src/models/inkling2/kernels.hpp`.
 Skipped: dspark (draft model), loop controllers, residual mixing (per brief).
 

@@ -20,7 +20,7 @@ English reference text, English long-form text, Chinese reference text, and NInf
 
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. The available Main
-KV representations are `bf16`, `int8`, and `fp8`; `fp8` is not available on Turing builds.
+KV representations are `bf16` and `int8` (default).
 
 ```bash
 ./build/release/apps/ninfer-perplexity models/qwen3_8_27b.ninfer \
@@ -61,8 +61,7 @@ token (comma-separated texts, each one token) after the prompt, and the log-prob
 Take the ids from `ninfer --greedy --print-token-ids` of one build, score them with both builds'
 binaries, and compare the two `continuation_logprobs` arrays. `--kv-dtype` accepts `bf16` and `int8`.
 The final logits are BF16, so a logit moves in whole steps (0.125 at magnitude 16 to
-32) and a top-2 gap is best judged in steps, not in nats. The rule used to accept the Turing port is in
-"Port onto upstream dev" in [turing-port.md](turing-port.md).
+32) and a top-2 gap is best judged in steps, not in nats. The tolerance rule is in [turing-port.md](turing-port.md#standard-measurements-and-acceptance-rules).
 
 ## Metric
 
@@ -90,10 +89,10 @@ Two perplexity protocols have been used on this fork. A value from one is never 
 
 | Protocol | Setup | Result |
 |---|---|---|
-| B (the standard check) | `--corpus eval/corpora/perplexity-1m/manifest.json --quick --kv-dtype int8`, context 4096, stride 2048, 261,223 scored tokens | overall **4.796799** (chinese_reference 6.767452, english_long_form 7.178341, english_reference 6.454913, ninfer_code 1.673458); 4.794641 on the build before the port onto upstream `dev` |
-| A (retired) | a one-off text of 20,237 tokens of this repository's docs, BF16 KV, context 2048, stride 1024; the text was not kept, so the run cannot be repeated | 5.169092 on the port; 5.171412 before it |
+| B (the standard check) | `--corpus eval/corpora/perplexity-1m/manifest.json --quick --kv-dtype int8`, context 4096, stride 2048, 261,223 scored tokens | overall **4.796799** (chinese_reference 6.767452, english_long_form 7.178341, english_reference 6.454913, ninfer_code 1.673458) |
+| A (retired) | a one-off text of 20,237 tokens of this repository's docs, BF16 KV, context 2048, stride 1024; the text was not kept, so the run cannot be repeated | 5.169092 |
 
-Both were measured on one RTX 2080 Ti 22 GB with Qwen3.8-27B `groupwise-int`. Protocol B was taken on `master` on 2026-10-19 and is identical, to the last digit, on the release and the development build; on Turing `ninfer-perplexity` defaults to INT8 KV.
+Both were measured on one RTX 2080 Ti 22 GB with Qwen3.8-27B `groupwise-int`. Protocol B was taken on 2026-10-19 and is identical, to the last digit, on the release and the development build. `ninfer-perplexity` scores Qwen artifacts; Inkling-2-Mini is scored by `ninfer-inkling2-ppl` ([engine-seam](../port/m6/engine-seam.md)).
 
 ## Comparing runs
 

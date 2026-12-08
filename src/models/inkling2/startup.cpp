@@ -150,7 +150,34 @@ std::optional<Startup::ExecutionPlan> Startup::plan(DeviceContext& primary, cons
             throw std::invalid_argument(
                 "kv_capacity exceeds max_context: Inkling-2 holds one sequence of max_context tokens");
     }
-    if (curve.minimum_device_reservation_bytes > available) return std::nullopt;
+    if (curve.minimum_device_reservation_bytes > available) {
+        // Name the shortfall and the nearest configuration that fits (smaller chunk, then smaller context).
+        const auto mib = [](std::size_t bytes) { return std::to_string((bytes + (1u << 20) - 1) >> 20) + " MiB"; };
+        const auto fits = [&](std::uint32_t try_chunk, std::uint32_t try_context) {
+            EngineOptions trial = options;
+            trial.max_context   = try_context;
+            try {
+                auto trial_planner = make_sequence_planner(profile, trial, try_chunk);
+                if (!sidecars_.empty())
+                    trial_planner.place_sidecars(sidecar_plans(primary, trial, try_chunk), link_probe_);
+                return trial_planner.capacity_curve().minimum_device_reservation_bytes <= available;
+            } catch (const std::exception&) { return false; }
+        };
+        std::string hint;
+        const std::uint32_t floor_chunk = std::max<std::uint32_t>(
+            128, options.speculative.backend == SpeculativeBackend::DSpark ? options.speculative.draft_tokens + 1 : 1);
+        for (std::uint32_t c = chunk / 2; c >= floor_chunk && hint.empty(); c /= 2)
+            if (fits(c, options.max_context)) hint = "--prefill-chunk " + std::to_string(c);
+        for (std::uint32_t t = options.max_context / 2; t >= 4096 && hint.empty(); t /= 2)
+            if (fits(chunk, t)) hint = "--max-context " + std::to_string(t);
+        throw DeviceMemoryError(
+            "the model's weights fit, but --max-context " + std::to_string(options.max_context) +
+            " with --prefill-chunk " + std::to_string(chunk) + " needs " +
+            mib(curve.minimum_device_reservation_bytes) + " for execution resources and KV and " +
+            mib(available) + " is available after the weights (short by " +
+            mib(curve.minimum_device_reservation_bytes - available) + ")" +
+            (hint.empty() ? "; no smaller chunk or context fits" : "; try " + hint));
+    }
     const auto resolution = runtime::resolve_kv_capacity(policy, curve, available);
     return ExecutionPlan{std::move(planner).finalize(resolution.primary_page_groups), resolution,
                          placement, chunk, {}};

@@ -53,6 +53,7 @@ struct ProgramImpl {
     DeviceContext& device;
     const std::uint32_t capacity;
     const std::uint32_t kv_capacity;
+    const execution::KvEncoding kv_encoding;
     const std::uint32_t chunk;
     const std::uint32_t draft_tokens; // DSpark drafts per round; 0: plain decoding
     const std::uint32_t token_domain;
@@ -118,7 +119,7 @@ struct ProgramImpl {
     ProgramImpl(const execution::Parameters& source, const SequencePlanImpl& plan,
                 DeviceContext& device_context)
         : parameters(source), device(device_context), capacity(plan.capacity),
-          kv_capacity(plan.kv_capacity), chunk(plan.chunk),
+          kv_capacity(plan.kv_capacity), kv_encoding(plan.kv_encoding), chunk(plan.chunk),
           draft_tokens(plan.draft_tokens), token_domain(source.model.resources().public_token_count),
           logit_rows(source.model.config().unpadded_vocab_size),
           layout(sampling_layout(token_domain)), view(device_context.execution_view()),
@@ -127,7 +128,7 @@ struct ProgramImpl {
           drafter_weights(load_drafter(source, plan)),
           remote_drafter(make_remote_drafter(plan, drafter_weights)),
           executor(source.model.config(), source.model.weight_data(), device_context,
-                   device_context.stream(), plan.kv_capacity, kMxfp8Kv, plan.chunk,
+                   device_context.stream(), plan.kv_capacity, plan.kv_encoding, plan.chunk,
                    plan.residual_edit, plan.vision_max_patches,
                    sidecar_context(plan, true), remote_drafter ? &*remote_drafter : nullptr),
           sampling_backing(device_context.device(), layout.total_bytes),
@@ -170,7 +171,7 @@ struct ProgramImpl {
         }
         session_bytes = session->device_bytes();
         if (session_bytes != execution::session_device_bytes(source.model.config(), kv_capacity,
-                                                             kMxfp8Kv, chunk, !drafter_off_device)) {
+                                                             kv_encoding, chunk, !drafter_off_device)) {
             throw std::logic_error("Session allocation differs from its planned bytes");
         }
         if (drafter_off_device &&
@@ -866,7 +867,8 @@ struct ProgramImpl {
         const std::size_t scratch = executor_bytes + layout.total_bytes;
         out.workspace             = ArenaMemorySummary{scratch, scratch, scratch};
         out.kv_payload_bytes      = session_bytes;
-        out.kv_cache              = KvCacheStorage::Mxfp8;
+        out.kv_cache              = kv_encoding == execution::KvEncoding::Int8 ? KvCacheStorage::Int8Group64
+                                                                                      : KvCacheStorage::Mxfp8;
         if (executor.vision()) {
             const auto& config = *parameters.model.config().vision;
             out.vision_residency = VisionResidencySummary{

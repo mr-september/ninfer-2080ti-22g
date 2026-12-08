@@ -99,7 +99,7 @@ not require a new report or plot. Task summaries follow [AGENTS.md](../../AGENTS
 including comparative results, regressions, and limitations.
 
 A retained Linear performance report describes the final implementation's absolute performance.
-Use the [Q4 6144×5120 report](examples/q4-linear.md) as a worked example, with this structure:
+Use this structure:
 
 1. State the format/layout, N/K, input/output types, activation policy, GPU/toolchain, timing
    boundary, cache conditions, warmup/repetitions, and latency statistic.

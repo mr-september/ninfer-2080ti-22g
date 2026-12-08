@@ -1,141 +1,24 @@
-# Multi-GPU Inference & Architecture Guide
+# Multi-GPU
 
-> **Status:** Single-GPU inference and multi-instance Data Parallelism are fully supported and verified. Distributed Pipeline Parallelism (Layer Splitting) is an experimental design track that has not been validated on two physical GPUs.
+One model per card runs as independent instances (data parallelism). Inkling-2-Mini can additionally place its vision tower and DSpark drafter on a second card. Layer splitting across cards (pipeline parallelism) for Qwen is a design note only: it has not been run on two cards.
 
----
+## Independent instances
 
-## 1. Overview & Workload Models
+An Engine binds to one device (`--device N`, default `0`) and owns its streams, KV cache and arenas. Run one process per card on distinct ports and put a reverse proxy in front for `/v1/chat/completions` or `/v1/messages`:
 
-NInfer's core design maximizes single-GPU inference throughput by executing static CUDA Graphs with fused kernels, zero driver launch overhead, and contiguous workspace arenas.
-
-When operating on systems equipped with multiple NVIDIA GPUs, two distinct multi-GPU paradigms apply:
-
-1. **Data Parallelism (Multi-Instance Replication):** Running independent NInfer server or CLI instances on separate physical GPUs. This requires zero inter-GPU communication and delivers linear aggregate throughput scaling for concurrent clients.
-2. **Pipeline Parallelism (VRAM Partitioning / Layer Splitting):** Splitting layers sequentially across 2 or more GPUs to pool VRAM (e.g. a model that does not fit one 22 GB card) with minimal PCIe communication overhead.
-
----
-
-## 2. Data Parallelism (Replication Across GPUs)
-
-Data Parallelism is fully supported out of the box. Each engine instance binds exclusively to a specific GPU device index and manages its own independent CUDA streams, paged KV cache, and memory arenas.
-
-### Device Selection via CLI
-Select the active device ordinal using `--device <N>` (default is `0`):
 ```bash
-# Run CLI on GPU 1
-./build/release/apps/ninfer models/qwen3_8_27b.ninfer \
-  --device 1 \
-  --prompt "Explain virtual memory in three sentences." \
-  --max-context 8192 \
-  --max-new 256 \
-  --kv-dtype int8
+./build/release/apps/ninfer-serve models/qwen3_8_27b.ninfer --device 0 --port 8080 &
+./build/release/apps/ninfer-serve models/qwen3_8_27b.ninfer --device 1 --port 8081 &
 ```
 
-### Multi-Instance HTTP Serving
-Spawn multiple `ninfer-serve` daemons on distinct ports and GPU devices:
-```bash
-# Instance 0 on GPU 0 (port 8080)
-./build/release/apps/ninfer-serve models/qwen3_8_27b.ninfer \
-  --device 0 \
-  --port 8080 \
-  --max-context 16384 \
-  --kv-capacity auto \
-  --max-concurrency 2 \
-  --spec mtp --draft-tokens 3 --lm-head-draft &
+`CUDA_VISIBLE_DEVICES` renumbers the devices a process sees and `--device` indexes that set; `CUDA_DEVICE_ORDER=PCI_BUS_ID` makes the order match `nvidia-smi`.
 
-# Instance 1 on GPU 1 (port 8081)
-./build/release/apps/ninfer-serve models/qwen3_8_27b.ninfer \
-  --device 1 \
-  --port 8081 \
-  --max-context 16384 \
-  --kv-capacity auto \
-  --max-concurrency 2 \
-  --spec mtp --draft-tokens 3 --lm-head-draft &
-```
+## Inkling-2-Mini on two cards
 
-An external reverse proxy or load balancer (e.g. NGINX, HAProxy, or Envoy) can distribute incoming `/v1/chat/completions` or `/v1/messages` requests across both ports.
+`--vision-device N` and `--dspark-device N` put the vision tower and the DSpark drafter on device `N`; `--device-link auto|host|peer` chooses how the target's hidden states reach the drafter. The second card buys memory, not speed (decode 4 to 5% slower with the drafter remote), and it is what lets DSpark run at the full 262,144-token context. Rules, the 256k plans and link status are in [CLI: Devices](cli.md#devices) and [256k context](cli.md#256k-context); the design record is [port/m7/multi-device.md](../port/m7/multi-device.md).
 
----
+## Pipeline parallelism for Qwen (design note)
 
-## 3. Distributed Architecture Analysis: TP vs. PP on Consumer PCIe
+Tensor parallelism needs two all-reduces per layer, 128 barriers per decode token on the 64-layer 27B; at about 15 us each over PCIe that is 1.9 ms per token (+20 to 40% decode time) and requires sharding every fused kernel. Pipeline parallelism splits the layers across cards and sends one hidden-state row (D = 5120, 10.24 KB) per token at the stage boundary, about 15 us, and leaves the single-card kernels unchanged. Tensor parallelism is rejected on PCIe topologies; pipeline parallelism is the candidate for pooling VRAM when a model does not fit one card.
 
-In multi-GPU LLM inference, the choice of parallelization topology is strictly governed by interconnect physics:
-
-```
-                              TENSOR PARALLELISM (TP = 2)
- ┌───────────────┐
- │ Attention/GDN │──[All-Reduce (10.24 KB)]──> ┌─────────┐──[All-Reduce (10.24 KB)]──> (Next Layer)
- └───────────────┘                             └─────────┘
-  * 128 All-Reduce sync barriers per decode token step! PCIe latency penalty: ~1.9 ms / token.
-
-                             PIPELINE PARALLELISM (PP = 2)
- ┌───────────────────────────┐                     ┌───────────────────────────┐
- │  GPU 0: Layers 0 to 31    │──[P2P Activation]──>│  GPU 1: Layers 32 to 63   │──> Logits / Sample
- └───────────────────────────┘    (10.24 KB once)  └───────────────────────────┘
-  * Exactly 1 P2P transfer per decode token step! PCIe latency penalty: ~12 µs / token.
-```
-
-### Quantitative Comparison (Qwen3.6-27B, 64 Layers, $D = 5120$)
-
-| Metric / Characteristic | Tensor Parallelism (TP = 2) | Pipeline Parallelism (PP = 2) |
-| :--- | :--- | :--- |
-| **Cross-GPU Sync Frequency** | 2 All-Reduces per layer = **128 barriers / token** | **1 P2P transfer / token** (at Stage boundary) |
-| **Transfer Size per Step** | $128 \times 10.24\text{ KB} = 1.31\text{ MB}$ | $1 \times 10.24\text{ KB}$ |
-| **PCIe Barrier Latency Penalty** | $\approx 128 \times 15\,\mu\text{s} = \mathbf{1.92\text{ ms / token}}$ | $\approx 1 \times 15\,\mu\text{s} = \mathbf{0.015\text{ ms / token}}$ |
-| **Latency Overhead on Decode** | **+20% to +40% decode slowdown** | **< 0.2% decode overhead** |
-| **Kernel Architecture Impact** | Requires sharding all fused GEMV / GDN / MoE kernels | **Zero changes** to existing single-GPU leaf kernels |
-| **Primary Utility** | Datacenter NVLink clusters ($B \ge 16$) | **VRAM pooling on consumer PCIe GPUs** |
-
-### Architectural Decision
-- **Tensor Parallelism (TP) is REJECTED:** On non-NVLink PCIe topologies (e.g. PCIe 3.0/4.0/5.0), the synchronization latency of 128 barriers per token destroys autoregressive decode throughput.
-- **Pipeline Parallelism (PP / Layer Splitting) is ADMITTED:** Sharding layers linearly preserves 100% of NInfer's fused CUDA kernels, requires only one $10.24\text{ KB}$ peer-to-peer transfer per decode step, and halves the VRAM residency per card.
-
----
-
-## 4. Zero-Contamination Boundary Contract
-
-To maintain NInfer's hospital-grade reliability and single-GPU performance:
-1. **No Runtime Polymorphism in Single-GPU Path:** The single-GPU `Program<Variant>` path must contain zero multi-device checks, dynamic branches, or IPC wrappers.
-2. **Isolated Pipeline Executors:** Multi-GPU execution is encapsulated in a dedicated multi-stage executor (e.g. `PipelineProgram<Variant>`) that manages independent `DeviceContext` instances per stage.
-3. **CUDA Graph Decoupling:** Stage 0 and Stage 1 instantiate independent `cudaGraphExec_t` instances synchronized via cross-device CUDA events (`cudaEventDisableTiming` + `cudaStreamWaitEvent`) with Peer Access enabled (`cudaDeviceEnablePeerAccess`).
-
----
-
-## 5. Testing Guide
-
-Validating physical multi-device P2P and Unified Virtual Addressing (UVA) needs a machine with at least two GPUs; this repository has not been run on one (a second 2080 Ti is the intended target).
-
-### Diagnostic Verification Protocol
-
-When checking multi-GPU behavior, capture:
-
-#### 1. Hardware & Driver Topology
-```bash
-nvidia-smi
-nvidia-smi topo -m
-```
-
-#### 2. Verify Single-Device Execution on Secondary GPU
-Ensure GPU 1 executes correctly in isolation:
-```bash
-./build/release/apps/ninfer models/qwen3_8_27b.ninfer \
-  --device 1 \
-  --prompt "Testing GPU 1 execution." \
-  --max-new 64 \
-  --kv-dtype int8
-```
-
-#### 3. Concurrent Multi-Instance Stress Test
-Verify concurrent dual-server execution without VRAM collision:
-```bash
-# Terminal 1
-./build/release/apps/ninfer-serve models/qwen3_8_27b.ninfer --device 0 --port 8080 --max-concurrency 1
-
-# Terminal 2
-./build/release/apps/ninfer-serve models/qwen3_8_27b.ninfer --device 1 --port 8081 --max-concurrency 1
-
-# Terminal 3 (Run concurrent queries)
-curl -s http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Ping GPU 0"}],"max_tokens":32}' &
-curl -s http://127.0.0.1:8081/v1/chat/completions -H "Content-Type: application/json" -d '{"model":"qwen3.8-27b","messages":[{"role":"user","content":"Ping GPU 1"}],"max_tokens":32}' &
-wait
-```
+Constraints for an implementation: the single-card Program path stays free of multi-device branches; a separate stage executor owns one `DeviceContext` per stage; each stage instantiates its own CUDA Graph, synchronized by cross-device events with peer access enabled. Validation needs two physical cards: `nvidia-smi topo -m`, single-card runs on the second card, and a concurrent two-server run without VRAM collision.

@@ -2,18 +2,18 @@
 
 Start with the [project README](../README.md) to build NInfer, download a published artifact, and run the CLI or HTTP server.
 
-The documents describe one product: dense Qwen3.8-27B on a 22 GB RTX 2080 Ti. Model-side designs for Qwen4Exp, PLE, NF4 and MoE are kept as references for the Qwen4 series; their Ops have no Turing kernels, so they do not run on this GPU.
+The documents describe dense Qwen3.8-27B on a 22 GB RTX 2080 Ti. Model-side designs for Qwen4Exp, PLE, NF4 and MoE are kept as references for the Qwen4 series; their Ops have no Turing kernels, so they do not run on this GPU.
 
-A second family, Inkling-2-Mini, runs through the same CLI and server on the same card: the [roadmap](../port/roadmap.md) owns its status, results and remaining work, the [port records](../port/README.md) index the design records, the [model card](../model-cards/Inkling-2-Mini-NInfer/README.md) describes its artifact, and its commands are in [CLI](cli.md#inkling-2-mini) and [HTTP serving](serving.md).
+Inkling-2-Mini runs through the same CLI and server: options are in [CLI](cli.md#inkling-2-mini) and [HTTP serving](serving.md#inkling-2-mini), the artifact in its [model card](../model-cards/Inkling-2-Mini-NInfer/README.md), and status, results and remaining work in the [roadmap](../port/roadmap.md) (design records: [port/](../port/README.md)).
 
 ## User guides
 
 | Document | Purpose |
 |---|---|
-| [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |
+| [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, speculative decoding, common runtime options, and the Inkling-2-Mini options (DSpark, 256k context, second device, residual edit) |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
-| [Turing port](turing-port.md) | sm_75 differences, supported surface, Windows build and Turing measurements |
-| [Multi-GPU](multi-gpu.md) | device selection, multi-instance data parallelism, pipeline-parallelism design notes |
+| [Turing port](turing-port.md) | sm_75 differences, supported surface, Windows notes, performance and acceptance rules |
+| [Multi-GPU](multi-gpu.md) | device selection, multi-instance data parallelism, pipeline-parallelism design note |
 | [Serving methodology](performance/methodology.md) | serving workload definitions, metric formulas, statistics, and publication rules |
 | [Weight conversion](weight-conversion.md) | official recipes, custom formats and sources, conversion methods, optional components and artifact output |
 | [Perplexity](perplexity.md) | fixed-corpus and custom-text causal perplexity, comparison rules, progress, and reports |

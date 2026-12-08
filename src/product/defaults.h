@@ -101,7 +101,8 @@ inline constexpr std::uint32_t kDefaultDraftTokens = 3;
 // targets, whose defaults match upstream's documented ones.
 [[nodiscard]] inline std::string defaults_help(std::uint32_t max_context, std::string_view indent) {
     return std::string(indent) + "defaults: --max-context " + std::to_string(max_context) +
-           " (KV capacity the same), --kv-dtype int8, --spec mtp --draft-tokens " +
+           " (KV capacity the same), --kv-dtype int8 (Inkling-2-Mini: mxfp8, and it takes mxfp8 or int8 only), "
+           "--spec mtp --draft-tokens " +
            std::to_string(kDefaultDraftTokens) +
            " with the optimized proposal head when the artifact has one (--spec none and "
            "--no-lm-head-draft switch them off)\n";

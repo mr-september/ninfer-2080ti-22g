@@ -64,6 +64,7 @@ float parse_float(const char* text, std::string_view label, float minimum, float
 KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
+    if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
 }
 
@@ -80,7 +81,7 @@ std::string usage_text(const char* argv0) {
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new "
            "N]\n"
            "       [--device N] [--vision-device N] [--dspark-device N] [--device-link auto|host|peer]\n"
-           "       [--kv-dtype bf16|int8]\n"
+           "       [--kv-dtype bf16|int8|mxfp8]\n"
            "       [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens N]\n"
            "       [--lm-head-draft | --no-lm-head-draft] [--residual-edit FILE]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
@@ -185,6 +186,7 @@ Options parse_options(int argc, char** argv) {
             options.device = parse_device(value(arg));
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value(arg));
+            options.kv_cache_explicit = true;
         } else if (arg == "--spec") {
             options.speculative_explicit = true;
             options.speculative.backend  = product::parse_speculative_backend(value(arg));

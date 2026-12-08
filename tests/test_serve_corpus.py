@@ -269,7 +269,7 @@ def test_selected_kv_reaches_server_and_is_verified(
         with pytest.raises(corpus.CampaignError, match="context cache capacity differs"):
             validate()
         engine["context_cache"][field] = 0
-    engine["kv_cache"] = "bf16"
+    engine["kv_cache"] = "int8-group64" if cache_name == "bf16" else "bf16"
     with pytest.raises(corpus.CampaignError, match="configuration mismatch"):
         validate()
 

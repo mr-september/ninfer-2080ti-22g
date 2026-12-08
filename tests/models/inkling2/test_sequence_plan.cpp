@@ -58,6 +58,7 @@ int main() {
         exec::ModelProfile{config(), {}, config().unpadded_vocab_size});
     ninfer::EngineOptions options;
     options.max_context = 5000;
+    options.kv_cache    = ninfer::KvCacheStorage::Mxfp8;  // what Engine construction resolves for the family
 
     auto planner      = ink::make_sequence_planner(profile, options, 512);
     const auto curve  = planner.capacity_curve();
@@ -71,7 +72,7 @@ int main() {
     expect(throws([&] { (void)curve.reservation_bytes(pages + 1); }),
            "a larger page count is outside the curve");
     expect(curve.minimum_device_reservation_bytes >
-               exec::session_device_bytes(config(), pages * ink::kKvPageTokens, ink::kMxfp8Kv, 512),
+               exec::session_device_bytes(config(), pages * ink::kKvPageTokens, exec::KvEncoding::Mxfp8, 512),
            "the reservation covers the Session and the executor's scratch");
 
     auto plan = std::move(planner).finalize(pages);
@@ -89,9 +90,9 @@ int main() {
            "a prefill chunk outside [1, kPrefillChunk] is refused");
     const auto widest = ink::make_sequence_planner(profile, options, exec::kPrefillChunk).capacity_curve();
     expect(widest.minimum_device_reservation_bytes - curve.minimum_device_reservation_bytes ==
-               exec::session_device_bytes(config(), pages * ink::kKvPageTokens, ink::kMxfp8Kv,
+               exec::session_device_bytes(config(), pages * ink::kKvPageTokens, exec::KvEncoding::Mxfp8,
                                           exec::kPrefillChunk) -
-                   exec::session_device_bytes(config(), pages * ink::kKvPageTokens, ink::kMxfp8Kv, 512) +
+                   exec::session_device_bytes(config(), pages * ink::kKvPageTokens, exec::KvEncoding::Mxfp8, 512) +
                    std::size_t(exec::kPrefillChunk - 512) * ink::detail::kExecutorScratchPerRowBytes,
            "the reservation of the widest chunk adds the Session's rings and the workspace rows");
     auto beyond = options;
@@ -103,14 +104,23 @@ int main() {
     // difference of two contexts is the planes of the 8 full visits only (K and V, 8 heads of 128
     // halves per token). An MXFP8 run holds those visits only as quantized planes (128 code bytes
     // and 4 scale bytes per row) and keeps no F16 copy of them.
-    const auto f16_low  = exec::session_device_bytes(config(), 4096, false, 512);
-    const auto f16_high = exec::session_device_bytes(config(), 8192, false, 512);
+    const auto f16_low  = exec::session_device_bytes(config(), 4096, exec::KvEncoding::F16, 512);
+    const auto f16_high = exec::session_device_bytes(config(), 8192, exec::KvEncoding::F16, 512);
     expect(f16_high - f16_low == std::size_t(8) * 2 * 8 * 128 * 2 * (8192 - 4096),
            "F16 Session bytes grow by the full-attention planes alone");
-    const auto mx_delta = exec::session_device_bytes(config(), 8192, true, 512) -
-                          exec::session_device_bytes(config(), 4096, true, 512);
+    const auto mx_delta = exec::session_device_bytes(config(), 8192, exec::KvEncoding::Mxfp8, 512) -
+                          exec::session_device_bytes(config(), 4096, exec::KvEncoding::Mxfp8, 512);
     expect(mx_delta == std::size_t(8) * 2 * 8 * (128 + 4) * (8192 - 4096),
            "MXFP8 Session bytes grow by the quantized full-attention rows alone");
+
+    // INT8 rows are as wide as MXFP8 ones (128 code bytes, two FP16 scales), so the memory plan of
+    // the two options is the same.
+    expect(exec::session_device_bytes(config(), 8192, exec::KvEncoding::Int8, 512, true) ==
+                   exec::session_device_bytes(config(), 8192, exec::KvEncoding::Mxfp8, 512, true) &&
+               ink::make_sequence_planner(profile, [&] { auto o = options; o.kv_cache = ninfer::KvCacheStorage::Int8Group64; return o; }(), 512)
+                       .capacity_curve().minimum_device_reservation_bytes ==
+                   curve.minimum_device_reservation_bytes,
+           "INT8 KV plans the same bytes as MXFP8");
 
     // Vision: an engine that takes images reserves the image-row staging of a chunk whatever the
     // timeout; the tower's weights and its scratch for the widest image are reserved only when the
@@ -226,8 +236,8 @@ int main() {
         const std::size_t remote = reserved_with(1).capacity_curve().minimum_device_reservation_bytes;
         const auto parts         = exec::remote_drafter_plan(with_drafter, kv, 512);
         const std::size_t kept =
-            exec::session_device_bytes(with_drafter, kv, ink::kMxfp8Kv, 512, true) -
-            exec::session_device_bytes(with_drafter, kv, ink::kMxfp8Kv, 512, false);
+            exec::session_device_bytes(with_drafter, kv, exec::KvEncoding::Mxfp8, 512, true) -
+            exec::session_device_bytes(with_drafter, kv, exec::KvEncoding::Mxfp8, 512, false);
         expect(kept > 0 && kept == parts.session,
                "the main device's Session leaves out exactly the drafter's caches");
         expect(local - remote == kept + exec::local_drafter_workspace_bytes(with_drafter, 512) -

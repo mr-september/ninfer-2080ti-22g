@@ -227,9 +227,15 @@ build_model(const artifact::Reader& reader, EngineOptions& options, DeviceContex
         return std::optional<typename Setup::ExecutionPlan>{};
     };
     auto candidate = choose(budget.available(device_memory_snapshot(device.device())));
-    if (!candidate)
+    if (!candidate) {
+        const auto available = budget.available(device_memory_snapshot(device.device()));
+        const auto mib = [](std::size_t bytes) { return std::to_string((bytes + (1u << 20) - 1) >> 20) + " MiB"; };
+        const std::size_t weights = choices.empty() ? 0 : choices.front().device_bytes;
         throw DeviceMemoryError(
-            "Device budget cannot hold model weights and required execution resources");
+            "Device budget cannot hold the model: " + mib(available) + " available at startup (budget " +
+            mib(budget.limit()) + " less " + mib(budget.headroom()) + " headroom); the weights take " +
+            mib(weights) + (weights > available ? "" : ", leaving too little for execution resources and KV at the requested --max-context and --prefill-chunk; lower either"));
+    }
     binding.complete();
     std::unique_ptr<ModelInstance<typename Setup::Types>> instance;
     std::optional<CalibratedPlan<typename Setup::ExecutionPlan>> calibrated;

@@ -163,6 +163,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     if (!options.residual_edit.empty() && architecture != models::Architecture::Inkling2) {
         throw std::invalid_argument("--residual-edit applies to Inkling-2-Mini artifacts only");
     }
+    if (options.kv_cache == KvCacheStorage::Mxfp8 && architecture != models::Architecture::Inkling2) {
+        throw std::invalid_argument("--kv-dtype mxfp8 applies to Inkling-2-Mini artifacts only");
+    }
     resolve_component_devices(options, architecture);
     // Only Inkling-2-Mini can put its vision tower off the device; the Qwen families keep theirs.
     if (architecture == models::Architecture::Inkling2) {
@@ -188,10 +191,18 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
         // families that own one, so they are cleared here, before anything is sized from them.
         options.context_cache =
             ContextCacheOptions{.enabled = false, .device_state_slots = 0, .host_capacity_bytes = 0};
-        // Full-attention visits keep MXFP8 KV whatever --kv-dtype says, and the decode graph is the
-        // executor's own (off only under its INK2_NO_GRAPHS): the normalized
+        // Full-attention visits store KV as MXFP8 (the default) or INT8 (--kv-dtype int8), and the
+        // decode graph is the executor's own (off only under its INK2_NO_GRAPHS): the normalized
         // options state what runs.
-        options.kv_cache       = KvCacheStorage::Mxfp8;
+        if (options.kv_cache_explicit) {
+            if (options.kv_cache != KvCacheStorage::Mxfp8 &&
+                options.kv_cache != KvCacheStorage::Int8Group64) {
+                throw std::invalid_argument(
+                    "Inkling-2-Mini supports --kv-dtype mxfp8 or int8");
+            }
+        } else {
+            options.kv_cache = KvCacheStorage::Mxfp8;
+        }
         options.use_cuda_graph = std::getenv("INK2_NO_GRAPHS") == nullptr;
         auto built =
             detail::build_model<models::inkling2::Startup>(reader, options, device, budget, start);

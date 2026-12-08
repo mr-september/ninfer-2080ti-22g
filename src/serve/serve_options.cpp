@@ -117,6 +117,7 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     const std::string value(text);
     if (value == "bf16") { return KvCacheStorage::BFloat16; }
     if (value == "int8") { return KvCacheStorage::Int8Group64; }
+    if (value == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
 }
 
@@ -141,7 +142,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--device-state-slots N] [--host-context-mib N] "
            "[--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8] [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens "
+           "[--kv-dtype bf16|int8|mxfp8] [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens "
            "N] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
            "[--vision] [--vision-max-item-tokens N] [--vision-idle-seconds N] [--vision-device N] "
@@ -338,6 +339,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
+            options.kv_cache_explicit = true;
         } else if (arg == "--spec") {
             options.speculative_explicit = true;
             options.speculative.backend =

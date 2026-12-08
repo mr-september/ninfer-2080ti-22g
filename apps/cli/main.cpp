@@ -405,6 +405,7 @@ int main(int argc, char** argv) {
         engine_options.kv_capacity        = cli.kv_capacity;
         engine_options.prefill_chunk      = cli.prefill_chunk;
         engine_options.kv_cache           = cli.kv_cache;
+        engine_options.kv_cache_explicit  = cli.kv_cache_explicit;
         engine_options.speculative = ninfer::product::resolve_speculative(
             cli.artifact_path, cli.speculative, cli.speculative_explicit);
         engine_options.residual_edit      = cli.residual_edit;

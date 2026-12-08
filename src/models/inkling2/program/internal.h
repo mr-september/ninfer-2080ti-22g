@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/device_link.h"
+#include "models/inkling2/execution/executor.h"
 #include "models/inkling2/execution/profile.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/program/program.h"
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -79,6 +81,17 @@ struct VisionPlanBytes {
            *options.vision_device != options.device;
 }
 
+// The executor encoding of the options' KV storage: MXFP8 or INT8 (Engine construction normalizes
+// the options to one of the two).
+[[nodiscard]] inline execution::KvEncoding kv_encoding(const EngineOptions& options) {
+    switch (options.kv_cache) {
+    case KvCacheStorage::Mxfp8: return execution::KvEncoding::Mxfp8;
+    case KvCacheStorage::Int8Group64: return execution::KvEncoding::Int8;
+    default: break;
+    }
+    throw std::invalid_argument("Inkling-2 stores KV as mxfp8 or int8");
+}
+
 struct SequencePlanImpl {
     std::shared_ptr<const execution::ModelProfile> profile;
     runtime::SequenceCapacityCurve curve;
@@ -86,6 +99,7 @@ struct SequencePlanImpl {
     std::uint32_t kv_capacity = 0;
     std::uint32_t chunk       = 0;
     std::uint32_t draft_tokens = 0; // DSpark drafts per round; 0: plain decoding
+    execution::KvEncoding kv_encoding = execution::KvEncoding::Mxfp8; // full-attention visits' K/V
     std::uint32_t vision_max_patches = 0; // the tower's capacity; 0: no vision
     bool vision_pinned = false; // idle timeout zero: tower and scratch are loaded at startup, kept
     std::size_t vision_weight_bytes  = 0; // the tower's weights, loaded by the Program

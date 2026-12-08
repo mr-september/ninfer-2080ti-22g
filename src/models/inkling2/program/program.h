@@ -50,10 +50,6 @@ class Program;
 // capacity. The curve is fixed (minimum equals maximum): one sequence needs max_context tokens.
 inline constexpr std::uint32_t kKvPageTokens = 128;
 
-// The family's KV encoding for full-attention visits (the release's format, the one the
-// perplexity gates were taken with). Sliding visits keep F16 rings.
-inline constexpr bool kMxfp8Kv = true;
-
 class SequencePlan {
 public:
     SequencePlan(SequencePlan&&) noexcept;

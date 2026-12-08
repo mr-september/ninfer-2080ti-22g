@@ -5,7 +5,7 @@ checks. To download and run an existing artifact, start with the [project README
 To build your own weights, use the [weight conversion guide](../docs/weight-conversion.md).
 
 Run commands from the repository root with a Python environment containing the dependencies
-for the selected tool. The maintained environment uses Python 3.11.
+for the selected tool. The converter needs Python 3.10 or newer; the maintained environment is Python 3.14.
 
 The artifact, conversion and upgrade tools run on Linux and native Windows. Offset I/O and
 page-cache hints are in `artifact/file_io.py`; on Windows they use seek-and-read under a lock and

@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
         stage("executor");
         const std::uint32_t max_patches = std::uint32_t(grid_w) * std::uint32_t(grid_h);
         inkling::execution::Executor executor(config, model->weight_data(), device, device.stream(),
-                                              4096, true, inkling::execution::kVerifyRows, {},
+                                              4096, inkling::execution::KvEncoding::Mxfp8, inkling::execution::kVerifyRows, {},
                                               max_patches);
         // The tower's weights are a component the executor's caller loads (the Program does it on
         // demand); here they stay for the run.

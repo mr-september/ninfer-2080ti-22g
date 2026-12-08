@@ -666,7 +666,10 @@ __device__ __forceinline__ float convolve(const Rows& rows, int t, const float* 
     return in[0] + out;
 }
 
-// Block (t, kv head) of 128 threads, channel d of the head.
+// Block (t, kv head) of 128 threads, channel d of the head. Int8: the rows are encoded into INT8
+// planes (an FP16 scale, absmax / 127, per 64 dimensions); otherwise into MXFP8 or F16 by the
+// plane's coding.
+template <bool Int8>
 __global__ void kv_post_kernel(KvArgs a) {
     const int t = blockIdx.x, kh = blockIdx.y, d = threadIdx.x;
     const int c = kh * kD + d, v_column = a.kv_heads * kD + c;
@@ -685,7 +688,33 @@ __global__ void kv_post_kernel(KvArgs a) {
     const int sequence = row_sequence(a.rows, t);
     const int position = physical(a.rows, t);
     const int slot     = a.row_slots ? t : (a.ring != 0 ? position % a.ring : position);
-    if (a.k_plane.coding == KvCoding::Mxfp8) {
+    if constexpr (Int8) {
+        // Two warps hold the 64 dimensions of a scale group.
+        __shared__ float amax_s[kD / 32][2];
+        const float kx = k * kf, vx = v * vn;
+        const float wk = ops::warp_max(fabsf(kx), 0xffffffffu);
+        const float wv = ops::warp_max(fabsf(vx), 0xffffffffu);
+        if ((d & 31) == 0) { amax_s[d >> 5][0] = wk; amax_s[d >> 5][1] = wv; }
+        __syncthreads();
+        const int g = d >> 6;
+        const auto qk = ops::kv_cache_int8_quant_params(fmaxf(amax_s[2 * g][0], amax_s[2 * g + 1][0]));
+        const auto qv = ops::kv_cache_int8_quant_params(fmaxf(amax_s[2 * g][1], amax_s[2 * g + 1][1]));
+        const KvPlaneView& kp = a.k_plane;
+        const KvPlaneView& vp = a.v_plane;
+        const std::int64_t row = std::int64_t(slot);
+        reinterpret_cast<std::int8_t*>(kp.codes)[sequence * kp.code_seq + kh * kp.code_head +
+                                                  row * kp.code_row + d] =
+            ops::kv_cache_int8_quant_code(kx, qk.inverse_scale);
+        reinterpret_cast<std::int8_t*>(vp.codes)[sequence * vp.code_seq + kh * vp.code_head +
+                                                  row * vp.code_row + d] =
+            ops::kv_cache_int8_quant_code(vx, qv.inverse_scale);
+        if ((d & 63) == 0) {
+            reinterpret_cast<__half*>(kp.scales + sequence * kp.scale_seq + kh * kp.scale_head +
+                                      row * kp.scale_row)[g] = qk.scale;
+            reinterpret_cast<__half*>(vp.scales + sequence * vp.scale_seq + kh * vp.scale_head +
+                                      row * vp.scale_row)[g] = qv.scale;
+        }
+    } else if (a.k_plane.coding == KvCoding::Mxfp8) {
         // A warp holds one group of 32 dimensions of the row: its exponent byte, then its codes.
         const float kx = k * kf, vx = v * vn;
         const unsigned ke = kv::mxfp8_exponent(ops::warp_max(fabsf(kx), 0xffffffffu));
@@ -771,6 +800,26 @@ __device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
 }
 
+// key_reduce16 with every stage unrolled (the same additions in the same order): the decode kernel's
+// register arrays are indexed by constants only.
+template <int Width>
+__device__ __forceinline__ void key_reduce_stage(float (&v)[16], bool upper) {
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+        const float send = upper ? v[i] : v[i + Width];
+        const float keep = upper ? v[i + Width] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 2 * Width);
+    }
+}
+
+__device__ __forceinline__ float key_reduce16_unrolled(float (&v)[16], int lane) {
+    key_reduce_stage<8>(v, (lane & 16) != 0);
+    key_reduce_stage<4>(v, (lane & 8) != 0);
+    key_reduce_stage<2>(v, (lane & 4) != 0);
+    key_reduce_stage<1>(v, (lane & 2) != 0);
+    return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
+}
+
 // Whether row t sees the key at physical position `key`, and its distance.
 __device__ __forceinline__ bool sees(const AttentionArgs& a, int t, int key, int& distance) {
     const Rows& r = a.rows;
@@ -835,12 +884,144 @@ __device__ __forceinline__ bool split_keys(const AttentionArgs& a, int t0, int t
     return split < active;
 }
 
+// The decode kernel's tile loader for a plane coding known at compile time (kCode, a KvCoding;
+// F16: the K and V caches). A block of 128 threads takes a tile of 16 keys: thread t chunk t & 15
+// (eight dimensions) of rows t >> 4 and (t >> 4) + 8 of both planes. fetch() issues the global loads
+// into registers, which the kernel does before it computes on the previous tile; store() decodes
+// them to F16 into the tile in shared memory, the values the runtime-coded loader stores.
+constexpr int kRuntimeCode = -1;
+
+template <int kCode>
+struct DecodeTile {
+    static constexpr ::ninfer::ops::kv_row::KvCoding kCoding =
+        static_cast<::ninfer::ops::kv_row::KvCoding>(kCode);
+    static constexpr bool kF16 = kCoding == ::ninfer::ops::kv_row::KvCoding::F16;
+    using Ck = ::ninfer::ops::kv_row::Chunk<kF16 ? ::ninfer::ops::kv_row::KvCoding::Int8G64 : kCoding>;
+
+    const AttentionArgs& a;
+    const int c, r0, sequence, kv_head;
+    uint4 word[2][2];
+    typename Ck::Raw raw[2][2];
+    typename Ck::Scale scale[2][2];
+
+    // A block of a row group has more threads (128 per row); the first 128 load.
+    const bool loads;
+
+    __device__ DecodeTile(const AttentionArgs& args, int tid, int seq, int head)
+        : a(args), c(tid & 15), r0(tid >> 4), sequence(seq), kv_head(head), loads(tid < 128) {
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                word[m][h]  = make_uint4(0, 0, 0, 0);
+                raw[m][h]   = typename Ck::Raw{};
+                scale[m][h] = typename Ck::Scale{};
+            }
+        }
+    }
+
+    __device__ __forceinline__ void fetch(int tile, int count) {
+        if (!loads) { return; }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = r0 + 8 * h;
+            if (r >= count) { continue; }
+            const int p    = tile + r;
+            const int slot = a.ring != 0 ? p % a.ring : p;
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                if constexpr (kF16) {
+                    const __half* cache = m == 0 ? a.k_cache : a.v_cache;
+                    const std::int64_t base = std::int64_t(sequence) * a.seq_stride +
+                                              std::int64_t(kv_head) * a.head_stride;
+                    word[m][h] = *reinterpret_cast<const uint4*>(cache + base +
+                                                                 std::int64_t(slot) * kD + c * 8);
+                } else {
+                    const KvPlaneView& plane = m == 0 ? a.k_plane : a.v_plane;
+                    const std::uint8_t* codes =
+                        plane.codes + std::int64_t(sequence) * plane.code_seq +
+                        std::int64_t(kv_head) * plane.code_head + std::int64_t(slot) * plane.code_row;
+                    const std::uint8_t* scales =
+                        plane.scales + std::int64_t(sequence) * plane.scale_seq +
+                        std::int64_t(kv_head) * plane.scale_head + std::int64_t(slot) * plane.scale_row;
+                    raw[m][h]   = Ck::load(codes, c);
+                    scale[m][h] = Ck::scale(scales, c);
+                }
+            }
+        }
+    }
+
+    // The chunk as eight F16 values, bit for bit what pack8 of Ck::decode gives. Both codings
+    // multiply the code, exact in F16, by the group scale and round once to F16: the F32 product
+    // of the loader's generic path is exact, so one packed F16 multiply rounds the same real
+    // number. MXFP8 does it for scales 2^(e - 127) whose factor 2^(e - 119) is a normal F16
+    // (e 105 to 134; the codes' x2m8 expansion carries the other 2^-8); other exponents, NaN
+    // included, take the generic path.
+    __device__ __forceinline__ static uint4 decode_word(typename Ck::Raw r, typename Ck::Scale sc) {
+        uint4 w;
+        __half2* out = reinterpret_cast<__half2*>(&w);
+        if constexpr (kCoding == ::ninfer::ops::kv_row::KvCoding::Mxfp8) {
+            const unsigned e = sc;
+            if (e - 105u > 29u) {
+                float f[8];
+                Ck::decode(r, sc, f);
+                return ::ninfer::ops::kv_row::pack8(f);
+            }
+            const unsigned bits = (e - 104u) << 10;
+            const unsigned both = bits | (bits << 16);
+            const __half2 factor = *reinterpret_cast<const __half2*>(&both);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned word = j < 2 ? r.x : r.y;
+                out[j] = __hmul2(::ninfer::ops::kv_cache_fp8_code2_to_half2_x2m8(word >> (16 * (j & 1))),
+                                 factor);
+            }
+        } else {
+            // A byte b as the F16 1024 + (b + 128), less 1152: b, exactly.
+            const __half2 scale2 = __halves2half2(sc, sc);
+            const unsigned magic = 0x64006400u, offset_bits = 0x64806480u;
+            const __half2 offset = *reinterpret_cast<const __half2*>(&offset_bits);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned word = j < 2 ? r.x : r.y;
+                const unsigned pair = __byte_perm(word >> (16 * (j & 1)), 0u, 0x4140);
+                const unsigned bits = (pair ^ 0x00800080u) | magic;
+                out[j] = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&bits), offset), scale2);
+            }
+        }
+        return w;
+    }
+
+    __device__ __forceinline__ void store(int count, __half (*k_s)[kD], __half (*v_s)[kD]) const {
+        if (!loads) { return; }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = r0 + 8 * h;
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                uint4 w = make_uint4(0, 0, 0, 0);
+                if (r < count) {
+                    if constexpr (kF16) {
+                        w = word[m][h];
+                    } else {
+                        w = decode_word(raw[m][h], scale[m][h]);
+                    }
+                }
+                *reinterpret_cast<uint4*>(m == 0 ? &k_s[r][c * 8] : &v_s[r][c * 8]) = w;
+            }
+        }
+    }
+};
+
 // kFar: a prompt chunk whose far field far_attention_kernel computed (a.far): its rows start from
 // those states and read the keys after the far field. A separate instantiation keeps the other
 // calls' kernels free of that code.
-template <int kRows, bool kFar = false>
+template <int kRows, bool kFar = false, int kCode = kRuntimeCode>
 __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
     attention_kernel(AttentionArgs a) {
+    // Decode and verification (kRows 1) read planes of the coding kCode; prompt chunks read the
+    // plane's own, at run time.
+    static_assert((kRows == 1) == (kCode != kRuntimeCode), "decode blocks know their KV coding");
     constexpr int kWarps = kRows == 1 ? 4 * kMaxRowGroup : 8;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int group   = a.query_heads / a.kv_heads;
@@ -931,9 +1112,22 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
     const int lane_key = ((lane & 16) ? 8 : 0) + ((lane & 8) ? 4 : 0) + ((lane & 4) ? 2 : 0) +
                          ((lane & 2) ? 1 : 0);
     const int half = lane & 1;
+    // A decode row's position (kRows 1: the row of this warp).
+    const int position = kRows == 1 && row_ok ? a.rows.positions[t] : 0;
+    [[maybe_unused]] auto staged = [&]() {
+        if constexpr (kRows == 1) { return DecodeTile<kCode>(a, threadIdx.x, sequence, kv_head); }
+        else { return 0; }
+    }();
+    if constexpr (kRows == 1) {
+        if (first < last) { staged.fetch(first, min(kTile, last - first)); }
+    }
     for (int tile = first; tile < last; tile += kTile) {
         const int count = min(kTile, last - tile);
         __syncthreads();
+        if constexpr (kRows == 1) {
+            // The next tile's loads go out before this tile's arithmetic.
+            staged.store(count, k_s, v_s);
+        } else
         for (int w = threadIdx.x; w < 2 * kTile * (kD / 8); w += blockDim.x) {
             const int matrix = w / (kTile * (kD / 8));
             const int rest   = w % (kTile * (kD / 8));
@@ -961,11 +1155,25 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
             *reinterpret_cast<uint4*>(matrix == 0 ? &k_s[r][c * 8] : &v_s[r][c * 8]) = word;
         }
         __syncthreads();
+        if constexpr (kRows == 1) {
+            if (tile + kTile < last) { staged.fetch(tile + kTile, min(kTile, last - tile - kTile)); }
+        }
         if (!row_ok || !active || tile < begin || tile >= end) { continue; }
         int distance = 0;
-        const bool visible =
-            lane_key < min(kTile, end - tile) && (a.uniform || sees(a, t, tile + lane_key, distance));
-        const bool biased  = visible && !a.uniform && distance < a.extent;
+        bool visible, biased;
+        if constexpr (kRows == 1) {
+            // A decode row is no prompt chunk: it sees the keys up to its position (sees()).
+            distance = position - (tile + lane_key);
+            visible  = lane_key < min(kTile, end - tile) &&
+                       (a.uniform || (distance >= 0 && (a.window == 0 || distance < a.window)));
+            biased   = visible && !a.uniform && distance < a.extent;
+        } else {
+            visible = lane_key < min(kTile, end - tile) &&
+                      (a.uniform || sees(a, t, tile + lane_key, distance));
+            biased  = visible && !a.uniform && distance < a.extent;
+        }
+        // No key of the tile is within the bias extent of a decode row's position.
+        const bool near = kRows != 1 || a.uniform || position - (tile + kTile - 1) < a.extent;
 #pragma unroll
         for (int h = 0; h < kMaxGroup; ++h) {
             if (h >= heads) { continue; }
@@ -977,14 +1185,16 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
                 const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&w.y));
                 part[kk] = q_r[h][0] * f0.x + q_r[h][1] * f0.y + q_r[h][2] * f1.x + q_r[h][3] * f1.y;
             }
-            const float dot = key_reduce16(part, lane);
+            const float dot = kRows == 1 ? key_reduce16_unrolled(part, lane) : key_reduce16(part, lane);
             float bias = 0.0f;
-            if (biased) {
-                const float* row = a.table + std::int64_t(distance) * kRel + 8 * half;
+            if (near) {
+                if (biased) {
+                    const float* row = a.table + std::int64_t(distance) * kRel + 8 * half;
 #pragma unroll
-                for (int c = 0; c < 8; ++c) { bias += r_s[warp][h % kRelHeads][8 * half + c] * row[c]; }
+                    for (int c = 0; c < 8; ++c) { bias += r_s[warp][h % kRelHeads][8 * half + c] * row[c]; }
+                }
+                bias += __shfl_xor_sync(0xFFFFFFFFu, bias, 1);
             }
-            bias += __shfl_xor_sync(0xFFFFFFFFu, bias, 1);
             const float sc     = visible ? dot + bias : -INFINITY;
             const float m_tile = warp_max(sc);
             const float m_new  = fmaxf(m[h], m_tile);
@@ -1141,11 +1351,14 @@ __device__ __forceinline__ unsigned half2_bits(float x, float y) {
     return *reinterpret_cast<const unsigned*>(&h);
 }
 
-template <int Group>
-__global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs a) {
+template <int Group, int kCode>
+__global__ void __launch_bounds__(64 * Group, Group == 4 ? 1 : 2) far_attention_kernel(AttentionArgs a) {
+    using Tile = DecodeTile<kCode>;
+    using Ck   = typename Tile::Ck;
+    constexpr bool kF16    = Tile::kF16;
     constexpr int kThreads = 64 * Group;
-    constexpr int kWords   = 2 * kFarKeys * (kD / 8); // uint4 words of a K and V tile
-    constexpr int kPer     = (kWords + kThreads - 1) / kThreads;
+    constexpr int kMatrixWords = kFarKeys * (kD / 8); // uint4 words of a K (or V) tile
+    constexpr int kPerM        = (kMatrixWords + kThreads - 1) / kThreads;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int gid = lane >> 2, tid4 = lane & 3;
     const int kv_head = blockIdx.y;
@@ -1158,49 +1371,59 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
     const std::int64_t base = std::int64_t(sequence) * a.seq_stride +
                               std::int64_t(kv_head) * a.head_stride;
 
-    __shared__ __align__(16) __half k_s[2][kFarKeys][kFarPad];
-    __shared__ __align__(16) __half v_s[2][kFarKeys][kFarPad];
+    __shared__ __align__(16) __half k_s[kFarKeys][kFarPad];
+    __shared__ __align__(16) __half v_s[kFarKeys][kFarPad];
 
-    uint4 words[kPer];
-    const auto fetch = [&](int tile) {
+    // The tile's words go through registers: fetch<M>() issues the global loads of the next tile's
+    // K (M 0) or V (M 1) words (raw codes and scales, or F16 words), put<M>() decodes them to F16
+    // into the tile in shared memory (the values the runtime-coded loader stores). The kernel
+    // fetches the K words while it computes on this tile and the V words once this tile's K is
+    // dead, so the two sets never occupy registers together. A far field's visit has no ring, so a
+    // key's slot is its position.
+    uint4 words[kF16 ? 2 : 1][kPerM];
+    typename Ck::Raw raw[kF16 ? 1 : 2][kPerM];
+    typename Ck::Scale scale[kF16 ? 1 : 2][kPerM];
+    const auto fetch = [&](int tile, auto which) {
+        constexpr int M = decltype(which)::value;
 #pragma unroll
-        for (int i = 0; i < kPer; ++i) {
+        for (int i = 0; i < kPerM; ++i) {
             const int w = int(threadIdx.x) + i * kThreads;
-            words[i]    = make_uint4(0, 0, 0, 0);
-            if (kWords % kThreads != 0 && w >= kWords) { continue; }
-            const int matrix = w / (kFarKeys * (kD / 8));
-            const int rest   = w % (kFarKeys * (kD / 8));
-            const int r = rest / (kD / 8), c = rest % (kD / 8);
-            const int p    = tile * kFarKeys + r;
-            const int slot = a.ring != 0 ? p % a.ring : p;
-            const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
-            if (plane.coding != KvCoding::F16) {
-                const std::int64_t codes_row = std::int64_t(sequence) * plane.code_seq +
-                                               std::int64_t(kv_head) * plane.code_head +
-                                               std::int64_t(slot) * plane.code_row;
-                const std::int64_t scales_row = std::int64_t(sequence) * plane.scale_seq +
-                                                std::int64_t(kv_head) * plane.scale_head +
-                                                std::int64_t(slot) * plane.scale_row;
-                words[i] = chunk_word(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+            if (kMatrixWords % kThreads != 0 && w >= kMatrixWords) { continue; }
+            const int r = w / (kD / 8), c = w % (kD / 8);
+            const int p = tile * kFarKeys + r;
+            if constexpr (kF16) {
+                const __half* cache = M == 0 ? a.k_cache : a.v_cache;
+                words[M][i] = *reinterpret_cast<const uint4*>(cache + base + std::int64_t(p) * kD + c * 8);
             } else {
-                const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
-                words[i] = *reinterpret_cast<const uint4*>(cache + base +
-                                                            std::int64_t(slot) * kD + c * 8);
+                const KvPlaneView& plane = M == 0 ? a.k_plane : a.v_plane;
+                const std::uint8_t* codes = plane.codes + std::int64_t(sequence) * plane.code_seq +
+                                            std::int64_t(kv_head) * plane.code_head +
+                                            std::int64_t(p) * plane.code_row;
+                const std::uint8_t* scales = plane.scales + std::int64_t(sequence) * plane.scale_seq +
+                                             std::int64_t(kv_head) * plane.scale_head +
+                                             std::int64_t(p) * plane.scale_row;
+                raw[M][i]   = Ck::load(codes, c);
+                scale[M][i] = Ck::scale(scales, c);
             }
         }
     };
-    const auto put = [&](int buffer) {
+    const auto put = [&](auto which) {
+        constexpr int M = decltype(which)::value;
 #pragma unroll
-        for (int i = 0; i < kPer; ++i) {
+        for (int i = 0; i < kPerM; ++i) {
             const int w = int(threadIdx.x) + i * kThreads;
-            if (kWords % kThreads != 0 && w >= kWords) { continue; }
-            const int matrix = w / (kFarKeys * (kD / 8));
-            const int rest   = w % (kFarKeys * (kD / 8));
-            const int r = rest / (kD / 8), c = rest % (kD / 8);
-            __half* to = matrix == 0 ? &k_s[buffer][r][c * 8] : &v_s[buffer][r][c * 8];
-            *reinterpret_cast<uint4*>(to) = words[i];
+            if (kMatrixWords % kThreads != 0 && w >= kMatrixWords) { continue; }
+            const int r = w / (kD / 8), c = w % (kD / 8);
+            __half* to = M == 0 ? &k_s[r][c * 8] : &v_s[r][c * 8];
+            if constexpr (kF16) {
+                *reinterpret_cast<uint4*>(to) = words[M][i];
+            } else {
+                *reinterpret_cast<uint4*>(to) = Tile::decode_word(raw[M][i], scale[M][i]);
+            }
         }
     };
+    constexpr std::integral_constant<int, 0> kK{};
+    constexpr std::integral_constant<int, 1> kV{};
 
     // Q's A fragments: rows r0 + gid (+ 8), dimensions 16 ks + 2 tid4 (+ 8).
     unsigned qf[kD / 16][4];
@@ -1224,12 +1447,13 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
 
     const int tiles = end / kFarKeys;
-    fetch(0);
-    put(0);
+    fetch(0, kK);
+    fetch(0, kV);
+    put(kK);
+    put(kV);
     __syncthreads();
     for (int tile = 0; tile < tiles; ++tile) {
-        const int buffer = tile & 1;
-        if (tile + 1 < tiles) { fetch(tile + 1); }
+        if (tile + 1 < tiles) { fetch(tile + 1, kK); }
         // S = Q K^T over the tile's 32 keys: n-tile j holds keys 8 j .. 8 j + 7.
         float sc[kFarKeys / 8][4];
 #pragma unroll
@@ -1241,12 +1465,18 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
                 const int key = 8 * (2 * jp + (lane >> 4)) + (lane & 7);
                 const int dim = 16 * ks + ((lane >> 3) & 1) * 8;
                 unsigned b0, b1, b2, b3;
-                ops::ldmatrix_x4(b0, b1, b2, b3, ops::smem_addr(&k_s[buffer][key][dim]));
+                ops::ldmatrix_x4(b0, b1, b2, b3, ops::smem_addr(&k_s[key][dim]));
                 ops::mma_f16(sc[2 * jp][0], sc[2 * jp][1], sc[2 * jp][2], sc[2 * jp][3], qf[ks][0],
                              qf[ks][1], qf[ks][2], qf[ks][3], b0, b1);
                 ops::mma_f16(sc[2 * jp + 1][0], sc[2 * jp + 1][1], sc[2 * jp + 1][2],
                              sc[2 * jp + 1][3], qf[ks][0], qf[ks][1], qf[ks][2], qf[ks][3], b2, b3);
             }
+        }
+        // Every warp is done with this tile's K (and the V of the last tile is in): the next K.
+        __syncthreads();
+        if (tile + 1 < tiles) {
+            put(kK);
+            fetch(tile + 1, kV);
         }
         // Online softmax of rows gid (elements 0, 1) and gid + 8 (elements 2, 3), over the quad.
         float top[2] = {-INFINITY, -INFINITY};
@@ -1294,15 +1524,17 @@ __global__ void __launch_bounds__(64 * Group) far_attention_kernel(AttentionArgs
                 const int key = 16 * s16 + ((lane >> 3) & 1) * 8 + (lane & 7);
                 const int dim = 8 * (2 * n2 + (lane >> 4));
                 unsigned v0, v1, v2, v3;
-                ops::ldmatrix_x4_t(v0, v1, v2, v3, ops::smem_addr(&v_s[buffer][key][dim]));
+                ops::ldmatrix_x4_t(v0, v1, v2, v3, ops::smem_addr(&v_s[key][dim]));
                 ops::mma_f16(o[2 * n2][0], o[2 * n2][1], o[2 * n2][2], o[2 * n2][3], p0, p1, p2, p3,
                              v0, v1);
                 ops::mma_f16(o[2 * n2 + 1][0], o[2 * n2 + 1][1], o[2 * n2 + 1][2],
                              o[2 * n2 + 1][3], p0, p1, p2, p3, v2, v3);
             }
         }
-        if (tile + 1 < tiles) { put(buffer ^ 1); }
+        // Every warp is done with this tile's V, and the next K is in: the next V (seen after the
+        // next tile's first barrier).
         __syncthreads();
+        if (tile + 1 < tiles) { put(kV); }
     }
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -2134,13 +2366,37 @@ void query_post(const QueryArgs& args, cudaStream_t stream) {
 
 void kv_post(const KvArgs& args, cudaStream_t stream) {
     if (args.rows.tokens <= 0) { return; }
-    kv_post_kernel<<<dim3(args.rows.tokens, args.kv_heads), kD, 0, stream>>>(args);
+    const dim3 grid(args.rows.tokens, args.kv_heads);
+    if (args.k_plane.coding == KvCoding::Int8G64) {
+        kv_post_kernel<true><<<grid, kD, 0, stream>>>(args);
+    } else {
+        kv_post_kernel<false><<<grid, kD, 0, stream>>>(args);
+    }
     check_launch("kv_post");
 }
 
 std::size_t attention_workspace_floats(int rows, int query_heads, int splits) {
     const std::size_t n = std::size_t(rows) * query_heads * splits;
     return n * kD + 2 * n;
+}
+
+template <int Group>
+void launch_far(dim3 grid, const AttentionArgs& args, cudaStream_t stream) {
+    if (args.k_plane.coding != args.v_plane.coding) {
+        throw std::invalid_argument("inkling2 attention: K and V planes of one coding");
+    }
+    switch (args.k_plane.coding) {
+    case KvCoding::F16:
+        far_attention_kernel<Group, int(KvCoding::F16)><<<grid, 64 * Group, 0, stream>>>(args);
+        break;
+    case KvCoding::Mxfp8:
+        far_attention_kernel<Group, int(KvCoding::Mxfp8)><<<grid, 64 * Group, 0, stream>>>(args);
+        break;
+    case KvCoding::Int8G64:
+        far_attention_kernel<Group, int(KvCoding::Int8G64)><<<grid, 64 * Group, 0, stream>>>(args);
+        break;
+    default: throw std::invalid_argument("inkling2 attention: an F16, MXFP8 or INT8 KV cache");
+    }
 }
 
 void attention(const AttentionArgs& args, cudaStream_t stream) {
@@ -2174,10 +2430,10 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
             }
             const dim3 grid(blocks_for(t, kFarRows), unsigned(args.kv_heads));
             switch (group) {
-            case 1: far_attention_kernel<1><<<grid, 64, 0, stream>>>(args); break;
-            case 2: far_attention_kernel<2><<<grid, 128, 0, stream>>>(args); break;
-            case 3: far_attention_kernel<3><<<grid, 192, 0, stream>>>(args); break;
-            default: far_attention_kernel<4><<<grid, 256, 0, stream>>>(args); break;
+            case 1: launch_far<1>(grid, args, stream); break;
+            case 2: launch_far<2>(grid, args, stream); break;
+            case 3: launch_far<3>(grid, args, stream); break;
+            default: launch_far<4>(grid, args, stream); break;
             }
             check_launch("far_attention");
         }
@@ -2195,8 +2451,22 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
         throw std::invalid_argument("inkling2 attention: row groups of 1..4 rows, a full visit's");
     }
     const int groups = args.row_group == 1 || args.row_groups == 0 ? t : std::min(t, args.row_groups);
-    attention_kernel<1><<<dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0,
-                          stream>>>(args);
+    const dim3 grid(groups, args.kv_heads, args.splits);
+    if (args.k_plane.coding != args.v_plane.coding) {
+        throw std::invalid_argument("inkling2 attention: K and V planes of one coding");
+    }
+    switch (args.k_plane.coding) {
+    case KvCoding::F16:
+        attention_kernel<1, false, int(KvCoding::F16)><<<grid, 128 * args.row_group, 0, stream>>>(args);
+        break;
+    case KvCoding::Mxfp8:
+        attention_kernel<1, false, int(KvCoding::Mxfp8)><<<grid, 128 * args.row_group, 0, stream>>>(args);
+        break;
+    case KvCoding::Int8G64:
+        attention_kernel<1, false, int(KvCoding::Int8G64)><<<grid, 128 * args.row_group, 0, stream>>>(args);
+        break;
+    default: throw std::invalid_argument("inkling2 attention: an F16, MXFP8 or INT8 KV cache");
+    }
     check_launch("attention");
     if (args.splits > 1) {
         attention_combine_kernel<<<dim3(args.query_heads, t, 1), kCombineThreads, 0, stream>>>(args);

@@ -1,4 +1,4 @@
-# Capabilities probe — http://127.0.0.1:8191/v1 (inkling-2-mini, NInfer 2026-11-22.5+719119a)
+# Capabilities probe — http://127.0.0.1:8191/v1 (inkling-2-mini, NInfer 2026-11-22.5)
 
 Probe date: 2026-11-23. All requests below were actually run.
 
@@ -45,6 +45,6 @@ GET /v1/models -> {"data":[{"id":"inkling-2-mini","architecture":{...},"context_
 ```
 
 ## Summary
-- Tokenization must use the HF tokenizer (`<donor>/models/inkling2/hf`), not the server.
+- Tokenization must use the HF tokenizer (the HF tokenizer folder), not the server.
 - Echo on /v1/completions returns prompt+continuation as text; token IDs are derived by re-tokenizing with the HF tokenizer.
 - No per-token logprobs anywhere; `logprobs` in baseline entries is null.

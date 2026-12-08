@@ -6,7 +6,7 @@
 // ggml-derived block-quant reader (bridge/) for projections and experts over the weights of the
 // artifact store. The visit order is port/m3/visit-flow.md.
 //
-// Cross-token state: per-visit K/V (full-attention visits in F16 planes, or in MXFP8 planes with
+// Cross-token state: per-visit K/V (full-attention visits in F16 planes, or in MXFP8 or INT8 planes with
 // the MXFP8 option; sliding visits in F16 rings of window + max_rows slots) and the convolution
 // histories per visit. Per-token state (residual bank, messages, controller ranks) is call
 // scratch: nothing else persists across tokens, the rank state is recomputed per call from
@@ -32,6 +32,11 @@
 #include <vector>
 
 namespace ninfer::models::inkling2::execution {
+
+// Storage of a full-attention visit's K/V (sliding visits always keep F16 rings): F16 planes, or
+// quantized planes of 132 bytes a row of 128 values: MXFP8 (E4M3 over a UE8M0 scale per 32 values)
+// or INT8 (symmetric, an FP16 scale per 64 values).
+enum class KvEncoding : std::uint8_t { F16, Mxfp8, Int8 };
 
 class Session;       // owns KV planes, conv histories; one per sequence
 class DraftSession;  // the drafter's per-sequence state, owned by a Session of a model with the drafter
@@ -74,7 +79,7 @@ public:
     struct Impl;  // visible so Session can befriend it (Storage access)
 
     Executor(const Config&, std::span<const BoundWeight>, DeviceContext&, cudaStream_t,
-             std::uint32_t max_context, bool mxfp8_kv = false,
+             std::uint32_t max_context, KvEncoding kv_encoding = KvEncoding::F16,
              std::uint32_t max_rows = kVerifyRows,
              std::shared_ptr<const ResidualEdit> residual_edit = {},
              std::uint32_t vision_max_patches                  = 0,
@@ -197,7 +202,7 @@ public:
     // `drafter_local` false: the DraftSession is not allocated here (Executor::make_session puts it on the
     // drafter's device) and device_bytes() leaves it out.
     Session(const Config&, Device, std::size_t visits, std::uint32_t max_context,
-            bool mxfp8_kv, std::uint32_t max_rows, bool drafter_local = true);
+            KvEncoding kv_encoding, std::uint32_t max_rows, bool drafter_local = true);
     ~Session();
     [[nodiscard]] std::uint32_t length() const noexcept { return length_; }
     [[nodiscard]] std::uint64_t id() const noexcept { return id_; }  // unique per Session
@@ -224,7 +229,7 @@ private:
 
 // Device bytes a Session of these parameters allocates (equal to Session::device_bytes()).
 [[nodiscard]] std::size_t session_device_bytes(const Config&, std::uint32_t max_context,
-                                               bool mxfp8_kv, std::uint32_t max_rows,
+                                               KvEncoding kv_encoding, std::uint32_t max_rows,
                                                bool with_drafter = true);
 
 // What the drafter on another device holds there besides its weights, and what its inputs take on

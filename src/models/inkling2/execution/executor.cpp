@@ -87,6 +87,15 @@ struct VPlan {
     bool save_prelude = false, restart = false, control = false, start = false;
 };
 
+kv128::KvCoding coding_of(KvEncoding format) {
+    switch (format) {
+    case KvEncoding::Mxfp8: return kv128::KvCoding::Mxfp8;
+    case KvEncoding::Int8:  return kv128::KvCoding::Int8G64;
+    case KvEncoding::F16:   break;
+    }
+    throw std::logic_error("inkling2: an F16 KV format has no quantized coding");
+}
+
 } // namespace
 
 // ---- Session -------------------------------------------------------------------------------
@@ -98,10 +107,10 @@ struct Session::Storage {
     std::vector<std::int64_t> head_stride{};
     std::vector<int> ring{};        // 0 full, window sliding
     std::vector<float*> site{};     // per visit base
-    // MXFP8 run (donor kv_post/attention planes): a full visit's K/V live here and it has no F16
+    // Quantized-KV run (donor kv_post/attention planes): a full visit's K/V live here and it has no F16
     // planes (kp/vp null); sliding visits stay F16 (donor kv_format.h).
     DeviceBuffer kv_quant;
-    std::vector<kv128::KvPlaneView> kq, vq;  // coding Mxfp8 on a full visit of an mxfp8 run
+    std::vector<kv128::KvPlaneView> kq, vq;  // the run's quantized coding on a full visit, F16 on a sliding one
 };
 
 std::vector<std::uint32_t> visit_layers(const Config& cfg) {
@@ -127,7 +136,7 @@ std::vector<std::uint32_t> visit_layers(const Config& cfg) {
 }
 
 Session::Session(const Config& cfg, Device device, std::size_t visit_count,
-                 std::uint32_t max_context, bool mxfp8_kv, std::uint32_t max_rows,
+                 std::uint32_t max_context, KvEncoding kv_encoding, std::uint32_t max_rows,
                  bool drafter_local)
     : id_([] { static std::uint64_t next = 0; return ++next; }()),
       store(std::make_unique<Storage>()), draft_local_(drafter_local) {
@@ -143,7 +152,7 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
     for (std::size_t v = 0; v < visit_count; ++v) {
         const bool full  = cfg.is_full_attention(layers[v]);
         const int  slots = full ? int(max_context) : ring_slots;
-        if (!(full && mxfp8_kv)) { kv_elems += 2 * std::size_t(cfg.num_key_value_heads) * slots * kHead; }
+        if (!(full && kv_encoding != KvEncoding::F16)) { kv_elems += 2 * std::size_t(cfg.num_key_value_heads) * slots * kHead; }
         hist_floats += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
     }
     store->kv_planes = DeviceBuffer(device, kv_elems * sizeof(__half));
@@ -157,7 +166,7 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
         const int  slots = full ? int(max_context) : ring_slots;
         store->ring[v] = full ? 0 : ring_slots;
         store->head_stride[v] = std::int64_t(slots) * kHead;
-        if (!(full && mxfp8_kv)) {  // a full visit of an MXFP8 run uses its quantized planes only
+        if (!(full && kv_encoding != KvEncoding::F16)) {  // a full visit of an MXFP8 run uses its quantized planes only
             store->kp[v] = kv;
             store->vp[v] = kv + std::size_t(cfg.num_key_value_heads) * slots * kHead;
             kv += 2 * std::size_t(cfg.num_key_value_heads) * slots * kHead;
@@ -168,8 +177,8 @@ Session::Session(const Config& cfg, Device device, std::size_t visit_count,
     if (cfg.dspark && drafter_local) {
         draft_ = std::make_unique<DraftSession>(cfg, device, max_context);
     }
-    if (!mxfp8_kv) { return; }
-    constexpr auto kCoding = kv128::KvCoding::Mxfp8;
+    if (kv_encoding == KvEncoding::F16) { return; }
+    const auto kCoding = coding_of(kv_encoding);
     const std::size_t code_row = kv128::kv_code_bytes(kCoding), scale_row = kv128::kv_scale_bytes(kCoding);
     const std::size_t heads = cfg.num_key_value_heads;
     std::size_t bytes = 0;
@@ -222,7 +231,7 @@ std::size_t vision_stage_bytes(const VisionConfig& vc, std::uint32_t max_rows) {
     return round_up(std::size_t(max_rows) * vc.text_hidden_size * 2, 256);
 }
 
-std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, bool mxfp8_kv,
+std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, KvEncoding kv_encoding,
                                  std::uint32_t max_rows, bool with_drafter) {
     const auto layers = visit_layers(cfg);
     const std::size_t kvd = cfg.key_width(), hidden = cfg.hidden_size;
@@ -230,12 +239,12 @@ std::size_t session_device_bytes(const Config& cfg, std::uint32_t max_context, b
     std::size_t kv_elems = 0, hist_floats = 0, quant = 0;
     for (std::size_t v = 0; v < layers.size(); ++v) {
         const bool full = cfg.is_full_attention(layers[v]);
-        if (!(full && mxfp8_kv)) {
+        if (!(full && kv_encoding != KvEncoding::F16)) {
             kv_elems += 2 * std::size_t(cfg.num_key_value_heads) * (full ? max_context : ring_slots) * kHead;
         }
         hist_floats += 2 * std::size_t(kHistory) * kvd + 2 * std::size_t(kHistory) * hidden;
-        if (mxfp8_kv && full) {
-            constexpr auto kCoding = kv128::KvCoding::Mxfp8;
+        if (kv_encoding != KvEncoding::F16 && full) {
+            const auto kCoding = coding_of(kv_encoding);
             quant += 2 * std::size_t(cfg.num_key_value_heads) * max_context *
                      (kv128::kv_code_bytes(kCoding) + kv128::kv_scale_bytes(kCoding));
         }
@@ -283,7 +292,7 @@ struct Executor::Impl {
     int hidden, q_heads, head_dim, kv_heads, kvd, rel, window, vocab, unpadded, experts, top_k, width;
     float eps, softcap, scale;
     std::uint32_t max_ctx;
-    bool mxfp8_kv;
+    KvEncoding kv_encoding;
     std::uint32_t max_rows;
     std::vector<LPlan> layers;
     std::vector<VPlan> visits;
@@ -393,7 +402,7 @@ struct Executor::Impl {
     } st;
 
     Impl(const Config& cfg, std::span<const BoundWeight> weights, DeviceContext& device,
-         cudaStream_t s, std::uint32_t max_context, bool mxfp8, std::uint32_t rows,
+         cudaStream_t s, std::uint32_t max_context, KvEncoding format, std::uint32_t rows,
          std::shared_ptr<const ResidualEdit> residual_edit, std::uint32_t vision_max_patches,
          DeviceContext* vision_device, const RemoteDrafter* remote_drafter)
         : config(cfg), table{weights}, stream(s), dev(device.device()),
@@ -406,7 +415,7 @@ struct Executor::Impl {
           vocab(int(cfg.vocab_size)), unpadded(int(cfg.unpadded_vocab_size)), experts(int(cfg.moe.num_experts)),
           top_k(int(cfg.moe.num_experts_per_tok)), width(int(cfg.moe.intermediate_size)),
           eps(cfg.rms_norm_eps), softcap(cfg.final_logit_softcapping),
-          scale(1.0f / std::sqrt(float(cfg.head_dim))), max_ctx(max_context), mxfp8_kv(mxfp8),
+          scale(1.0f / std::sqrt(float(cfg.head_dim))), max_ctx(max_context), kv_encoding(format),
           max_rows(rows), edit(std::move(residual_edit)) {
         kvd = kv_heads * head_dim;
 
@@ -1286,8 +1295,8 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
 
     // 7. K/V: convolutions (+ dynamic taps), clip/norm, into the cache slot and history.
     const std::size_t pi = v;
-    const bool mx_plane = !session.store->kq.empty() &&
-                          session.store->kq[pi].coding == kv128::KvCoding::Mxfp8;
+    const bool q_plane = !session.store->kq.empty() &&
+                          session.store->kq[pi].coding != kv128::KvCoding::F16;
     const int keep_begin = std::max(0, t - kConvBack);
     {
         kern::KvArgs ka;
@@ -1306,7 +1315,7 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
         ka.v_cache = session.store->vp[pi];
         ka.head_stride = session.store->head_stride[pi];
         ka.ring = session.store->ring[pi];
-        if (mx_plane) { ka.k_plane = session.store->kq[pi]; ka.v_plane = session.store->vq[pi]; }
+        if (q_plane) { ka.k_plane = session.store->kq[pi]; ka.v_plane = session.store->vq[pi]; }
         kern::kv_post(ka, stream);
     }
     if (chunk) {
@@ -1332,8 +1341,8 @@ void Executor::Impl::visit(Session& session, std::size_t v, Call& c) {
         aa.k_cache     = session.store->kp[pi];
         aa.v_cache     = session.store->vp[pi];
         aa.head_stride = session.store->head_stride[pi];
-        aa.k_plane = mx_plane ? session.store->kq[pi] : f16_plane(aa.k_cache, aa.head_stride);
-        aa.v_plane = mx_plane ? session.store->vq[pi] : f16_plane(aa.v_cache, aa.head_stride);
+        aa.k_plane = q_plane ? session.store->kq[pi] : f16_plane(aa.k_cache, aa.head_stride);
+        aa.v_plane = q_plane ? session.store->vq[pi] : f16_plane(aa.v_cache, aa.head_stride);
         aa.ring        = session.store->ring[pi];
         aa.window      = p.full ? 0 : window;
         aa.query_heads = q_heads; aa.kv_heads = kv_heads;
@@ -1753,11 +1762,11 @@ void Executor::Impl::run_rows(Session& session, std::span<const std::uint32_t> t
 
 Executor::Executor(const Config& cfg, std::span<const BoundWeight> weights,
                    DeviceContext& device, cudaStream_t stream, std::uint32_t max_context,
-                   bool mxfp8_kv, std::uint32_t max_rows,
+                   KvEncoding kv_encoding, std::uint32_t max_rows,
                    std::shared_ptr<const ResidualEdit> residual_edit,
                    std::uint32_t vision_max_patches, DeviceContext* vision_device,
                    const RemoteDrafter* remote_drafter)
-    : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, mxfp8_kv, max_rows,
+    : impl(std::make_unique<Impl>(cfg, weights, device, stream, max_context, kv_encoding, max_rows,
                                   std::move(residual_edit), vision_max_patches, vision_device,
                                   remote_drafter)) {}
 
@@ -1766,7 +1775,7 @@ Executor::~Executor() = default;
 std::unique_ptr<Session> Executor::make_session() const {
     Impl& im     = *impl;
     auto session = std::make_unique<Session>(im.config, im.dev, im.visits.size(), im.max_ctx,
-                                             im.mxfp8_kv, im.max_rows, !im.remote);
+                                             im.kv_encoding, im.max_rows, !im.remote);
     if (im.remote) {
         CudaDeviceScope scope(im.remote->dev);
         session->draft_ = std::make_unique<DraftSession>(im.config, im.remote->dev, im.max_ctx);

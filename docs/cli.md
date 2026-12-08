@@ -2,13 +2,7 @@
 
 `build/release/apps/ninfer` (`build\windows\apps\ninfer.exe` on native Windows) runs one request against one v3 `.ninfer` artifact. Build NInfer and download an artifact using the [project README](../README.md) before following this guide.
 
-The examples use the Qwen3.8-27B `groupwise-int` artifact with this build's INT8 KV storage, which is the default on Turing, so no `--kv-dtype` flag is needed.
-
-The defaults are INT8 KV, a 65,536-token context, and MTP with three draft tokens and the optimized proposal head when the artifact has one; see the [README](../README.md#defaults).
-
-`--prefill-chunk N` sets a fixed positive multiple of 128. When omitted, the default is 4096 for
-Qwen4Exp or CPU expert offload, and 1024 otherwise (Inkling-2-Mini: 2048, its maximum). Serving and offline scoring use the same Engine
-defaults. See [expert execution](maintainer/expert-weight-cache.md) for ownership and scheduling.
+The examples use the Qwen3.8-27B `groupwise-int` artifact. Its defaults are INT8 KV, a 65,536-token context, and MTP with three draft tokens and the optimized proposal head when the artifact has one ([README](../README.md#defaults)); no `--kv-dtype` flag is needed. Inkling-2-Mini has its own [section](#inkling-2-mini).
 
 ## Text input
 
@@ -187,7 +181,7 @@ Only one speculative backend can be enabled per Engine. The measured configurati
 `ninfer` runs `Inkling2LoopForCausalLM` artifacts for text chat and generation, one request at a time:
 
 ```bash
-./build/release/apps/ninfer out/inkling2/inkling_2_mini_official.ninfer \
+./build/release/apps/ninfer models/inkling_2_mini.ninfer \
   --prompt "What is 17 * 23? Answer briefly." --greedy --max-new 400
 ```
 
@@ -198,7 +192,7 @@ For this family the CLI renders prompts with the artifact's own chat template (u
 `--vision` enables the release's vision tower, which an artifact carries when it was converted with `--components text,vision` (BF16, 0.64 GB; without the component the flag fails at startup). The tower is not on the GPU at startup: its weights are read from the artifact file when a request carries an image (the CLI is one process with one request, so it loads them only when `--image` or a message image part is present and has them freed on exit), and a text-only run with `--vision` holds nothing for it. `--image PATH|URL|DATA_URI` (repeatable, with `--prompt`) puts images ahead of the prompt text; a `--messages` file takes image parts as for Qwen. Video is refused.
 
 ```bash
-./build/release/apps/ninfer out/inkling2/inkling_2_mini_official.ninfer --vision   --image photo.png --prompt "Describe this image." --max-context 4096 --max-new 400
+./build/release/apps/ninfer models/inkling_2_mini.ninfer --vision   --image photo.png --prompt "Describe this image." --max-context 4096 --max-new 400
 ```
 
 An image keeps its size and is padded on the right and bottom to whole 40 x 40 pixel cells, one prompt token per cell (an 800 x 600 image is 300 tokens). One image takes at most the least of `--vision-max-item-tokens`, 4096 and `--max-context` cells; a larger image is resized to fit (aspect kept, to whole cells), or refused when the request sets `oversized_image` to `error`. The cells count against `--max-context` and `--max-new` as any prompt tokens. The tower encodes each image at the start of its request's prefill and its rows then replace the placeholders' embeddings in the prefill chunks that carry them; decoding, the DSpark drafter and the residual edit are as for text. The weights load on the request's own thread before its first image is encoded (the first image request pays that load, see [Serving](serving.md#inkling-2-mini-vision-residency) for the cost and the server's idle release), and the encode scratch, patches and rows (159 MiB at 256 cells, 278 MiB at 1,024 and 631 MiB at 4,096, sized for the request's widest image) are acquired for the request and freed after it. Startup reserves only the staging of image rows into a prefill chunk (9 MiB at chunk 2048); the printed memory plan lists the tower's weights and its scratch for the largest image the options allow as an on-demand need, outside the planned total. A load that cannot be had (device memory taken by another program, the artifact file gone) fails that request with an error naming the cause. Images are preprocessed on the request thread (no media cache: `--media-cache-mib`, `--media-live-mib` and `--media-preprocess-threads` do not apply).
@@ -207,7 +201,8 @@ An image keeps its size and is padded on the right and bottom to whole 40 x 40 p
 
 `--spec dspark [--draft-tokens N]` (the default for an artifact with the drafter; N in [1,7], default 2) runs each decode round as: the drafter proposes N tokens after the newest token, the target verifies the newest token and the drafts as one N+1-row call, and the round yields the tokens plain decoding would yield, namely the target's sampled token after each row through the first draft that differs from it (all of them, plus the token after the last draft, when every draft stands). Each row is sampled by the same sampler launch, keyed by the token's position, that a plain decode round makes, so greedy and seeded sampled output equal plain decoding token for token, and stop tokens, stop strings, the output limit, the thinking budget and its vocabulary mask act on the round's tokens exactly as on single-token rounds (the round yields at most the Engine's remaining output budget). Rounds fall back to a plain decode step when the request has a presence or frequency penalty (the counts would include rejected rows), when one token of output budget remains, or when the drafter's 8-row block would pass the context; the summary's `dspark fallback steps` counts them. The verification call costs about 2 to 3 ms per row up to four rows and 7 ms more from five, so widths 1 to 3 measure alike and wider ones lose; `--prefill-chunk` must be at least N+1.
 
-The KV cache has a fixed layout of one sequence of `--max-context` tokens, held in full-attention planes (MXFP8) and sliding-window rings (F16), so `--kv-capacity` can only equal `--max-context` (to the page of 128 tokens), `--kv-dtype` does not apply and the summary reports `mxfp8`. `--prefill-chunk` is at most 2048 (default 2048); the workspace grows by about 0.6 MiB per row and the sliding rings by 160 KiB per row, so the default plans 1.2 GiB more than a chunk of 512 does, and a chunk of 512 prefills a long prompt about 25 percent slower (see [speed review](../port/m6/speed-review.md#prefill-chunk)). The decode CUDA Graph belongs to the model's executor: `--no-cuda-graph` is ignored (set `INK2_NO_GRAPHS=1` to disable it).
+The KV cache has a fixed layout of one sequence of `--max-context` tokens, held in full-attention planes (MXFP8) and sliding-window rings (F16), so `--kv-capacity` can only equal `--max-context` (to the page of 128 tokens). `--kv-dtype mxfp8` (the default) or `int8` selects the planes' format: both take 132 bytes per row and head, so the memory plan is the same, and the summary reports the choice; `bf16` is refused, and the drafter's own cache stays F16 whichever is chosen. INT8 is symmetric with one FP16 scale per 64 values; it has about a quarter of the MXFP8 reconstruction error (see [speed review](../port/m6/speed-review.md#int8-kv)). `--prefill-chunk` is at most 2048 (default 2048; 4096 would add 5 percent prefill throughput for 1.5 GiB and does not fit the 262,144 configuration); the workspace grows by about 0.6 MiB per row and the sliding rings by 160 KiB per row, so the default plans 1.2 GiB more than a chunk of 512 does, and a chunk of 512 prefills a long prompt about 25 percent slower (see [speed review](../port/m6/speed-review.md#prefill-chunk)). The decode CUDA Graph belongs to the model's executor: `--no-cuda-graph` is ignored (set `INK2_NO_GRAPHS=1` to disable it).
+
 ### Devices
 
 `--vision-device N` and `--dspark-device N` (Inkling-2-Mini) put the vision tower and the DSpark drafter on device `N`, an index of the devices the process sees. Both default to `--device`. They need `--vision` and `--spec dspark` respectively; the Qwen families refuse them. Both devices must be `sm_75`.
@@ -224,7 +219,7 @@ The Inkling-2 path is not yet verified on Linux; it has been built and run on Wi
 
 ### 256k context
 
-The native context is 262,144 tokens. One 22 GB card holds it with `--spec none --prefill-chunk 512` (or `1024`) and `--max-context 262144`; with DSpark on the same card the plan fails. Moving the drafter to a second device (`--dspark-device 1`) restores it, at `--prefill-chunk 512` or `1024`. Chunk 2048 does not plan at this context in either case.
+The native context is 262,144 tokens. One 22 GB card holds it with `--max-context 262144 --prefill-chunk 1024 --spec none` (`512` also plans); with DSpark on the same card the plan fails, and `--dspark-device 1` restores it at chunk `512` or `1024`. Chunk 2048, the default, does not plan at this context in either case. A startup that does not fit names the shortfall and the nearest chunk or context that does.
 
 | configuration | `--prefill-chunk` | planned total on the main card | slack |
 |---|---|---|---|
@@ -233,7 +228,7 @@ The native context is 262,144 tokens. One 22 GB card holds it with `--spec none 
 | `--spec dspark --dspark-device 1` | 512 | 19.2 GiB | 0.65 GiB |
 | `--spec dspark --dspark-device 1` | 1024 | 19.6 GiB | 0.25 GiB |
 
-The second device reserves about 2.2 GiB for the drafter. Requests at this depth were checked only to start and generate a short continuation: prefill time and decode speed at depth are not measured (a full-context prompt prefills in about 6.5 minutes by extrapolation, and every request prefills again). With `--vision`, the tower loads on demand outside the plan and does not fit the main card's slack at this context; add `--vision-device 1`.
+The second device reserves about 2.2 GiB for the drafter. Plain decode falls from 66 tok/s at 35k tokens of context to 45 at 249k, and a 248k-token prompt prefills in about 290 s; every request prefills again, since there is no prefix reuse ([speed review](../port/m6/speed-review.md#full-attention-decode-kernel)). DSpark speed at depth is unmeasured. With `--vision`, the tower loads on demand outside the plan and does not fit the main card's slack at this context; add `--vision-device 1`.
 
 ### Residual edit
 
@@ -246,12 +241,12 @@ Weights and the artifact are untouched, a run without the flag executes exactly 
 
 The file is a separate companion, not an artifact component: little endian, `"I2REDIT2"`, `u32` width (2304), `u32` entries, then per entry `u32` site (0 residual, 1 attention output), `u32` cap (0 or 1), `u32` visit, `f32` scale, `f32` offset, `f32[width]` direction (normalized on load; entries ascending by site then visit, unique). A width or visit that does not fit the model, a cap or offset on an attention-output entry, a non-finite or zero direction, or trailing bytes fail at startup. A file of another version is refused; regenerate it.
 
-`out/inkling2/inkling_2_mini_unbound_attn_edit.bin` is the shipped default: Unbound v1's published per-layer rank-1 output-space directions (`abliteration/edit.pt` of its Hugging Face release, layers 4 to 23, strength 3.0, listed at all 44 visits of those layers), written by `python tools/inkling2_edit_import.py edit.pt out.bin`. The runtime projection differs from Unbound's baked weights by their `diag(r)` rescale (per-channel gains within 0.67 to 1.04 of 1, rms 0.15 to 0.9 percent) and by the deviation of the baked input-side vector from `W^T r` (1 to 25 percent of the removed term, largest at layers 4 to 8); the measured effect is in the engine-seam note.
+`models/inkling_2_mini_unbound_attn_edit.bin` is the shipped default: Unbound v1's published per-layer rank-1 output-space directions (`abliteration/edit.pt` of its Hugging Face release, layers 4 to 23, strength 3.0, listed at all 44 visits of those layers), written by `python tools/inkling2_edit_import.py edit.pt out.bin`. The runtime projection differs from Unbound's baked weights by their `diag(r)` rescale (per-channel gains within 0.67 to 1.04 of 1, rms 0.15 to 0.9 percent) and by the deviation of the baked input-side vector from `W^T r` (1 to 25 percent of the removed term, largest at layers 4 to 8); the measured effect is in the engine-seam note.
 
 `ninfer-inkling2-direction derive` derives an edit from contrast prompts of your own:
 
 ```bash
-./build/release/apps/ninfer-inkling2-direction derive out/inkling2/inkling_2_mini_official.ninfer \
+./build/release/apps/ninfer-inkling2-direction derive models/inkling_2_mini.ninfer \
   --harmful harmful.txt --harmless harmless.txt --site attn_out --scale 3 --out edit.bin
 ```
 
@@ -268,14 +263,14 @@ The table lists the executable defaults of this build.
 | `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `1024` (Inkling-2-Mini: `2048`, also its maximum) |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
-| `--kv-dtype bf16\|int8` | KV-cache storage | `int8` |
+| `--kv-dtype bf16\|int8\|mxfp8` | KV-cache storage (`mxfp8`: Inkling-2-Mini only, which takes `mxfp8` or `int8`) | `int8`; Inkling-2-Mini `mxfp8` |
 | `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend (`dspark`: Inkling-2-Mini only, and its default when the artifact has the drafter) | `mtp` |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` (DFlash needs it explicitly) | `3` |
 | `--residual-edit FILE` | Inkling-2-Mini only: rank-1 residual edit file ([Residual edit](#residual-edit)) | off |
 | `--lm-head-draft` / `--no-lm-head-draft` | force the optimized or the full proposal head | automatic: optimized when the artifact has one |
-| `--vision-device N` | Inkling-2-Mini with `--vision`: device that holds the vision tower's weights and scratch, an index of the devices the process sees; the default and `--device` keep them on the main device ([Devices](cli.md#devices)) | `--device` |
-| `--dspark-device N` | Inkling-2-Mini with `--spec dspark`: device that holds the drafter, its caches and scratch and its copies of the embedding table and head ([Devices](cli.md#devices)) | `--device` |
-| `--device-link auto|host|peer` | with `--dspark-device` other than `--device`: how the target's taps reach the drafter; `peer` fails startup unless peer access works | `auto` |
+| `--vision-device N` | Inkling-2-Mini with `--vision`: device that holds the vision tower's weights and scratch, an index of the devices the process sees; the default and `--device` keep them on the main device ([Devices](#devices)) | `--device` |
+| `--dspark-device N` | Inkling-2-Mini with `--spec dspark`: device that holds the drafter, its caches and scratch and its copies of the embedding table and head ([Devices](#devices)) | `--device` |
+| `--device-link auto\|host\|peer` | with `--dspark-device` other than `--device`: how the target's taps reach the drafter; `peer` fails startup unless peer access works | `auto` |
 | `--vision` | enable image/video input; the Qwen families load the Vision GPU allocations at startup, Inkling-2-Mini loads its tower when a request carries an image | off |
 | `--vision-max-item-tokens N` | with `--vision`, largest single image or video item in merged tokens (`256..16384`); larger media is downscaled by the processor's resize rule, and a smaller value shrinks the Vision workspace | `16384` |
 | `--image PATH\|URL\|DATA_URI` | with `--prompt` and `--vision`, an image placed ahead of the prompt text; repeatable. A `--messages` file carries its own image parts | none |
@@ -284,7 +279,7 @@ The table lists the executable defaults of this build.
 | `--artifact-chat-template` | use the template stored in the artifact | off |
 | `--no-thinking` | disable thinking | template default |
 | `--thinking-budget N` | positive model-origin thinking-token cap; omitted means unlimited | unset |
-| `--reasoning-effort none|minimal|low|medium|high|xhigh|max` | pass an effort value to the selected template; Inkling-2-Mini also takes a number in [0, 0.99] | template default (Inkling-2-Mini: `medium`) ||minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template | template default |
+| `--reasoning-effort none\|minimal\|low\|medium\|high\|xhigh\|max` | pass an effort value to the selected template; Inkling-2-Mini also takes a number in [0, 0.99] | template default (Inkling-2-Mini: `medium`) |
 | `--greedy` | exact argmax decoding | off |
 | `--temperature F` | sampling temperature override | registered model/mode default |
 | `--top-p F` | nucleus-threshold override | registered model/mode default |

@@ -1,6 +1,6 @@
 # M4 — Gating and Serving
 
-The goal and current results are in [the roadmap](../roadmap.md) (beat the donor on speed, size and quality). This file keeps the M4 working record, the memory policy and the measurements; the M5 plan is `backend-port.md`.
+The goal and current results are in [the roadmap](../roadmap.md) (beat the donor on speed, size and quality). This file keeps the M4 baselines, the memory policy and the speed diagnosis that led to the bridge ([backend-port.md](backend-port.md)).
 
 ## Baselines (from M1, same card, same prompt style)
 | System | Decode t/s | VRAM |
@@ -10,14 +10,12 @@ The goal and current results are in [the roadmap](../roadmap.md) (beat the donor
 | Lean floor (M4) | ≥ ~39 | passed 11-28 at 42.4 |
 | Donor (ninfer-all) | 69.6 raw / 85.0 DSpark (owner, 12-03) | the target to beat |
 
-Oracle (ninfer-all donor server, port 8191) is the correctness reference and, for M5, the speed and quality baseline (it carries DSpark and quantized-KV machinery that arrives in M5 step 3).
+The donor server (ninfer-all) was the correctness reference and, for M5, the speed and quality baseline.
 
-## Sequence (M4 original; items 1 and 3 are superseded by the gates recorded in `backend-port.md`)
-1. **Token parity**: reported against `port/m0/parity/reference_baseline.json` on the 20-prompt set, not used alone as a gate (greedy prefixes are chaos-dominated beyond short lengths). The M3 closure it carried was void until the 11-29 fixes.
-2. **Serve integration**: engine-level load.cpp (Reader→Binder→materialize→resolve_weights, mirroring qwen3_5/load.cpp), registry entry, Startup memory plan, Program/graph path if the direct-launch decode misses the gate.
-3. **Speed gate**: 64-token greedy decode, warm, on the compute card (CUDA_VISIBLE_DEVICES=<compute bus id>). Measure t/s and nvidia-smi peak. Compare vs 38.7 / target ~39.
-4. **int8-KV decision**: measure FP16-KV fit at the 80K ctx budget first. If the model fits the 22 GB card with headroom under the Memory policy, int8-KV stays deferred (lean mandate); if not, implement via the vendored KvPlaneView quantized codings (already in kernels).
-5. **Quality spot-check** (only if int8-KV lands): same-word + KL on the Strata corpus (sha256 9ff6aa…82c57) vs FP16-KV serve, same harness as M1.
+## Sequence (M4 original; superseded by the gates recorded in the roadmap and `m6/engine-seam.md`)
+1. **Token parity**: reported against `port/m0/parity/reference_baseline.json` on the 20-prompt set, not used alone as a gate (greedy prefixes are chaos-dominated beyond short lengths). The M3 closure it carried was void until the 11-29 fixes; corpus perplexity is the correctness gate.
+2. **Serve integration**: engine-level loader, registry entry, Startup memory plan, Program and graph path.
+3. **int8-KV decision**: deferred then; landed as the opt-in `--kv-dtype int8` ([speed review](../m6/speed-review.md#int8-kv)).
 
 ## Memory policy (revised 2026-11-28 — supersedes the "≤ 14.4 GB" gate)
 
@@ -64,39 +62,14 @@ Unbound lineage (it is community-abliterated) and sm_75 has no FP4/FP8 tensor co
    Lineage caveat: SC117 direction derived from
    the official base, not Unbound; equivalence UNMEASURED.
 
-## Risks
-- 22 GB card vs 14.65 GiB weights (= 15.74 GB decimal; the "15.6 GiB" here was a units slip) + 2.66 GiB KV @80K + arena/activations: fits with headroom per the Memory policy; Startup plan decides ctx size for the benchmark, report actual usable ctx separately from llama.cpp's 22-GB packing.
-- bf16-rounded projection rows (engine `ops::linear`) vs donor FP32 rows: parity-tolerance question resolved empirically at step 1.
-- CUDA graphs: decode step is ~600 kernels/visit × 48 visits — kernel-launch overhead may dominate; graph capture is the M4 escape hatch if under target.
+## Eager decode (2026-11-27)
 
-## Measurements
-- **2026-11-27 speed gate, step 3 run early (lean probe, direct launch).** artifact
-  `inkling_2_mini_v3.ninfer`, prompt code-1, 64-token greedy, warm, compute card
-  (<compute bus id>), two independent processes: **22.33 / 23.34 t/s** (median over 61 steps,
-  first 2 steps excluded; probe now prints `[decode-timing]`). FAIL vs gate ~39.
-  Roofline: ~1.87 GB/token active bytes -> ~320 t/s at 600 GB/s; measured 44 ms/token
-  = ~42 GB/s effective = ~7 % of bandwidth. Verdict: launch/overhead-bound at this
-  shape, not bandwidth-bound. Escape hatch as planned (step 2): graph path; plus the
-  130+ target's Turing-specific work (port-tuned projection kernels replacing the
-  ggml bridge on hot shapes). Profile in flight (nsys, 32 steps) to count launches.
-- **2026-11-27 nsys census (32+64 T=1 steps, whole-process totals).** 149,226
-  `cudaLaunchKernel` calls = **~1,550 launches/step (~32/visit)**. Host launch API time
-  alone ≈ 21 ms/step (avg 13.6 us/launch — WDDM submit cost), vs **~9 ms/step GPU kernel
-  busy**: the 44 ms step is launch-submission-bound, GPU is ~7 % busy. Kernel mix per
-  step: q4 gemv ×336 (6.6 us avg), bf16_rows_f32 ×631 (1.3 us — pure launch-cost
-  kernels), q5 ×168 (9.8 us), q8 attn/up ×126 (14.6 us), lm-head q6 0.82 ms/step.
-  `cudaMemcpyAsync` 2.5 ms/step (route-ids DtoH + token upload).
-  ⇒ **CUDA graphs is the gate lever** (planned escape hatch, step 2): removes ~35 ms of
-  the 44; ceiling after graphs ≈ GPU-busy 9 ms ≈ ~110 t/s [RETRACTED 11-30: the 9 ms came from an
-  eager trace that hid replayed kernels; post-graph busy time is 23.5 ms, see below]. Reaching 130+ then needs the
-  kernel-efficiency pass (bf16_rows fan-in, q5/q8 SIMT → tuned sm_75 tiles), which also
-  covers the 130+ target's port-tuned-kernel mandate.
+The first direct-launch decode ran 22.3 to 23.3 tok/s (64 tokens, warm) against a gate of about 39. A node census showed about 1,550 launches per step (about 32 per visit) and about 21 ms of host launch time per step under WDDM against about 9 ms of GPU kernel time: launch-submission bound. CUDA graphs removed the host cost; the 9 ms estimate was an eager-trace artifact, and post-graph GPU busy time is 23.5 ms per token.
 
 ## 2026-11-30 speed diagnosis — CLOSED (kernel census, nsys node-traced graphs)
-Method: `nsys profile --cuda-graph-trace=node` over full decode on both sides, same card
-(<compute bus id>), `--spec none`. Reports: `.agent-tmp/census/census7_graph` (ours, probe app,
-256 steps), `.agent-tmp/census/donor_census` (donor serve :8191, 768 tokens, 66.6 t/s
-under tracer).
+Method: `nsys profile --cuda-graph-trace=node` over full decode on both sides, same card,
+`--spec none`: ours over 256 steps through the probe app, the donor over 768 tokens (66.6 tok/s
+under the tracer).
 - Ours: GPU busy **23.49 ms/token** vs wall 23.6 → duty cycle ~99%. Host idle is NOT a
   factor post-graphs (the "47% idle" read earlier was a census artifact: default graph
   tracing hid replayed kernels). The pre-graphs ceiling estimate above (busy ~9 ms) was
@@ -111,7 +84,5 @@ under tracer).
   `q8_a16_simt` 4.6, `bf16_rows_f32` 1,465 launches/tok, attention 36.2 us/visit).
 - Gap decomposition (per token): GEMV/MoE −8.3 ms, elementwise fusion −1.8, attention −0.9.
 - Fix = wire the donor's ggml-vec + fused inkling2 kernel backends into our executor's
-  linear dispatch (source pattern already lives in `execution/vendor/models/inkling2/`;
-  donor source in <donor>). Not a tensor-core research problem — a backend port.
-  Note: our ninfer-serve currently cannot construct Inkling2 ("no Engine construction
-  route", model_construction.cpp) — serve seam is separately pending.
+  linear dispatch (source pattern already lives in `execution/vendor/models/inkling2/`).
+  Not a tensor-core research problem — a backend port.

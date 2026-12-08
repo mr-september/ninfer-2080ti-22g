@@ -6,6 +6,8 @@ implementation selection behind those contracts. Model benchmarks measure Progra
 composition. Correctness lives in the affected test suites; development rules are in
 [`../docs/maintainer/op-development.md`](../docs/maintainer/op-development.md).
 
+Inkling-2-Mini is measured through the release apps instead: `ninfer-inkling2-ppl --bench N` (prefill rows per call), `ninfer-inkling2-dspark --bench` and `--verify-bench` (draft and verification timings), and the `ninfer` CLI summary (see [speed review](../port/m6/speed-review.md)). `ninfer_bench` and the Op benchmarks below target the Qwen routes.
+
 The [Serve TTFT campaign](../tools/bench/ttft/README.md) measures public-HTTP latency, streaming gaps,
 prefix reuse and preemption. Its frozen request corpus is documented under
 [`fixtures/ttft/`](fixtures/ttft/README.md). That client does not call the benchmark executables or
@@ -63,7 +65,8 @@ The `dev` configure preset also enables all benchmarks, alongside products and t
 Python interpreter; a benchmark-only configuration does not require one. The `ops`
 preset omits Engine/model benchmarks. CPU MoE/executor benchmarks are x86-only.
 Examples below use `dev`; substitute the selected build directory. A multi-Op benchmark
-may expose entries that its target does not implement; those requests report the Op error.
+may expose entries that its target does not implement; those requests report the Op error. This
+includes every FP8 format on sm_75, so the FP8 commands below apply only where those kernels exist.
 
 ## Hardware references
 
@@ -594,7 +597,7 @@ valid-prefix extents supplied by `--valid-columns`.
   --op snapshot --format fp8 --n 16384 --k 5120 --policy allow-a8 --sweep 1:17
 ./build/dev/bench/ninfer_gdn_input_proj_bench \
   --op record --format fp8 --n 16384 --k 5120 --policy allow-a8 \
-  --tokens 6 --batch 3 --valid-columns 6,3,1 --csv-out .agent-tmp/gdn/record.csv
+  --tokens 6 --batch 3 --valid-columns 6,3,1 --csv-out record.csv
 ```
 
 `ninfer_gated_delta_net_bench` selects `--mode running|batch-update|chunked-raw|chunked-normalized|recurrent`.

@@ -206,7 +206,10 @@ struct EngineOptions {
     // Zero uses 4096 for Qwen4Exp or CPU expert offload, otherwise 1024.
     std::uint32_t prefill_chunk = 0;
     MoeOptions moe;
+    // Inkling-2-Mini stores KV as MXFP8 unless `kv_cache_explicit` selects Mxfp8 or Int8Group64; the Qwen
+    // families ignore the flag and take `kv_cache` (BFloat16 or Int8Group64).
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    bool kv_cache_explicit  = false;
     SpeculativeOptions speculative;
     // Inkling-2-Mini only: a rank-1 edit file (residual stream or attention output) (empty: none). Other families refuse it.
     std::filesystem::path residual_edit;

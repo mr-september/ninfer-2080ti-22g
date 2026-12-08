@@ -5,13 +5,13 @@ This directory is the SERVER-SIDE half of the parity harness: it pins the refere
 
 ## Files
 - `CAPABILITIES.md` — what the server supports (token ids NOT returned; echo works; no logprobs).
-- `corpus.jsonl` (not in the repository; `build_corpus.py` regenerates it) — 60,000 token IDs (one JSON object per line: `{"i": n, "id": token_id}`), from `<data>/data/calib/wikitext-2-raw.txt` (real corpus, reused for continuity). sha256: `9ff6aa603cb6958b70d3bf097e95aafc0b7eef13cd5c6d347319476c75282c57`.
+- `corpus.jsonl` (not in the repository; `build_corpus.py` regenerates it) — 60,000 token IDs (one JSON object per line: `{"i": n, "id": token_id}`), from `<data>/data/calib/wikitext-2-raw.txt` (real corpus, reused for continuity).
 - `prompts.json` — 20 short prompts (factual/code/math/instruction-following/multilingual), temperature 0.
 - `reference_baseline.json` — greedy 64-token continuation per prompt, captured 2026-11-23.
 - `build_corpus.py`, `run_baseline.py` — reproducible builders.
 
 ## Contract for the port
-- Input: token IDs (from the HF tokenizer at `<donor>/models/inkling2/hf`, `add_special_tokens=False`) — reference IDs, not server-internal IDs (the server returns none; re-tokenized boundaries can differ from the server's actual segmentation).
+- Input: token IDs (from the HF tokenizer from the official HF tokenizer folder, `add_special_tokens=False`) — reference IDs, not server-internal IDs (the server returns none; re-tokenized boundaries can differ from the server's actual segmentation).
 - Output: greedy continuation TEXT (temperature 0, max_tokens 64). Comparison is on decoded text first; re-tokenized token IDs are a convenience view, not authoritative.
 - These continuations are behavioral evidence (a smoke test), not numerical qualification. They establish gross behavioral agreement; they cannot establish mathematical correctness.
 
@@ -27,9 +27,9 @@ If the port diverges at token k, all tokens before k must match; tokens after k 
 
 ## KV coding is part of the parity contract (established 2026-11-24)
 
-The pinned baseline was recorded on the production server (`serve-inkling-unbound.ps1`,
-`--kv-dtype int8`). The engine's KV codings are not interchangeable, and comparisons are
-only valid at matched coding. Source facts, from `<donor>/repo/src/models/inkling2`:
+The pinned baseline was recorded on the donor's production server
+(`--kv-dtype int8`). The engine's KV codings are not interchangeable, and comparisons are
+only valid at matched coding. Source facts, from the donor source tree (`src/models/inkling2`):
 
 - `--kv-dtype bf16` (the default) and `fp16` both select the plain **F16** cache
   (`kv_format.cpp:13`); the cache write is `__float2half(k * kf)` / `__float2half(v * vn)`

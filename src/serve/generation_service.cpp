@@ -358,6 +358,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
     engine_options.prefill_chunk            = options_.prefill_chunk;
     engine_options.kv_cache                 = options_.kv_cache;
+    engine_options.kv_cache_explicit        = options_.kv_cache_explicit;
     engine_options.residual_edit            = options_.residual_edit;
     engine_options.enable_vision            = options_.enable_vision;
     engine_options.vision_device            = options_.vision_device;

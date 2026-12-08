@@ -1,7 +1,7 @@
 // inkling2_ppl: teacher-forced perplexity over a token-id stream through the Executor.
 //
 // Usage: inkling2_ppl <artifact-dir> <ids-file> [--context N] [--stride N] [--output file]
-//        [--kv-dtype f16|mxfp8] [--cap-targets N] [--trace N]
+//        [--kv-dtype f16|mxfp8|int8]|mxfp8] [--cap-targets N] [--trace N]
 //        [--prefill] [--chunk N]   score windows through Executor::prefill (rows per call N)
 //        [--fingerprint N]         FNV hash of the logits of N decode steps (decode-path identity)
 //        [--fingerprint-mixed P D] FNV hash of the logits of a P-row prefill (every row), then D decode steps
@@ -36,6 +36,7 @@
 #include <vector>
 
 using namespace ninfer;
+namespace exec = ninfer::models::inkling2::execution;
 
 static void stage(const char* s) { std::fprintf(stderr, "[ppl] %s\n", s); std::fflush(stderr); }
 
@@ -54,7 +55,7 @@ int main(int argc, char** argv) {
     std::uint64_t cap_targets            = 0;  // 0 = no cap (all windows)
     std::uint64_t trace_targets          = 0;  // print per-target nll for the first N
     std::string output;
-    bool mxfp8_kv = false;  // --kv-dtype mxfp8: the release's KV format on full-attention visits
+    exec::KvEncoding kv_encoding = exec::KvEncoding::F16;  // --kv-dtype: the K/V storage of full-attention visits
     std::uint64_t fingerprint_steps = 0;  // --fingerprint N: hash the logits of N decode steps, then exit
     std::uint64_t mixed_prefill     = 0;  // --fingerprint-mixed P D: hash the logits of a P-row prefill, then D decode steps
     std::uint64_t mixed_decode      = 0;
@@ -76,8 +77,9 @@ int main(int argc, char** argv) {
         else if (option == "--trace") { trace_targets = std::stoull(value()); }
         else if (option == "--kv-dtype") {
             const std::string dtype = value();
-            if (dtype == "mxfp8") { mxfp8_kv = true; }
-            else if (dtype != "f16") { throw std::invalid_argument("--kv-dtype must be f16 or mxfp8"); }
+            if (dtype == "mxfp8") { kv_encoding = exec::KvEncoding::Mxfp8; }
+            else if (dtype == "int8") { kv_encoding = exec::KvEncoding::Int8; }
+            else if (dtype != "f16") { throw std::invalid_argument("--kv-dtype must be f16, mxfp8 or int8"); }
         }
         else if (option == "--fingerprint") { fingerprint_steps = std::stoull(value()); }
         else if (option == "--fingerprint-mixed") {
@@ -127,7 +129,7 @@ int main(int argc, char** argv) {
             models::inkling2::read_residual_edit(edit_path, config));
     }
     models::inkling2::execution::Executor executor(config, model->weight_data(), device,
-                                                   device.stream(), context, mxfp8_kv, chunk,
+                                                   device.stream(), context, kv_encoding, chunk,
                                                    edit);
 
     // The donor head is cut to the unpadded vocabulary; executor.logits() honors that cut.
