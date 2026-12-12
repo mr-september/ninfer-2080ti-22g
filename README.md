@@ -6,7 +6,7 @@ Two model families run on this card: Qwen3.8-27B with a 64k-token context (image
 
 ## Download a release
 
-Prebuilt Windows binaries are on the [Releases page](https://github.com/mr-september/ninfer-2080ti-22g/releases): `ninfer-windows.zip` (`ninfer.exe`, `ninfer-serve.exe`, `ninfer-perplexity.exe`, their DLLs including `cudart64_12.dll`, `serve.ps1`, `LICENSE` and `NOTICE`) with its SHA-256 in the release notes. Extract it, then:
+Prebuilt Windows binaries are on the [Releases page](https://github.com/mr-september/ninfer-2080ti-22g/releases): `ninfer-windows.zip` (`ninfer.exe`, `ninfer-serve.exe`, `ninfer-perplexity.exe`, their DLLs including `cudart64_12.dll`, `cublas64_12.dll` and `cublasLt64_12.dll`, `serve.ps1`, `LICENSE` and `NOTICE`) with its SHA-256 in the release notes. Extract it, then:
 
 ```powershell
 .\serve.ps1                       # serves http://127.0.0.1:8080/v1
@@ -40,7 +40,7 @@ All options: [CLI guide](docs/cli.md#inkling-2-mini).
 | GPU | GeForce RTX 2080 Ti with 22 GB (`sm_75`). Qwen3.8-27B weights take 15.4 GiB on the device (14.7 GiB without MTP), so 11 GB cards cannot run it |
 | Driver | the binaries use the CUDA 12.9 runtime, so use a driver that supports it (576.02 or newer on Windows); only 610.88 was tested |
 | Host RAM | the defaults pin about 1.3 GiB for the embedding table and 0.8 to 3.2 GiB of host context (the server halves its default host context when free RAM is short); tested with 32 GB. Page-locked memory has to be free RAM |
-| Disk | 18.2 GB (Qwen3.8-27B) or 16.3 GB (Inkling-2-Mini); the release zip is 0.28 GiB |
+| Disk | 18.2 GB (Qwen3.8-27B) or 16.3 GB (Inkling-2-Mini); the release zip is 1.08 GiB |
 | Windows | Windows 10/11 x64 |
 | Linux | 64-bit Linux, WSL2 or Docker with the NVIDIA container toolkit |
 
