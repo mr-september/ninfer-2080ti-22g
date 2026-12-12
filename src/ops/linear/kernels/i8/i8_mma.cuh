@@ -14,6 +14,7 @@
 
 #include "ops/linear/kernels/i8/i8_activation.h"
 
+#include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/mma.cuh"
 
 #include <cuda_bf16.h>
@@ -32,8 +33,11 @@ struct I8Config {
     static constexpr int NI = BN / WARPS_N / 8; // n8 tiles per warp (weight rows)
     static constexpr int STRIDE = 80;           // shared row stride in bytes (64 + 16 pad)
     // Two buffers of (BM + BN) rows, then per buffer the activation scale and sum of each token and the
-    // weight scale of each row. Dynamic shared memory: with relocatable device code static shared arrays
-    // of the helper accumulate across the kernels that share it.
+    // weight scale of each row, each laid out so that a lane's eight values are contiguous (the token of
+    // (warp row group g, lane row r, tile i) at (g * 8 + r) * 8 + i; the weight row of (warp column group
+    // q, lane column c, tile j, element e) at ((q * 4 + c) * 4 + j) * 2 + e). Dynamic shared memory: with
+    // relocatable device code static shared arrays of the helper accumulate across the kernels that
+    // share it.
     static constexpr int kTileBytes   = 2 * (BM + BN) * STRIDE;
     static constexpr int kScaleBytes  = 2 * (BM + BM + BN) * 4;
     static constexpr int kSharedBytes = kTileBytes + kScaleBytes;
@@ -92,6 +96,21 @@ struct I8Args {
     std::int32_t k;              // logical K, multiple of 64
     std::int32_t weight_groups;  // groups per weight row (padded_k / 64)
 };
+
+// Shared-memory slot of token `t` (0..BM-1) and of weight row `r` (0..BN-1) in the scale arrays.
+__device__ __forceinline__ int scale_slot_token(int t) {
+    const int group = t / (I8Config::BM / I8Config::WARPS_M);
+    const int local = t % (I8Config::BM / I8Config::WARPS_M);
+    return (group * 8 + (local & 7)) * 8 + (local >> 3);
+}
+
+__device__ __forceinline__ int scale_slot_row(int r) {
+    constexpr int per = I8Config::BN / I8Config::WARPS_N;
+    const int group   = r / per;
+    const int local   = r % per;
+    const int j = local >> 3, c = (local & 7) >> 1, e = local & 1;
+    return ((group * 4 + c) * 4 + j) * 2 + e;
+}
 
 // Mainloop: returns acc[i][j][e] = sum over groups of scale_w * scale_a * (int dot product) for token
 // m0 + wm0 + 8 i + gid and weight row (tile row index) wn0 + 8 j + 2 tid4 + e.
@@ -169,10 +188,11 @@ __device__ __forceinline__ void i8_mainloop(const I8Args& a, const Format& fmt, 
         d[0]     = make_uint4(o[0], o[1], o[2], o[3]);
         d[1]     = make_uint4(o[4], o[5], o[6], o[7]);
         if (tid < C::BM) {
-            sA[buf][tid] = rsa;
-            sS[buf][tid] = rss;
+            const int slot = scale_slot_token(tid);
+            sA[buf][slot]  = rsa;
+            sS[buf][slot]  = rss;
         } else if (tid < C::BM + C::BN) {
-            sW[buf][tid - C::BM] = rsw;
+            sW[buf][scale_slot_row(tid - C::BM)] = rsw;
         }
     };
 
@@ -190,13 +210,16 @@ __device__ __forceinline__ void i8_mainloop(const I8Args& a, const Format& fmt, 
 #pragma unroll
         for (int k16 = 0; k16 < 4; ++k16) {
             unsigned fa[MI], fb[NI];
+            // ldmatrix: matrix q of a x4 load is the 8 rows (16 bytes each) addressed by lanes 8q..8q+7.
 #pragma unroll
-            for (int i = 0; i < MI; ++i) {
-                fa[i] = *reinterpret_cast<const unsigned*>(&As[buf][(wm0 + i * 8 + gid) * STRIDE + k16 * 16 + tid4 * 4]);
+            for (int i = 0; i < MI; i += 4) {
+                common::ldmatrix_x4(fa[i], fa[i + 1], fa[i + 2], fa[i + 3],
+                                    common::smem_addr(&As[buf][(wm0 + (i + (lane >> 3)) * 8 + (lane & 7)) * STRIDE + k16 * 16]));
             }
 #pragma unroll
-            for (int j = 0; j < NI; ++j) {
-                fb[j] = *reinterpret_cast<const unsigned*>(&Ws[buf][(wn0 + j * 8 + gid) * STRIDE + k16 * 16 + tid4 * 4]);
+            for (int j = 0; j < NI; j += 4) {
+                common::ldmatrix_x4(fb[j], fb[j + 1], fb[j + 2], fb[j + 3],
+                                    common::smem_addr(&Ws[buf][(wn0 + (j + (lane >> 3)) * 8 + (lane & 7)) * STRIDE + k16 * 16]));
             }
 #pragma unroll
             for (int i = 0; i < MI; ++i)
@@ -206,15 +229,24 @@ __device__ __forceinline__ void i8_mainloop(const I8Args& a, const Format& fmt, 
         float fsa[MI];
         int off[MI];
         float fsw[NI][2];
+        {
+            const int a_base = ((wm0 / (C::BM / C::WARPS_M)) * 8 + gid) * 8;
+            const float4 a0 = *reinterpret_cast<const float4*>(&sA[buf][a_base]);
+            const float4 a1 = *reinterpret_cast<const float4*>(&sA[buf][a_base + 4]);
+            const int4 s0   = *reinterpret_cast<const int4*>(&sS[buf][a_base]);
+            const int4 s1   = *reinterpret_cast<const int4*>(&sS[buf][a_base + 4]);
+            const float av[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const int sv[8]   = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
 #pragma unroll
-        for (int i = 0; i < MI; ++i) {
-            fsa[i] = sA[buf][wm0 + i * 8 + gid];
-            off[i] = 0x4B400000 - fmt.bias() * sS[buf][wm0 + i * 8 + gid];
-        }
-#pragma unroll
-        for (int j = 0; j < NI; ++j) {
-            fsw[j][0] = sW[buf][wn0 + j * 8 + 2 * tid4];
-            fsw[j][1] = sW[buf][wn0 + j * 8 + 2 * tid4 + 1];
+            for (int i = 0; i < MI; ++i) {
+                fsa[i] = av[i];
+                off[i] = 0x4B400000 - fmt.bias() * sv[i];
+            }
+            const int w_base = ((wn0 / (C::BN / C::WARPS_N)) * 4 + tid4) * 8;
+            const float4 w0  = *reinterpret_cast<const float4*>(&sW[buf][w_base]);
+            const float4 w1  = *reinterpret_cast<const float4*>(&sW[buf][w_base + 4]);
+            fsw[0][0] = w0.x; fsw[0][1] = w0.y; fsw[1][0] = w0.z; fsw[1][1] = w0.w;
+            fsw[2][0] = w1.x; fsw[2][1] = w1.y; fsw[3][0] = w1.z; fsw[3][1] = w1.w;
         }
         // (int) -> float through the 2^23 + 2^22 magic number: exact for |x| < 2^22, and unlike I2F it is
         // not quarter-rate on sm_75.
