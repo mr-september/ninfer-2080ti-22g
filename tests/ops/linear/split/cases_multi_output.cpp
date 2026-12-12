@@ -23,6 +23,9 @@ void add_multi_output_cases(Suite& suite) {
         for (int t :
              {1, 7, 8, 9, 12, 13, 16, 32, 63, 64, 65, 96, 104, 105, 127, 128, 129, 192, 193, 17})
             calls.push_back({.t = t, .graph = true, .input_seed = 101U, .sample_rows = 31});
+        // INT8 activations from T = 256, plain below it.
+        for (int t : {33, 255, 256, 257, 300, 513, 1024})
+            calls.push_back({.t = t, .policy = Policy::AllowA8Int, .input_seed = 101U, .sample_rows = 31});
         add_profile(suite, profile, std::move(calls));
     }
     {

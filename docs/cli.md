@@ -264,6 +264,7 @@ The table lists the executable defaults of this build.
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
 | `--kv-dtype bf16\|int8\|mxfp8` | KV-cache storage (`mxfp8`: Inkling-2-Mini only, which takes `mxfp8` or `int8`) | `int8`; Inkling-2-Mini `mxfp8` |
+| `--int8-activations` | Qwen families: projections at 256 or more tokens per call quantize their BF16 activations to INT8 per 64 columns and run on the INT8 tensor cores (about 1.7 times the prefill throughput; [Turing port](turing-port.md#qwen38-27b-design-points)); decode and shorter calls are unchanged | off |
 | `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend (`dspark`: Inkling-2-Mini only, and its default when the artifact has the drafter) | `mtp` |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` (DFlash needs it explicitly) | `3` |
 | `--residual-edit FILE` | Inkling-2-Mini only: rank-1 residual edit file ([Residual edit](#residual-edit)) | off |

@@ -36,6 +36,9 @@ constexpr ReductionCriterion kA16Tolerance{
     2.0 * kBf16UnitRoundoff,
 };
 constexpr ReductionCriterion kA8Tolerance{0.04, kBf16UnitRoundoff, 0.06};
+// INT8 activations per 64-column group: gross-error bound (the fixtures are sparse); the rounding noise
+// itself is qualified on the model.
+constexpr ReductionCriterion kA8IntTolerance{1.0e-2, kBf16UnitRoundoff, 2.0e-2};
 
 const ReductionCriterion& criterion(ops::LinearPolicy policy) {
     switch (policy) {
@@ -43,6 +46,8 @@ const ReductionCriterion& criterion(ops::LinearPolicy policy) {
         return kA16Tolerance;
     case ops::LinearPolicy::AllowA8:
         return kA8Tolerance;
+    case ops::LinearPolicy::AllowA8Int:
+        return kA8IntTolerance;
     }
     throw std::invalid_argument("linear_add test: unknown Linear policy");
 }

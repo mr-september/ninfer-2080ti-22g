@@ -1,10 +1,12 @@
 #include "models/qwen3_5/execution/profile.h"
 
+#include "models/qwen3_5/execution/integer_activations.h"
 #include "models/qwen3_5/load.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -25,9 +27,18 @@ public:
         return ops::describe_linear_weight({&input, 1});
     }
 
+    ops::WeightInput integer(ops::WeightInput input) const {
+        return with_integer_activations(plan_.options(), std::move(input));
+    }
+
+    ops::LinearProfile linear_integer(WeightId id) const {
+        const auto input = integer(plan_.input(id));
+        return ops::describe_linear_weight({&input, 1});
+    }
+
     DenseProfile dense(const DenseWeights& w) const {
-        const std::array inputs{plan_.input(w.gate), plan_.input(w.up)};
-        return {ops::describe_linear_weight(inputs), linear(w.down)};
+        const std::array inputs{integer(plan_.input(w.gate)), integer(plan_.input(w.up))};
+        return {ops::describe_linear_weight(inputs), linear_integer(w.down)};
     }
 
     FfnProfile ffn(const BlockWeights& w) const {
@@ -54,24 +65,24 @@ public:
         BlockProfile out;
         out.ffn = ffn(w);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
-            const std::array inputs{plan_.input(a->query), plan_.input(a->key),
-                                    plan_.input(a->gate), plan_.input(a->value)};
+            const std::array inputs{integer(plan_.input(a->query)), integer(plan_.input(a->key)),
+                                    integer(plan_.input(a->gate)), integer(plan_.input(a->value))};
             const std::array rows{
                 dimension(inputs[0].weight.shape[0]), dimension(inputs[1].weight.shape[0]),
                 dimension(inputs[2].weight.shape[0]), dimension(inputs[3].weight.shape[0])};
             out.mixer =
-                AttentionProfile{ops::describe_projection_weights(inputs), rows, linear(a->output)};
+                AttentionProfile{ops::describe_projection_weights(inputs), rows, linear_integer(a->output)};
         } else {
             const auto& g = std::get<GdnWeights>(w.mixer);
-            const std::array inputs{plan_.input(g.query), plan_.input(g.key), plan_.input(g.value),
-                                    plan_.input(g.z)};
+            const std::array inputs{integer(plan_.input(g.query)), integer(plan_.input(g.key)),
+                                    integer(plan_.input(g.value)), integer(plan_.input(g.z))};
             const std::array rows{dimension(inputs[0].weight.shape[0] + inputs[1].weight.shape[0] +
                                             inputs[2].weight.shape[0]),
                                   dimension(inputs[3].weight.shape[0])};
             const std::array control{plan_.input(g.a_projection), plan_.input(g.b_projection)};
             out.mixer =
                 GdnProfile{ops::describe_projection_weights(inputs),
-                           ops::describe_projection_weights(control), rows, linear(g.output)};
+                           ops::describe_projection_weights(control), rows, linear_integer(g.output)};
         }
         return out;
     }

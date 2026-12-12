@@ -40,6 +40,7 @@ struct Options {
     bool kv_cache_explicit         = false;
     SpeculativeOptions speculative = product::default_speculative();
     std::filesystem::path residual_edit; // --residual-edit FILE (Inkling-2-Mini)
+    bool integer_activations = false;    // --int8-activations (Qwen families)
     bool speculative_explicit = false; // --spec, --draft-tokens or --lm-head-draft was given
     bool enable_vision  = false;
     std::optional<int> vision_device; // --vision-device N (Inkling-2-Mini; needs --vision)

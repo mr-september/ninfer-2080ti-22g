@@ -1,5 +1,6 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/plan.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
+#include "ops/linear/kernels/i8/i8_linear.h"
 #include <algorithm>
 
 namespace ninfer::ops::detail::gdn_input {
@@ -7,6 +8,9 @@ namespace ninfer::ops::detail::gdn_input {
 ProjectionPlan select_projection_plan(const WeightProfile& weights, std::int32_t columns) {
     if (weights.format == Format::Fp8 && allows_a8(weights.policy) && columns >= 17)
         return {Compute::A8};
+    if (weights.format == Format::Q4Q5 && weights.policy == LinearPolicy::AllowA8Int &&
+        columns >= detail::kI8MinTokens)
+        return {Compute::A8Int};
     return {Compute::A16};
 }
 

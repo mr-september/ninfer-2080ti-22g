@@ -1,5 +1,6 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
+#include "ops/linear/kernels/i8/i8_linear.h"
 
 #include "ops/linear/projection/bf16/bf16_dispatch.h"
 #include "ops/linear/projection/fp8/fp8_dispatch.h"
@@ -39,6 +40,7 @@ void validate_linear_policy(LinearPolicy policy) {
     switch (policy) {
     case LinearPolicy::A16Only:
     case LinearPolicy::AllowA8:
+    case LinearPolicy::AllowA8Int:
         return;
     }
     throw std::invalid_argument("linear: invalid compute policy");
@@ -78,6 +80,12 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      MemoryArena* workspace, cudaStream_t stream) {
+    if (workspace != nullptr && detail::i8_linear_eligible(w, x.ne[1], policy)) {
+        auto scope     = workspace->scope();
+        const auto act = detail::alloc_i8_activations(*workspace, x.ne[1], x.ne[0]);
+        detail::launch_i8_linear(x, w, out, false, act, stream);
+        return;
+    }
     switch (w.qtype) {
     case QType::Q4_G64_FP16:
         detail::q4_dispatch(x, w, out, policy, stream);
@@ -104,6 +112,15 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     throw std::invalid_argument("linear: unsupported weight qtype");
 }
 
+// Transient storage of the integer-activation route for the widest token count of the interval.
+std::size_t i8_workspace(QType qtype, std::int32_t rows, std::int32_t k, LinearPolicy policy,
+                         std::int32_t max_tokens) {
+    return policy == LinearPolicy::AllowA8Int && max_tokens >= detail::kI8MinTokens &&
+                   detail::i8_linear_shape_supported(qtype, rows, k)
+               ? detail::i8_linear_workspace_bytes(max_tokens, k)
+               : 0;
+}
+
 } // namespace
 
 std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_rows,
@@ -118,11 +135,11 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
     case QType::Q4_G64_FP16:
         (void)detail::select_q4_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_q4_launch(output_rows, input_rows, max_tokens, policy);
-        return 0;
+        return i8_workspace(qtype, output_rows, input_rows, policy, max_tokens);
     case QType::Q5_G64_FP16:
         (void)detail::select_q5_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_q5_launch(output_rows, input_rows, max_tokens, policy);
-        return 0;
+        return i8_workspace(qtype, output_rows, input_rows, policy, max_tokens);
     case QType::Q6_G64_FP16:
         (void)detail::select_q6_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_q6_launch(output_rows, input_rows, max_tokens, policy);

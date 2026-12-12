@@ -41,7 +41,9 @@ WeightProfile describe_profile(const ProjectionProfile& weights) {
         if (a.qtype != QType::Q4_G64_FP16 || b.qtype != QType::Q5_G64_FP16 || a.n != 4096 ||
             a.k != 5120 || b.n != 12288 || b.k != 5120)
             throw std::invalid_argument("GDN input: unsupported paired weight geometry");
-        return {Format::Q4Q5, {5120, 6144}, LinearPolicy::A16Only};
+        if (a.policy != LinearPolicy::A16Only && a.policy != LinearPolicy::AllowA8Int)
+            throw std::invalid_argument("GDN input: paired weights require A16 or A8Int");
+        return {Format::Q4Q5, {5120, 6144}, a.policy};
     }
     const auto& w = weights.first;
     if (!valid_linear_policy(w.policy))

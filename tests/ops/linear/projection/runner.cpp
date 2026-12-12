@@ -48,6 +48,10 @@ constexpr ReductionCriterion tolerance_for(ops::LinearPolicy policy) {
         return {kBf16UnitRoundoff, kBf16UnitRoundoff, 2.0 * kBf16UnitRoundoff};
     case ops::LinearPolicy::AllowA8:
         return {kA8QuantizationAllowance, kBf16UnitRoundoff, 1.5 * kA8QuantizationAllowance};
+    case ops::LinearPolicy::AllowA8Int:
+        // INT8 activations per 64-column group: a gross-error bound (sign, bias, lane order); the
+        // rounding noise itself is qualified on the model.
+        return {1.0e-2, kBf16UnitRoundoff, 2.0e-2};
     }
     throw std::invalid_argument("linear test: unknown Linear policy");
 }

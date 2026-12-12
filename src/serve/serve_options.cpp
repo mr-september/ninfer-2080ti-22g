@@ -142,7 +142,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--device-state-slots N] [--host-context-mib N] "
            "[--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8|mxfp8] [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens "
+           "[--kv-dtype bf16|int8|mxfp8] [--int8-activations] [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens "
            "N] "
            "[--default-max-tokens N] [--default-thinking-budget N] "
            "[--vision] [--vision-max-item-tokens N] [--vision-idle-seconds N] [--vision-device N] "
@@ -336,6 +336,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             }
             options.response_store_max_bytes = static_cast<std::size_t>(mib << 20);
         } else if (arg == "--device") {
+        } else if (arg == "--int8-activations") {
+            options.integer_activations = true;
             options.device = parse_nonnegative_int(require_value("--device"), "device");
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));

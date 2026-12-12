@@ -2,6 +2,7 @@
 #include "ops/common/host/operands.h"
 #include "ops/linear/add/dispatch.h"
 #include "ops/linear/add/fp8/dispatch.h"
+#include "ops/linear/kernels/i8/i8_linear.h"
 
 #include <stdexcept>
 
@@ -13,6 +14,7 @@ void validate_policy(LinearPolicy policy) {
     switch (policy) {
     case LinearPolicy::A16Only:
     case LinearPolicy::AllowA8:
+    case LinearPolicy::AllowA8Int:
         return;
     }
     throw std::invalid_argument("linear_add: invalid compute policy");
@@ -81,7 +83,10 @@ std::size_t linear_add_workspace_capacity_bytes(QType type, std::int32_t rows, s
         return detail::fp8_linear_add_workspace_capacity_bytes(rows, k, policy, first, last);
     (void)select_a16(type, rows, k, first);
     (void)select_a16(type, rows, k, last);
-    return 0;
+    return policy == LinearPolicy::AllowA8Int && last >= detail::kI8MinTokens &&
+                   detail::i8_linear_shape_supported(type, rows, k)
+               ? detail::i8_linear_workspace_bytes(last, k)
+               : 0;
 }
 
 std::size_t linear_add_workspace_capacity_bytes(QType type, std::int32_t rows, std::int32_t k,
@@ -99,6 +104,11 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual, LinearPolicy
     if (w.qtype == QType::FP8_E4M3FN_ROW_BF16)
         return detail::fp8_linear_add_dispatch(x, w, residual, policy, workspace,
                                                execution.stream());
+    if (detail::i8_linear_eligible(w, x.ne[1], policy)) {
+        auto scope     = workspace.scope();
+        const auto act = detail::alloc_i8_activations(workspace, x.ne[1], x.ne[0]);
+        return detail::launch_i8_linear(x, w, residual, true, act, execution.stream());
+    }
     select_a16(w.qtype, w.n, w.k, x.ne[1])(x, w, residual, execution.stream());
 }
 

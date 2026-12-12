@@ -1,5 +1,6 @@
 #include "ops/linear/swiglu/dispatch.h"
 #include "ops/linear/swiglu/q4/launch.h"
+#include "ops/linear/kernels/i8/i8_linear.h"
 #include "core/layout.h"
 #include "ninfer/ops/silu_mul.h"
 
@@ -46,9 +47,20 @@ std::size_t materialized_bytes(int tokens) {
     (void)allocate_projection(layout, tokens);
     return layout.peak_bytes(1);
 }
+
+bool uses_i8(LinearPolicy policy, int tokens) {
+    return policy == LinearPolicy::AllowA8Int && tokens >= kI8MinTokens;
+}
+
+std::size_t i8_bytes(int tokens, int k) {
+    WorkspaceLayoutBuilder layout;
+    (void)alloc_i8_activations(layout, tokens, k);
+    return layout.peak_bytes(1);
+}
 } // namespace
 
-std::size_t q4_linear_swiglu_capacity_workspace_bytes(int rows, int k, int first, int last) {
+std::size_t q4_linear_swiglu_capacity_workspace_bytes(int rows, int k, LinearPolicy policy, int first,
+                                                      int last) {
     if (first <= 0 || last < first)
         throw std::invalid_argument("q4 linear_swiglu: invalid token interval");
     (void)select_plan(rows, k, first);
@@ -61,11 +73,18 @@ std::size_t q4_linear_swiglu_capacity_workspace_bytes(int rows, int k, int first
         if (plan.last_tokens >= last) break;
         begin = plan.last_tokens + 1;
     }
+    if (policy == LinearPolicy::AllowA8Int && last >= kI8MinTokens)
+        bytes = std::max(bytes, i8_bytes(last, k));
     return bytes;
 }
 
-void q4_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out,
+void q4_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                                MemoryArena& workspace, CudaExecutionView execution) {
+    if (uses_i8(policy, x.ne[1]) && w.plane_slot == nullptr) {
+        auto scope = workspace.scope();
+        const auto act = alloc_i8_activations(workspace, x.ne[1], x.ne[0]);
+        return launch_q4_swiglu_i8(x, w, out, act, execution.stream());
+    }
     const auto& plan = select_plan(w.n, w.k, x.ne[1]);
     if (!plan.materialized) return plan.launch(x, w, out, execution.stream());
     auto scope   = workspace.scope();

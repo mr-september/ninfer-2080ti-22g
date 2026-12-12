@@ -14,6 +14,11 @@ constexpr Invocation a16(std::int32_t t) { return {t}; }
 
 constexpr Invocation convenience(std::int32_t t) { return {t, CallForm::A16Convenience}; }
 
+// INT8-activation route (T >= 256) and the widths below it where the policy changes nothing.
+constexpr Invocation a8int(std::int32_t t) {
+    return {t, CallForm::Policy, ninfer::ops::LinearPolicy::AllowA8Int};
+}
+
 // Same public Op, replayed through a captured CUDA graph and verified twice against the FP64
 // oracle (the second replay negates the activation), so the route is checked in the mode the
 // engine actually runs it in. Used here for the routes this batch introduced or re-bounded.
@@ -118,6 +123,10 @@ void q5_a16_conformance(Suite& suite) {
                                  a16(1536), a16(1540), a16(2048), a16(131072)};
     add_shape(suite, ninfer::QType::Q5_G64_FP16, ActivationRecipe::TokenBlocks,
               make_q5_g64_fp16_weight, {1152, 4304, 187U, Comparison::Sampled, false, kN1152K4304});
+
+    const std::array kA8IntN6144K5120{a8int(33), a8int(255), a8int(256), a8int(300), a8int(513), a8int(1024)};
+    add_shape(suite, ninfer::QType::Q5_G64_FP16, ActivationRecipe::TokenBlocks,
+              make_q5_g64_fp16_weight, {6144, 5120, 157U, Comparison::Sampled, false, kA8IntN6144K5120});
 }
 
 } // namespace

@@ -90,6 +90,7 @@ Two perplexity protocols have been used on this fork. A value from one is never 
 | Protocol | Setup | Result |
 |---|---|---|
 | B (the standard check) | `--corpus eval/corpora/perplexity-1m/manifest.json --quick --kv-dtype int8`, context 4096, stride 2048, 261,223 scored tokens | overall **4.796799** (chinese_reference 6.767452, english_long_form 7.178341, english_reference 6.454913, ninfer_code 1.673458) |
+| B with `--int8-activations` | as B, plus INT8 activations at 256 tokens and wider ([turing-port.md](turing-port.md#qwen38-27b-design-points)) | overall **4.799289** (chinese_reference 6.802844, english_long_form 7.183751, english_reference 6.428734, ninfer_code 1.673716) |
 | A (retired) | a one-off text of 20,237 tokens of this repository's docs, BF16 KV, context 2048, stride 1024; the text was not kept, so the run cannot be repeated | 5.169092 |
 
 Both were measured on one RTX 2080 Ti 22 GB with Qwen3.8-27B `groupwise-int`. Protocol B was taken on 2026-10-19 and is identical, to the last digit, on the release and the development build. `ninfer-perplexity` scores Qwen artifacts; Inkling-2-Mini is scored by `ninfer-inkling2-ppl` ([engine-seam](../port/m6/engine-seam.md)).

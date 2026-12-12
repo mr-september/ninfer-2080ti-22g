@@ -37,6 +37,30 @@ void q5_a16_conformance(ninfer::test::linear_suite::Suite& suite) {
     }
 }
 
+// The integer-activation route serves T >= 256 for every N multiple of 128 and K multiple of 64: both
+// production K, tile edges and a ragged tail, plus T below the threshold where the policy changes nothing.
+void a8int_conformance(ninfer::test::linear_suite::Suite& suite, QType format) {
+    using ninfer::test::linear_add::Invocation;
+    static constexpr std::array<Invocation, 6> invocations{{
+        {.tokens = 33, .policy = ninfer::ops::LinearPolicy::AllowA8Int},
+        {.tokens = 255, .policy = ninfer::ops::LinearPolicy::AllowA8Int},
+        {.tokens = 256, .policy = ninfer::ops::LinearPolicy::AllowA8Int},
+        {.tokens = 300, .policy = ninfer::ops::LinearPolicy::AllowA8Int},
+        {.tokens = 513, .policy = ninfer::ops::LinearPolicy::AllowA8Int},
+        {.tokens = 1024, .policy = ninfer::ops::LinearPolicy::AllowA8Int},
+    }};
+    for (const auto k : {6144, 17408}) {
+        ninfer::test::linear_add::add_cases(
+            suite, format,
+            ninfer::test::linear_add::InvocationCase{
+                .n = 5120, .k = k, .seed = 403U, .invocations = invocations,
+                .columns = ninfer::test::linear_add::Samples::Uniform32});
+    }
+}
+
 } // namespace
 
-void ninfer::test::linear_add::add_q5_cases(Suite& suite) { q5_a16_conformance(suite); }
+void ninfer::test::linear_add::add_q5_cases(Suite& suite) {
+    q5_a16_conformance(suite);
+    a8int_conformance(suite, QType::Q5_G64_FP16);
+}

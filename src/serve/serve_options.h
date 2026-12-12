@@ -57,6 +57,7 @@ struct ServeOptions {
     bool speculative_explicit              = false; // --spec, --draft-tokens or --lm-head-draft given
     ContextCacheOptions context_cache;
     bool enable_vision      = false;
+    bool integer_activations = false; // --int8-activations (Qwen families)
     std::optional<int> vision_device; // --vision-device N (Inkling-2-Mini; needs --vision)
     std::optional<int> dspark_device; // --dspark-device N (Inkling-2-Mini)
     DeviceLinkMode device_link = DeviceLinkMode::Auto; // --device-link auto|host|peer (needs --dspark-device)

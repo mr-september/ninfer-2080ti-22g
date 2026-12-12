@@ -33,6 +33,12 @@ constexpr ReductionCriterion tolerance_for(ops::LinearPolicy policy) {
     switch (policy) {
     case ops::LinearPolicy::A16Only:
         return {3.3e-3, 5.0e-3, 6.3e-3};
+    case ops::LinearPolicy::AllowA8Int:
+        // Activations rounded to INT8 per 64-column group (about 0.4 percent of the group's largest
+        // value per element); both projections feed the nonlinear product. The test activations are sparse,
+        // so this bounds gross errors (sign, bias, lane order); the rounding noise itself is qualified on
+        // the model.
+        return {1.0e-2, 1.0e-2, 2.0e-2};
     case ops::LinearPolicy::AllowA8:
         // Both independently A8-quantized projections feed the nonlinear product, so this profile
         // allows twice Linear's relative-L2 quantization allowance plus a bounded gross tail.

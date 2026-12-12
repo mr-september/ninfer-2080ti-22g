@@ -163,6 +163,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
     if (!options.residual_edit.empty() && architecture != models::Architecture::Inkling2) {
         throw std::invalid_argument("--residual-edit applies to Inkling-2-Mini artifacts only");
     }
+    if (options.integer_activations && architecture == models::Architecture::Inkling2) {
+        throw std::invalid_argument("integer activations apply to the Qwen families only");
+    }
     if (options.kv_cache == KvCacheStorage::Mxfp8 && architecture != models::Architecture::Inkling2) {
         throw std::invalid_argument("--kv-dtype mxfp8 applies to Inkling-2-Mini artifacts only");
     }

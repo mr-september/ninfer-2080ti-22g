@@ -4,7 +4,8 @@
 
 namespace ninfer::ops::detail::gdn_input {
 
-enum class Compute { A16, A8 };
+// A8 is the FP8 activation path; A8Int quantizes the activations to INT8 per (token, 64 columns).
+enum class Compute { A16, A8, A8Int };
 enum class ConvKernel {
     Materialized,
     Q4Q5Fused,

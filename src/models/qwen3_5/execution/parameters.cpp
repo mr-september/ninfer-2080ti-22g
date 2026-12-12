@@ -1,6 +1,7 @@
 #include "models/qwen3_5/execution/parameters.h"
 
 #include "core/weight_view.h"
+#include "models/qwen3_5/execution/integer_activations.h"
 #include "ninfer/ops/linear_split.h"
 
 #include <limits>
@@ -34,18 +35,29 @@ public:
                             [&] { return ops::prepare_linear_weight(model_.input(id)); });
     }
 
+    // The projections that feed the residual stream (MLP down, attention and GDN outputs) widen to A8Int.
+    LinearParameters linear_integer(WeightId id) const {
+        return with_context(model_.weight(id).name, [&] {
+            return ops::prepare_linear_weight(integer(model_.input(id)));
+        });
+    }
+
     Tensor tensor(WeightId id) const {
         const auto& bound = model_.weight(id);
         return with_context(bound.name, [&] { return parameter_tensor(bound); });
     }
 
+    ops::WeightInput integer(ops::WeightInput input) const {
+        return with_integer_activations(model_.options(), std::move(input));
+    }
+
     DenseParameters dense(const DenseWeights& w) const {
         return {with_context(model_.weight(w.gate).name,
                              [&] {
-                                 return ops::prepare_linear_swiglu_weight(model_.input(w.gate),
-                                                                          model_.input(w.up));
+                                 return ops::prepare_linear_swiglu_weight(
+                                     integer(model_.input(w.gate)), integer(model_.input(w.up)));
                              }),
-                linear(w.down)};
+                linear_integer(w.down)};
     }
 
     FfnParameters ffn(const BlockWeights& w) const {
@@ -90,21 +102,21 @@ public:
         out.post_attention_norm = tensor(w.post_attention_norm);
         out.ffn                 = ffn(w);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
-            const std::array inputs{model_.input(a->query), model_.input(a->key),
-                                    model_.input(a->gate), model_.input(a->value)};
+            const std::array inputs{integer(model_.input(a->query)), integer(model_.input(a->key)),
+                                    integer(model_.input(a->gate)), integer(model_.input(a->value))};
             const std::array rows{
                 dimension(inputs[0].weight.shape[0]), dimension(inputs[1].weight.shape[0]),
                 dimension(inputs[2].weight.shape[0]), dimension(inputs[3].weight.shape[0])};
             auto projection = ops::prepare_projection_weights(inputs);
             (void)ops::linear_split_workspace_capacity_bytes(projection, rows, 1, 1);
             out.mixer = AttentionParameters{std::move(projection), rows, tensor(a->query_norm),
-                                            tensor(a->key_norm), linear(a->output)};
+                                            tensor(a->key_norm), linear_integer(a->output)};
             out.projection_prefetch =
                 prefetch(std::get<AttentionParameters>(out.mixer).projection, a->query);
         } else {
             const auto& g = std::get<GdnWeights>(w.mixer);
-            const std::array inputs{model_.input(g.query), model_.input(g.key),
-                                    model_.input(g.value), model_.input(g.z)};
+            const std::array inputs{integer(model_.input(g.query)), integer(model_.input(g.key)),
+                                    integer(model_.input(g.value)), integer(model_.input(g.z))};
             const std::array rows{dimension(inputs[0].weight.shape[0] + inputs[1].weight.shape[0] +
                                             inputs[2].weight.shape[0]),
                                   dimension(inputs[3].weight.shape[0])};
@@ -119,7 +131,7 @@ public:
                               tensor(g.dt_bias),
                               tensor(g.convolution),
                               tensor(g.norm),
-                              linear(g.output)};
+                              linear_integer(g.output)};
             out.projection_prefetch =
                 prefetch(std::get<GdnParameters>(out.mixer).projection, g.query);
         }

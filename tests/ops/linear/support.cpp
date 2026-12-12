@@ -8,6 +8,8 @@ unsigned policy_bit(ops::LinearPolicy policy) {
         return 1;
     case ops::LinearPolicy::AllowA8:
         return 2;
+    case ops::LinearPolicy::AllowA8Int:
+        return 4;
     }
     throw std::invalid_argument("unknown Linear policy");
 }
@@ -18,6 +20,8 @@ std::string_view policy_name(ops::LinearPolicy policy) {
         return "a16";
     case ops::LinearPolicy::AllowA8:
         return "a8";
+    case ops::LinearPolicy::AllowA8Int:
+        return "a8int";
     }
     throw std::invalid_argument("unknown Linear policy");
 }
@@ -70,7 +74,7 @@ int Suite::main(int argc, char** argv) const {
                           {"shape", std::to_string(test.n) + " " + std::to_string(test.k)},
                           {"t", std::to_string(test.t)},
                           {"execution", test.execution == Execution::Graph ? "graph" : "eager"}}};
-            for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8})
+            for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8, ops::LinearPolicy::AllowA8Int})
                 if (test.policies & policy_bit(policy))
                     entry.tags.emplace_back("policy", policy_name(policy));
             cases.push_back(std::move(entry));

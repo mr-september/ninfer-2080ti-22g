@@ -3,6 +3,7 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/projected_conv.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/q4_q5/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
+#include "ops/linear/kernels/i8/i8_linear.h"
 #include <stdexcept>
 
 namespace ninfer::ops::detail::gdn_input {
@@ -12,6 +13,15 @@ void launch_projection(const Tensor& x, const WeightOperands& weights, Projected
     const auto& w = *weights.first;
     switch (weights.format) {
     case Format::Q4Q5:
+        if (plan.compute == Compute::A8Int && w.plane_slot == nullptr && weights.second->plane_slot == nullptr) {
+            const Weight& value_z = *weights.second;
+            const std::int32_t value_rows = weights.geometry.value_rows;
+            const I8GroupedJob jobs[]{make_i8_job(w, 0, w.n, out.qkv, 0),
+                                      make_i8_job(value_z, 0, value_rows, out.qkv, w.n),
+                                      make_i8_job(value_z, value_rows, value_rows, out.z, 0)};
+            launch_i8_grouped(x, jobs, w.padded_shape[1] >> 6, scratch.i8, stream);
+            break;
+        }
         q4_q5_gdn_input_dispatch(x, w, *weights.second, out.qkv, out.z, stream);
         break;
     case Format::Fp8:

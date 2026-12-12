@@ -67,6 +67,10 @@ ReductionCriterion criterion(const Profile& profile, ops::LinearPolicy policy) {
         return profile.a16;
     case ops::LinearPolicy::AllowA8:
         return {0.04, 1.0 / 256.0, 0.06};
+    case ops::LinearPolicy::AllowA8Int:
+        // INT8 activations per 64-column group: a gross-error bound; the rounding noise itself is
+        // qualified on the model.
+        return {1.0e-2, 1.0 / 256.0, 2.0e-2};
     }
     throw std::invalid_argument("unknown Linear policy");
 }
@@ -146,7 +150,7 @@ ops::ProjectionWeights prepare(const Profile& profile, const Invocation& call,
                                const std::vector<std::unique_ptr<DevicePackedWeight>>& weights) {
     if (profile.binding == Binding::Direct) {
         if (weights.size() == 2)
-            return ops::PairedProjectionWeights{weights[0]->view(), weights[1]->view()};
+            return ops::PairedProjectionWeights{weights[0]->view(), weights[1]->view(), call.policy};
         return ops::SingleProjectionWeight{weights[0]->view(), call.policy};
     }
     std::vector<WeightParent> parents;

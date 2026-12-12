@@ -409,6 +409,7 @@ int main(int argc, char** argv) {
         engine_options.speculative = ninfer::product::resolve_speculative(
             cli.artifact_path, cli.speculative, cli.speculative_explicit);
         engine_options.residual_edit      = cli.residual_edit;
+        engine_options.integer_activations = cli.integer_activations;
         engine_options.enable_vision      = cli.enable_vision;
         engine_options.vision_device      = cli.vision_device;
         engine_options.dspark_device      = cli.dspark_device;

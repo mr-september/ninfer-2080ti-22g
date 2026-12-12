@@ -81,7 +81,7 @@ std::string usage_text(const char* argv0) {
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new "
            "N]\n"
            "       [--device N] [--vision-device N] [--dspark-device N] [--device-link auto|host|peer]\n"
-           "       [--kv-dtype bf16|int8|mxfp8]\n"
+           "       [--kv-dtype bf16|int8|mxfp8] [--int8-activations]\n"
            "       [--spec none|mtp|dflash|dflash2|dspark] [--draft-tokens N]\n"
            "       [--lm-head-draft | --no-lm-head-draft] [--residual-edit FILE]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
@@ -184,6 +184,8 @@ Options parse_options(int argc, char** argv) {
             options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
         } else if (arg == "--device") {
             options.device = parse_device(value(arg));
+        } else if (arg == "--int8-activations") {
+            options.integer_activations = true;
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_cache(value(arg));
             options.kv_cache_explicit = true;

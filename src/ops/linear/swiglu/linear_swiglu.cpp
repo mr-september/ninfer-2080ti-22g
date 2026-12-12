@@ -15,6 +15,7 @@ void validate_policy(LinearPolicy policy) {
     switch (policy) {
     case LinearPolicy::A16Only:
     case LinearPolicy::AllowA8:
+    case LinearPolicy::AllowA8Int:
         return;
     }
     throw std::invalid_argument("linear_swiglu: invalid compute policy");
@@ -37,7 +38,7 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
         return 0;
     }
     if (qtype == QType::Q4_G64_FP16) {
-        return detail::q4_linear_swiglu_capacity_workspace_bytes(gate_up_rows, input_rows,
+        return detail::q4_linear_swiglu_capacity_workspace_bytes(gate_up_rows, input_rows, policy,
                                                                  min_tokens, max_tokens);
     }
     if (qtype == QType::FP8_E4M3FN_ROW_BF16) {
@@ -101,7 +102,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         detail::select_q8_linear_swiglu(gate_up_weight.n, gate_up_weight.k,
                                         t)(x, gate_up_weight, out, execution.stream());
     } else {
-        detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, ws, execution);
+        detail::q4_linear_swiglu_dispatch(x, gate_up_weight, out, policy, ws, execution);
     }
 }
 

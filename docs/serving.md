@@ -622,6 +622,7 @@ The table lists executable defaults. The startup example selects a two-lane 64K 
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8\|mxfp8` | KV-cache storage (`mxfp8`: Inkling-2-Mini only, which takes `mxfp8` or `int8`) | `int8`; Inkling-2-Mini `mxfp8` |
+| `--int8-activations` | Qwen families: projections at 256 or more tokens per call quantize their BF16 activations to INT8 per 64 columns and run on the INT8 tensor cores (about 1.7 times the prefill throughput; [Turing port](turing-port.md#qwen38-27b-design-points)); decode and shorter calls are unchanged | off |
 | `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend (`dspark`: Inkling-2-Mini only, and its default when the artifact has the drafter) | `mtp` |
 | `--draft-tokens N` | MTP `1..5`; DFlash/DFlash2 `1..15` (DFlash needs it explicitly) | `3` |
 | `--lm-head-draft` / `--no-lm-head-draft` | force the optimized or the full proposal head | automatic: optimized when the artifact has one |

@@ -59,19 +59,25 @@ bool contiguous(const WeightView& view) {
 }
 
 LinearPolicy common_policy(std::span<const WeightInput> inputs) {
-    auto result = LinearPolicy::AllowA8;
+    bool a16 = false, a8 = false, a8_int = false;
     for (const auto& input : inputs) {
         switch (input.policy) {
         case LinearPolicy::A16Only:
-            result = LinearPolicy::A16Only;
+            a16 = true;
             break;
         case LinearPolicy::AllowA8:
+            a8 = true;
+            break;
+        case LinearPolicy::AllowA8Int:
+            a8_int = true;
             break;
         default:
             throw std::invalid_argument("invalid projection activation policy");
         }
     }
-    return result;
+    if (a16) return LinearPolicy::A16Only;
+    if (a8 && a8_int) throw std::invalid_argument("projection inputs mix FP8 and integer A8 policies");
+    return a8_int ? LinearPolicy::AllowA8Int : LinearPolicy::AllowA8;
 }
 
 SingleProjectionWeight single(const WeightView& view, std::span<const WeightInput> inputs) {
@@ -150,7 +156,11 @@ LinearProfile describe_linear_weight(std::span<const WeightInput> rows) {
 ProjectionProfile describe_projection_weights(std::span<const WeightInput> rows) {
     auto banks = projection_regions(rows, describe_single);
     if (banks.size() == 1) return {banks[0], {}};
-    banks[0].policy = banks[1].policy = LinearPolicy::A16Only;
+    // Paired parents carry one policy: A8Int only when both parents permit it.
+    banks[0].policy = banks[1].policy =
+        banks[0].policy == LinearPolicy::AllowA8Int && banks[1].policy == LinearPolicy::AllowA8Int
+            ? LinearPolicy::AllowA8Int
+            : LinearPolicy::A16Only;
     return {banks[0], banks[1]};
 }
 
@@ -160,7 +170,11 @@ ProjectionWeights prepare_projection_weights(std::span<const WeightInput> rows) 
             return single(view, inputs);
         });
     if (banks.size() == 1) return banks[0];
-    return PairedProjectionWeights{banks[0].weight, banks[1].weight};
+    return PairedProjectionWeights{banks[0].weight, banks[1].weight,
+                                   banks[0].policy == LinearPolicy::AllowA8Int &&
+                                           banks[1].policy == LinearPolicy::AllowA8Int
+                                       ? LinearPolicy::AllowA8Int
+                                       : LinearPolicy::A16Only};
 }
 
 ProjectionWeights prepare_gdn_control_proj_weights(const WeightInput& a, const WeightInput& b) {
