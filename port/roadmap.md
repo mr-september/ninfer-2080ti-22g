@@ -63,7 +63,7 @@ Prefill and sampling:
 6. Tensor-core chunk attention (30 percent of a 2048-row call, FP32 CUDA-core kernel today). Changes numerics, so it needs the perplexity qualification rather than the equality gates.
 7. Far-field prefill attention kernel: done in part (2026-12-08): 2.3x (MXFP8) and 2.1x (INT8) faster, prefill 8.5, 14.5 and 21 percent shorter at 68k, 138k and 248k (366 to 290 s), bit-identical ([speed-review](m6/speed-review.md#far-field-prefill-attention-kernel)). Still 35 percent tensor pipe active; open: 64-key or Q-in-shared-memory restructurings, which change accumulation order and need the prefill perplexity check.
 8. 64-column MoE tile for 65 to 128 average pairs per expert; affects tail chunks of 1,025 to 1,535 rows and a kernel launch parameter under the SASS gate.
-9. Full-vocabulary Gumbel sampler path; no design or measurement exists, so its scope is set first.
+9. Full-vocabulary sampling: see [Deferred](#deferred), D2.
 
 
 Quality and research:
@@ -72,6 +72,36 @@ Quality and research:
 11. Ozaki II conceptual study (arXiv 2609.37693): INT8 limb GEMMs for the BF16 vision and prefill products. Related, Qwen: every weight GEMM runs FP16 tensor cores with FP32 accumulate (no integer MMA); INT8-activation GEMMs would raise prefill throughput (decode is memory-bound and unaffected). Numerics-changing, so it needs perplexity qualification and re-baselined gates.
 12. A self-derived edit direction. The last-token difference of means at the attention output is a different direction from Unbound's (mean absolute cosine about 0.21; 9 to 18 of 104 refusals at +3.4 percent), so Unbound's file stays the source. A rank-2 edit is not pursued: OpenUncensored's rank-2 arm leaves 2 of 104 at +2.5 percent, past the +1.8 percent bound.
 13. The runtime edit costs +0.0023 perplexity against the baked weights on the full corpus; requantization and the `diag(r)` rescale are candidates, the two were not separated.
-14. Repo-native kernels in place of the bridge's hot classes, and a decision on whether the engine keeps ingesting arbitrary GGUF block types (narrowing the reader to the types the recipes produce removes 27 of its 39 units).
+14. Repo-native kernels in place of the bridge's hot classes and a narrower GGUF reader: see [Deferred](#deferred), D3.
 15. DSpark speed at 256k depth and INT8 against MXFP8 quality beyond 4k context are unmeasured; the peer (NVLink) device link is implemented but needs a bridge to validate.
-16. Prefix reuse: the spill copies the whole planes of the lane's prefix (1.6 to 1.7 GiB at 81k tokens, copy time at that size not measured); a swap that loads only the planes below the chosen checkpoint, and the same window compaction for the drafter's part of a checkpoint, would shorten a switch.
+16. Prefix-reuse spill volume: see [Deferred](#deferred), D1.
+
+## Deferred
+
+Taken up after the decode and prefill items above (1 to 8, 11) are done or dropped. GPU time is exclusive card time with the server down, excluding writing and compiling code; the figures are estimates from the recorded durations (262k prefill 290 s, artifact load about 30 s, 68k prefill 62 s), not measurements. The duration of the full equality gate set (corpus perplexity at two chunks and two KV formats, fingerprints, `--verify-check`) is not recorded; the first full run should be timed and these figures corrected.
+
+### D1. Prefix-reuse spill volume (item 16)
+
+The Program copies the lane's whole K/V planes to pinned host memory when a conversation is swapped out: 1.6 to 1.7 GiB at 81k tokens, copy time at that size not measured (interleaved conversations swapped in about 1 s at the sizes tested). Change: copy only the planes below the chosen checkpoint, and compact the drafter's window the way the target's is.
+
+- Payoff: shorter conversation switches at long context; about 0.5 s each way for 1.7 GiB over the x4 link (derived), so 1 to 2 s per switch. Matters only when long conversations alternate on one server.
+- Risk: low; the restore stays exact. Gate is the engine-check protocol of [engine-seam: Prefix reuse](m6/engine-seam.md#prefix-reuse-2026-12-08) (plain, DSpark, DSpark with the drafter on the second device) plus the decode fingerprints.
+- First step and kill criterion: time the current spill and restore at 81k tokens; under 1 s per switch closes the item.
+- GPU time: measurement 0.5 to 1 h (an 81k prefill is about 1.5 min per setup); implementation gate 2 to 3 h. Total about half a day.
+
+### D2. Full-vocabulary sampling (item 9)
+
+The shared sampler is a top-K candidate pipeline with `kSamplerCandidateCap = 20` (`src/ops/sampling/kernels/workspace.h`): an unset or larger `top_k` selects the 20-candidate set, so temperature sampling appears to be truncated to the 20 most likely tokens (read from `sampling_candidate_cap`, not yet confirmed end to end). A Gumbel-max path would draw from the untruncated softmax in one vocabulary pass without a sort when no `top_k` or `top_p` truncation applies.
+
+- Payoff: exact sampling at high temperature or `top_p` 1 if the tail beyond 20 carries mass; possible per-row sampler-launch savings, unmeasured and probably small (sampled DSpark decode, 81.7 tok/s against 92.8 greedy, is dominated by acceptance).
+- Risk: small to medium. Speculative output must stay equal to plain for seeded sampling, because verification samples each row with the same launch; the draw must stay keyed by token position.
+- First step: measure sampler time per round and the probability mass beyond the top 20 on the twelve-prompt battery at the served temperatures. A negligible mass and negligible sampler time close the item.
+- GPU time: measurement 1 to 2 h; implementation gate (seeded plain against DSpark, `--verify-check`, a distribution test of the kernel alone) 2 to 3 h. Total about half a day.
+
+### D3. Repo-native kernels in place of the bridge (item 14)
+
+Replace the bridge's hot kernel classes (NVFP4, Q4_K/Q4_0 and Q8_0 vector kernels, the MMQ path and the MoE matrix launchers) with repo-native ones, and decide whether the engine keeps ingesting arbitrary GGUF block types; narrowing to the types the recipes produce removes 27 of the reader's 39 units. The prefill (A1) and decode (B2) MoE work in the specs can be done kernel by kernel inside the bridge first; D3 is the wholesale version.
+
+- Payoff: the weight classes sit 2.6 ms above their DRAM floors (8.37 against 5.75 ms of a 13.97 ms step) and the MoE prefill kernels are 44 percent of a chunk-sized call at 8 percent of INT8 peak; only part of that is recoverable. Less vendored code, build time and attribution.
+- Risk: high; multi-week in my estimate. A rewrite cannot meet the identical-SASS requirement for Inkling-path changes in AGENTS.md. Integer block sums are order-free, so bit-identical outputs are achievable; the owner would need to accept bit-identical decode logits fingerprints, corpus perplexity JSON and speculative-equals-plain as the gate for rewritten kernels, with identical SASS kept for the untouched ones.
+- GPU time: about 2 to 3 h of gates per kernel family (five families: NVFP4, Q4_K/Q4_0, Q8_0 vector, MMQ, MoE matrix) plus 15 to 30 min per iteration; 2 to 3 days in total. Narrowing the reader alone is one gate run, 2 to 3 h.
