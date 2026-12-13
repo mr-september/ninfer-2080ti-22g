@@ -212,8 +212,8 @@ struct EngineOptions {
     bool kv_cache_explicit  = false;
     SpeculativeOptions speculative;
     // Qwen families: projections at prefill widths quantize their BF16 activations to INT8 per (token, 64
-    // columns) and run on the INT8 tensor cores (LinearPolicy::AllowA8Int). Inkling-2-Mini refuses it.
-    bool integer_activations = false;
+    // columns) and run on the INT8 tensor cores (LinearPolicy::AllowA8Int). Inkling-2-Mini ignores it.
+    bool integer_activations = true;
     // Inkling-2-Mini only: a rank-1 edit file (residual stream or attention output) (empty: none). Other families refuse it.
     std::filesystem::path residual_edit;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;

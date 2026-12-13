@@ -2,7 +2,7 @@
 // so two builds can be compared at the log-probability level.
 //
 //   ninfer-logit-compare <model.ninfer> --messages <file.json> [--ids "1 2 3"] [--candidates We,Let]
-//                        [--context N] [--kv-dtype bf16|int8] [--int8-activations] [--device N]
+//                        [--context N] [--kv-dtype bf16|int8] [--no-int8-activations] [--device N]
 //   ninfer-logit-compare <model.ninfer> --batch <entries.json> [--context N] [--kv-dtype bf16|int8]
 //                        [--device N]
 //
@@ -141,7 +141,7 @@ int run(int argc, char** argv) {
     std::uint32_t context = 8192;
     int device            = 0;
     auto kv               = ninfer::KvCacheStorage::BFloat16;
-    bool integer_activations = false;
+    bool integer_activations = true;
     for (int i = 2; i < argc; ++i) {
         const std::string option = argv[i];
         const auto value         = [&] {
@@ -160,8 +160,8 @@ int run(int argc, char** argv) {
             context = static_cast<std::uint32_t>(std::stoul(value()));
         } else if (option == "--device") {
             device = std::stoi(value());
-        } else if (option == "--int8-activations") {
-            integer_activations = true;
+        } else if (option == "--no-int8-activations") {
+            integer_activations = false;
         } else if (option == "--kv-dtype") {
             const std::string dtype = value();
             if (dtype == "int8") {

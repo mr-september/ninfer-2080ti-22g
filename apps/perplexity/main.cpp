@@ -53,7 +53,7 @@ struct Options {
     std::uint32_t stride                = 2048;
     int device                          = 0;
     ninfer::KvCacheStorage kv           = ninfer::product::default_perplexity_kv_cache();
-    bool integer_activations            = false;
+    bool integer_activations            = true;
     bool quick                          = false;
     ninfer::product::LogLevel log_level = ninfer::product::LogLevel::Info;
 };
@@ -62,7 +62,7 @@ std::string usage_text() {
     return "usage: ninfer-perplexity <model.ninfer> "
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
            "       [--context N] [--stride N] [--device N]\n"
-           "       [--kv-dtype bf16|int8] [--int8-activations] [--output <directory>]\n"
+           "       [--kv-dtype bf16|int8] [--no-int8-activations] [--output <directory>]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n";
 }
 
@@ -116,8 +116,8 @@ Options parse_options(int argc, char** argv) {
             } else {
                 usage_error("--kv-dtype must be bf16 or int8");
             }
-        } else if (option == "--int8-activations") {
-            out.integer_activations = true;
+        } else if (option == "--no-int8-activations") {
+            out.integer_activations = false;
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
         } else if (option == "--log-level") {
